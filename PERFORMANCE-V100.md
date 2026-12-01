@@ -17,6 +17,7 @@ What the kernels are and how they work is in [docs/sm70.md](docs/sm70.md); this 
 | Banded INT8 GEMM tile order, for grids narrower than the device in N tiles | **−2.9 %** over the four DiT GEMMs at 8484 rows | on | `MI_SM70_INT8_BAND=1` |
 | 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | on | `MI_SM70_ATTN_TE_ROWS=64` |
 | Skipping the output rescale when a tile does not raise the running max | **0.55 %** on the DiT's three sequence sets, and bit-exact | on | not a knob: `x * 1.0f` is the identity, so the multiply is simply not issued |
+| A two-tile attention pipeline with the fills staged through registers | **1.027×** on the DiT's three sequence sets: 196.647 → 191.429 ms, and faster on every shape | `MI_SM70_ATTN_DIT_PIPE=1` is off by default | unset |
 | `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | on | `MI_SM70_ATTN_L2_PREFETCH=0` |
 
 All three are on by default since they were measured, and each can be turned off with the knob in the last column. None of
@@ -119,9 +120,9 @@ already, and a head's K/V at 4096 tokens is 6 MiB against 6 MiB of L2.
 | The 64×128 tile at 8484 rows | 2.4 % slower than the 128×128 tile, in the same sweep |
 | Band 16 on every grid | 6.6 % with one round, 1.5 % with three, −0.1 % with five interleaved |
 | "INT8 is about twice as slow as bf16 on Volta" | wrong: both tiers run fp16 tensor cores there |
+| Split-D across a warp pair, 16 warps at 128 registers | **0.651×**: it doubles the QK work, and the kernel was never short of warps |
 | The same L2 hint one fold group ahead in the INT8 mainloop | **3–4 % slower**, in both orders it was tried in |
 | Two blocks per SM in the DiT's attention kernel | **0.795×**: occupancy is worth 1.35×, and giving up rows to get it costs more |
-| A two-tile pipeline that overlaps the QK of one tile with the softmax of the last | **0.681×**, and **0.860× against the same tile without it**: a Volta fill is LDG-then-STS in one thread, so there was nothing to overlap. It now stages the loads in registers (250 registers, no spill) and is waiting on a measurement |
 
 The 16-warp mainloop is the interesting failure. It halves the registers per thread, 240 down to 111, which is what
 lets a 512-thread CTA fit at all, but it pays for that with the whole 96 KiB of shared memory, so the block has no L1,
@@ -169,37 +170,36 @@ deferred: the only variant left with a mechanism is 96 rows with a 32-key tile (
 would match the 192-row tile's warps and rows-in-flight while paying only L2 traffic for the second read of K/V — bounded
 above by the 96x16 measurement, i.e. roughly parity.
 
-The pipeline result is worth stating plainly, because it is the error the rest of this page corrects. It ran the
-`head_dim 128` kernel at 128 rows with three K slots and two V slots, so tile *t+1*'s QK issues its MMAs before tile *t*'s
-softmax — the overlap the single-tile loop cannot express — and it is *correct*: 12 of 12 correctness tests pass, cosine
-0.9999986 against torch SDPA and against an fp32 reference at 12,377 tokens. It is also 0.681×, worse than the 64-row tile.
-Going from 192 to 128 rows cost four of the twelve warps, and the overlap was worth the 1.3 % the prefetch hint had already
-told us a hidden fill is worth.
+Laid beside the other tiles, the DiT results say something simpler than warps, and the staged pipeline is what proved it:
 
-Laid beside the other tiles, what the DiT results say is narrower than "warps are everything", and the 128-row tile
-without the pipeline is what proved it:
+| setting | warps per SM | blocks | K/V re-read | fill staged | ms | relative |
+|---|---|---|---|---|---|---|
+| `rows=96` | 6 | 1 | 2× | no | 335.360 | 0.586× |
+| `rows=128` | 8 | 1 | 1.5× | no | 248.292 | 0.792× |
+| `pipe=1` | 8 | 1 | 1.5× | **yes** | **191.429** | **1.027×** |
+| `rows=64` | 8 | 2 | 3× | no | 288.601 | 0.681× |
+| `rows=96x16` | 12 | 2 | 2× | no | 247.565 | 0.794× |
+| `splitd=1` | 16 | 1 | 1.5× | no | 301.948 | 0.651× |
+| shipped | 12 | 1 | 1× | no | 196.647 | 1.000× |
 
-| setting | warps per SM | blocks | K/V re-read | ms | relative |
-|---|---|---|---|---|---|
-| `rows=96` | 6 | 1 | 2× | 335.360 | 0.586× |
-| `rows=128` | 8 | 1 | 1.5× | 248.283 | **0.792×** |
-| `pipe=1` | 8 | 1 | 1.5× | 288.770 | 0.681× |
-| `rows=64` | 8 | 2 | 3× | 288.601 | 0.681× |
-| `rows=96x16` | 12 | 2 | 2× | 247.565 | 0.794× |
-| shipped | 12 | 1 | 1× | 196.634 | 1.000× |
+Staging the fill is worth **1.30×** against the identical tile — 248.292 → 191.429 ms at the same rows, warps, traffic and
+block count — which is larger than everything the warp-count experiments were chasing, and it explains all of them. The
+arithmetic of one tile says why: at `head_dim 128` and a 32-key tile the fill is 16,384 bytes against 1,024 SM-cycles of
+MMA, and 16 KiB at an SM's share of HBM bandwidth is about **2,010 cycles**. The kernel spends twice as long fetching as
+computing, and without `cp.async` the single-tile loop exposes the whole fetch behind its barrier.
 
-The pipeline costs **14 %** against the identical tile without it — same rows, warps, traffic and shared-memory budget
-class — so it did not merely fail to buy overlap, it paid for code that overlapped nothing. The reason is `cp.async`'s
-absence, which the earlier prefetch work had already taught and this kernel then ignored: a fill on Volta is an `LDG`
-followed by an `STS` **in the same threads**, so issuing the fill "early" makes those threads wait for the load right
-there, before they ever reach the softmax it was supposed to overlap. Real overlap needs the loaded values parked in
-registers between the two halves, and that costs 8–16 registers per thread. So the pipeline is a correct kernel built on a
-memory model Volta does not have.
+So the currency was never warps: it was the exposed fill. Sixteen warps of `splitd` bought nothing (0.651×, its duplicated
+QK making the arithmetic heavier without touching the fetch), two blocks bought 1.35× over the same rows and still lost,
+and the 96-row tile lost by exactly its extra re-reads. Every one of those results is consistent with a tile that waits
+2,010 cycles for 1,024 cycles of work — which is also why the earlier attempts to buy overlap by hinting the L2, or by
+reordering the loop without staging, each moved 1 %: neither put the load anywhere but in the way.
 
-Traffic also does matter at fixed warps — 1.5× and 3× at 8 warps differ by 13 % — so the earlier reading of this table,
-that warps were the only variable, was wrong. What is left of the trend: throughput still rises with warps (0.586 → 0.792 →
-1.000 for 6, 8 and 12), but per warp it falls as warps rise (9.8, 9.9, 8.3 per hundred), i.e. a 16-warp split-D tile at
-1.0× traffic projects to about **1.2×**, not the 1.35× the occupancy experiment suggested.
+The pipeline wins by moving it out of the way: each thread loads the next fill's rows into eight packed `bf16` pairs per
+operand — 16 registers — at the top of the tile, and converts and stores them only after `qk`, the softmax and `pv`, so the
+load is in flight for a whole tile instead of a handful of cycles before a barrier. It runs at 128 rows and therefore pays
+1.5× the K/V re-read, and comes out 2.7 % ahead anyway. The tile size is forced rather than chosen: the staged kernel needs
+254 of the 256 registers a 256-thread block allows, so 160 rows would need the same 254 against a 204 budget and spills 312
+bytes.
 
 The same run also confirms the attention prefetch on the second kernel: `prefetch=0` is 1.3 % slower, which is the sign and
 the size the text encoder showed.

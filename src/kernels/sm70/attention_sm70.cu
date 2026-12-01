@@ -380,11 +380,10 @@ __global__ __launch_bounds__(kBM * 4) void attention_splitd_kernel(const Params 
 //
 // It is a separate kernel rather than a mode inside the one above, for the same reason the prefetch is a second
 // instantiation: the kernel that was measured must not change shape underneath the numbers taken from it.
-template <int D, int BN, int kBM>
+template <int D, int BN, int kBM, int kKSlots = 3, int kVSlots = 2>
 __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p) {
   constexpr int kThreads = kBM * 2;
   constexpr int kQStride = D + 8, kVStride = BN + 8;
-  constexpr int kKSlots = 3, kVSlots = 2;
   using Acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
   using A = wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>;
   using B = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>;
@@ -441,12 +440,16 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
   // is why the first version of this kernel was 14% slower than the tile without it. The load has to be parked in registers
   // and the store deferred past the tile's compute for there to be anything to overlap. Eight packed bf16 pairs per thread
   // per operand, i.e. 16 registers, which is affordable at one block.
-  constexpr int kPairs = BN * D / kThreads / 2;
+  // Ceil, not divide: 160 rows is 320 threads, and BN * D / 2 is 2048 pairs, which does not divide by 320.
+  constexpr int kElements = BN * D;
+  constexpr int kPairs = (kElements / 2 + kThreads - 1) / kThreads;
   __nv_bfloat162 rk[kPairs], rv[kPairs];
   auto stage = [&](const __nv_bfloat16* base, std::int64_t row_stride, std::int64_t head_off, int j0, __nv_bfloat162* dst) {
 #pragma unroll
     for (int i = 0; i < kPairs; ++i) {
-      const int e = 2 * (tid + i * kThreads), j = e / D, d = e % D;
+      const int e = 2 * (tid + i * kThreads);
+      if (e >= kElements) break;
+      const int j = e / D, d = e % D;
       const int token = k_start + j0 + j;
       dst[i] = j0 + j < len_k
           ? *reinterpret_cast<const __nv_bfloat162*>(base + static_cast<std::int64_t>(token) * row_stride + head_off + d)
@@ -457,7 +460,9 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
     __half* dst = ks + slot * BN * kQStride;
 #pragma unroll
     for (int i = 0; i < kPairs; ++i) {
-      const int e = 2 * (tid + i * kThreads), j = e / D, d = e % D;
+      const int e = 2 * (tid + i * kThreads);
+      if (e >= kElements) break;
+      const int j = e / D, d = e % D;
       *reinterpret_cast<__half2*>(dst + j * kQStride + d) =
           __floats2half2_rn(__bfloat162float(rk[i].x), __bfloat162float(rk[i].y));
     }
@@ -466,7 +471,9 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
     __half* dst = vt + slot * D * kVStride;
 #pragma unroll
     for (int i = 0; i < kPairs; ++i) {
-      const int e = 2 * (tid + i * kThreads), j = e / D, d = e % D;
+      const int e = 2 * (tid + i * kThreads);
+      if (e >= kElements) break;
+      const int j = e / D, d = e % D;
       dst[d * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].x));
       dst[(d + 1) * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].y));
     }
@@ -610,8 +617,9 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
 }
 
 // The pipeline's shared memory: Q rows, three K slots, two V slots and the padded P tile.
+template <int kKSlots = 3, int kVSlots = 2>
 constexpr int smem_bytes_pipe(int D, int BN, int kBM) {
-  return ((kBM + 3 * BN) * (D + 8) + (2 * D + kBM) * (BN + 8)) * static_cast<int>(sizeof(__half));
+  return ((kBM + kKSlots * BN) * (D + 8) + (kVSlots * D + kBM) * (BN + 8)) * static_cast<int>(sizeof(__half));
 }
 
 // The dynamic shared memory of one tile: Q rows, the K tile, the transposed V tile and the padded P tile.
@@ -649,17 +657,25 @@ void launch_splitd(const Params& p, int max_seqlen, int batch, cudaStream_t stre
   MI_CUDA_CHECK_LAUNCH();
 }
 
-// MI_SM70_ATTN_DIT_PIPE=1 runs the head_dim-128 kernel as the two-tile pipeline above instead of the single-tile loop.
-bool dit_pipe() {
-  static const bool on = bench::is("MI_SM70_ATTN_DIT_PIPE", "1");
-  return on;
+// MI_SM70_ATTN_DIT_PIPE runs the head_dim-128 kernel as the two-tile pipeline above instead of the single-tile loop: 128
+// rows (three K slots and two V slots) for =1, or 160 rows (two and two) for =160, which trades two warps for the smaller
+// K/V re-read that a taller tile buys. 176 rows does not fit shared memory at two slots and 192 does not fit registers.
+enum class PipeRows { kOff, k128, k160 };
+PipeRows dit_pipe_rows() {
+  static const PipeRows rows = [] {
+    if (bench::is("MI_SM70_ATTN_DIT_PIPE", "1")) return PipeRows::k128;
+    if (bench::is("MI_SM70_ATTN_DIT_PIPE", "160")) return PipeRows::k160;
+    return PipeRows::kOff;
+  }();
+  return rows;
 }
 
+template <int kBM, int kKSlots, int kVSlots>
 void launch_pipe(const Params& p, int max_seqlen, int batch, cudaStream_t stream) {
-  constexpr int kBM = 128, BN = 32;
-  constexpr int bytes = smem_bytes_pipe(128, BN, kBM);
+  constexpr int kBN = 32;
+  constexpr int bytes = smem_bytes_pipe<kKSlots, kVSlots>(128, kBN, kBM);
   static_assert(bytes <= 96 * 1024);
-  auto kernel = &attention_pipe_kernel<128, BN, kBM>;
+  auto kernel = &attention_pipe_kernel<128, kBN, kBM, kKSlots, kVSlots>;
   set_max_dynamic_smem<bytes>(kernel);
   const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
                   static_cast<unsigned>(p.heads));
@@ -743,8 +759,10 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   static const bool prefetch = !bench::is("MI_SM70_ATTN_L2_PREFETCH", "0");
   if (head_dim == 128 && dit_splitd()) {
     launch_splitd(p, max_seqlen, batch, stream);
-  } else if (head_dim == 128 && dit_pipe()) {
-    launch_pipe(p, max_seqlen, batch, stream);
+  } else if (head_dim == 128 && dit_pipe_rows() == PipeRows::k128) {
+    launch_pipe<128, 3, 2>(p, max_seqlen, batch, stream);
+  } else if (head_dim == 128 && dit_pipe_rows() == PipeRows::k160) {
+    launch_pipe<160, 2, 2>(p, max_seqlen, batch, stream);
   } else if (head_dim == 128) {
     const DitRows rows = dit_rows();
     const bool long_enough = max_seqlen >= 1024;
@@ -796,8 +814,10 @@ void append_attention_facts(std::vector<KernelFacts>& out) {
       smem_bytes(128, 16, 96));
   add("attn D128 96x16 pf", reinterpret_cast<const void*>(&attention_kernel<128, 16, 96, true>), 96 * 2,
       smem_bytes(128, 16, 96));
-  add("attn D128 128x32 pipe", reinterpret_cast<const void*>(&attention_pipe_kernel<128, 32, 128>), 128 * 2,
-      smem_bytes_pipe(128, 32, 128));
+  add("attn D128 128x32 pipe", reinterpret_cast<const void*>(&attention_pipe_kernel<128, 32, 128, 3, 2>), 128 * 2,
+      smem_bytes_pipe<3, 2>(128, 32, 128));
+  add("attn D128 160x32 pipe", reinterpret_cast<const void*>(&attention_pipe_kernel<128, 32, 160, 2, 2>), 160 * 2,
+      smem_bytes_pipe<2, 2>(128, 32, 160));
   add("attn D128 128x32 splitd", reinterpret_cast<const void*>(&attention_splitd_kernel<128, 32, 128>), 128 * 4,
       smem_bytes(128, 32, 128));
   add("attn D128 64x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 64, true>), 64 * 2,
