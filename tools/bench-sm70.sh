@@ -120,6 +120,32 @@ selected() {
   return 1
 }
 
+# A name --only does not know is a mistake worth stopping for: the phases filter separately, so `-o band=8` alone would
+# run nothing in the attention phase and only say "no setting ran" there.
+check_only() {
+  if [ -z "$only" ]; then return 0; fi
+  gemm_names=$(gemm_settings | cut -d'|' -f1 | tr '\n' ' ')
+  attn_names=$(attn_settings | cut -d'|' -f1 | tr '\n' ' ')
+  rest=$only
+  while [ -n "$rest" ]; do
+    case $rest in
+      *,*) name=${rest%%,*}; rest=${rest#*,} ;;
+      *) name=$rest; rest= ;;
+    esac
+    known=1
+    for list in "$gemm_names" "$attn_names"; do
+      printf '%s\n' "$list" | tr ' ' '\n' | awk -v n="$name" '$0 == n { found = 1 } END { exit !found }' && known=0
+    done
+    [ "$known" -eq 0 ] ||
+      die "--only: no setting named '$name'. GEMM: $gemm_names attention: $attn_names"
+  done
+}
+
+# " 2/3  " for a repeated run, nothing when there is only one.
+repeat_note() {
+  if [ "$repeat" -gt 1 ]; then printf '%s/%s  ' "$1" "$repeat"; fi
+}
+
 # The settings. Format: <name>|<VAR=VAL ...>, name printable and usable in --only.
 gemm_settings() {
   cat <<'EOF'
@@ -211,6 +237,10 @@ report() {
     }' "$1"
 }
 
+runs_note=
+if [ "$repeat" -gt 1 ]; then runs_note=" ($repeat runs)"; fi
+check_only
+
 # ---- gemm ----
 if [ "$tests" = gemm ] || [ "$tests" = both ]; then
   : >"$tmp/gemm.raw"
@@ -218,18 +248,20 @@ if [ "$tests" = gemm ] || [ "$tests" = both ]; then
   while IFS='|' read -r name envs; do
     [ -n "$name" ] || continue
     selected "$name" || continue
-    [ "$quiet" -eq 1 ] || printf 'gemm  %s\n' "$name" >&2
+    [ "$quiet" -eq 1 ] || printf 'gemm  %s%s\n' "$name" "$runs_note" >&2
     i=0
     while [ "$i" -lt "$repeat" ]; do
       log=$tmp/gemm.$i.log
+      start=$(date +%s)
       # shellcheck disable=SC2086
       run "$log" GpuQuantKernels.Throughput $envs
       gemm_rows "$name" "$log" >>"$tmp/gemm.raw"
       i=$((i + 1))
+      [ "$quiet" -eq 1 ] || printf 'gemm  %s  %s%ss\n' "$name" "$(repeat_note "$i")" "$(( $(date +%s) - start ))" >&2
     done
     [ -s "$tmp/gemm.raw" ] || die "$bin printed no [quant perf] rows: is it a MOSSINFER_SM70 build (MI_RUN_PERF=1 set here)?"
   done <"$tmp/gemm.settings"
-  [ -s "$tmp/gemm.raw" ] || die "no setting ran"
+  [ -s "$tmp/gemm.raw" ] || die "no GEMM setting ran${only:+ (--only $only selects none of them)}"
   printf '\n'
   report "$tmp/gemm.raw" "INT8 ConvRot GEMM, M 8484 (ms per site, lower is better)" step
   printf '%s\n' "step ms projects these GEMM times into a ${bf16_step:-1380} ms bf16 step (MI_QUANT_BF16_STEP_MS): a" \
@@ -245,18 +277,20 @@ if [ "$tests" = attn ] || [ "$tests" = both ]; then
   while IFS='|' read -r name envs; do
     [ -n "$name" ] || continue
     selected "$name" || continue
-    [ "$quiet" -eq 1 ] || printf 'attn  %s\n' "$name" >&2
+    [ "$quiet" -eq 1 ] || printf 'attn  %s%s\n' "$name" "$runs_note" >&2
     i=0
     while [ "$i" -lt "$repeat" ]; do
       log=$tmp/attn.$i.log
+      start=$(date +%s)
       # shellcheck disable=SC2086
       run "$log" GpuAttentionPerf.TeShapes $envs
       attn_rows "$name" "$log" >>"$tmp/attn.raw"
       i=$((i + 1))
+      [ "$quiet" -eq 1 ] || printf 'attn  %s  %s%ss\n' "$name" "$(repeat_note "$i")" "$(( $(date +%s) - start ))" >&2
     done
     [ -s "$tmp/attn.raw" ] || die "$bin printed no te L_ rows: does it carry tests/unit/test_attention.cu?"
   done <"$tmp/attn.settings"
-  [ -s "$tmp/attn.raw" ] || die "no setting ran"
+  [ -s "$tmp/attn.raw" ] || die "no attention setting ran${only:+ (--only $only selects none of them; the GEMM names are not attention settings)}"
   printf '\n'
   report "$tmp/attn.raw" "Text encoder attention, causal head_dim 256 (ms per prompt shape, lower is better)"
 fi
