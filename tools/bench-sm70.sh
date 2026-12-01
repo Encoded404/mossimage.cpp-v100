@@ -10,6 +10,8 @@
 #         MI_SM70_INT8_TILE (tile shape), MI_SM70_INT8_WARPS (16 = the 16-warp mainloop).
 #   attn  the text encoder's causal head_dim-256 attention at long prompts. Knobs: MI_SM70_ATTN_TE_ROWS (96 = six
 #         warps), MI_SM70_ATTN_L2_PREFETCH (1 = hint the next K/V tile into L2 from inside the kernel).
+#   dit   the DiT's non-causal head_dim-128 attention at the 1024^2 and 2048^2 sequence lengths, which is the other half
+#         of what MI_SM70_ATTN_L2_PREFETCH reaches (that kernel runs 12 warps).
 #
 # Read the ms and the harness's TFLOPS, not its "% of peak" column: that one is a per-architecture constant. The
 # projected step replaces the measured bf16 step (MI_QUANT_BF16_STEP_MS, default 1380 ms) with these GEMM times, so it
@@ -21,7 +23,7 @@
 #   -n, --repeat N      run the whole set N times, interleaved, and keep the best per cell (default 1; the
 #                       rounds take turns forwards and backwards, with a 2 s cooldown between them)
 #   -o, --only LIST     comma-separated settings to run, e.g. shipped,band=8,warps=16+band=8
-#   -t, --tests LIST    gemm, attn or both (default both)
+#   -t, --tests LIST    gemm, attn, dit or both (default both = all three)
 #   -d, --docker NAME   run inside that container (docker exec -e ... NAME), for a GPU passed through to it
 #   -q, --quiet         print the tables only
 #   -h, --help          this text
@@ -68,8 +70,8 @@ while [ $# -gt 0 ]; do
 done
 
 case $tests in
-  gemm | attn | both) ;;
-  *) die "--tests takes gemm, attn or both, not '$tests'" ;;
+  gemm | attn | dit | both) ;;
+  *) die "--tests takes gemm, attn, dit or both, not '$tests'" ;;
 esac
 for n in "$window" "$repeat"; do
   case $n in '' | *[!0-9]*) die "a number was expected, got '$n'" ;; esac
@@ -212,6 +214,13 @@ prefetch=1+rows=96|MI_SM70_ATTN_L2_PREFETCH=1 MI_SM70_ATTN_TE_ROWS=96
 EOF
 }
 
+dit_settings() {
+  cat <<'EOF'
+shipped|
+prefetch=1|MI_SM70_ATTN_L2_PREFETCH=1
+EOF
+}
+
 # One log -> "<setting>\t<column>\t<ms>" rows: the DiT sites and the harness's projected step.
 gemm_rows() {
   awk -v name="$1" '
@@ -222,6 +231,14 @@ gemm_rows() {
     }
     /^\[quant perf\] per block:/ {
       for (i = 1; i <= NF; i++) if ($i == "projected" && $(i + 1) == "step") printf "%s\tstep\t%s\n", name, $(i + 2)
+    }' "$2"
+}
+
+# One log -> the DiT's attention shapes in ms.
+dit_rows() {
+  awk -v name="$1" '
+    /^  dit +L_/ {
+      for (i = 1; i <= NF; i++) if ($i == "ms") { printf "%s\t%s\t%s\n", name, $2, $(i - 1); break }
     }' "$2"
 }
 
@@ -365,6 +382,44 @@ if [ "$tests" = attn ] || [ "$tests" = both ]; then
     done
     printf '\n'
     report "$tmp/attn.raw" "Text encoder attention, causal head_dim 256 (ms per prompt shape, lower is better)" "" \
+      "the attention knobs select nothing here: -DMOSSINFER_SM70=ON and a 7.0/7.2 device are both needed."
+  fi
+fi
+
+# ---- dit ----
+if [ "$tests" = dit ] || [ "$tests" = both ]; then
+  : >"$tmp/dit.raw"
+  dit_settings >"$tmp/dit.settings"
+  select_settings "$tmp/dit.settings" >"$tmp/dit.sel"
+  if [ ! -s "$tmp/dit.sel" ]; then
+    skip_phase dit "does it carry tests/unit/test_attention.cu?"
+  else
+    announce_phase dit "$tmp/dit.sel"
+    r=1
+    n_run=0
+    while [ "$r" -le "$repeat" ]; do
+      round_order "$tmp/dit.sel" "$r" >"$tmp/dit.order"
+      while IFS='|' read -r name envs; do
+        [ -n "$name" ] || continue
+        n_run=$((n_run + 1))
+        log=$tmp/dit.$n_run.log
+        start=$(date +%s)
+        # shellcheck disable=SC2086
+        run "$log" GpuAttentionPerf.DitShapes $envs
+        before=$(wc -c <"$tmp/dit.raw")
+        dit_rows "$name" "$log" >>"$tmp/dit.raw"
+        [ "$(wc -c <"$tmp/dit.raw")" -gt "$before" ] ||
+          die "$bin printed no dit L_ rows for $name: does it carry tests/unit/test_attention.cu?"
+        [ "$quiet" -eq 1 ] || printf 'dit  %s  %d/%d  %ss\n' "$name" "$r" "$repeat" "$(( $(date +%s) - start ))" >&2
+      done <"$tmp/dit.order"
+      if [ "$r" -lt "$repeat" ]; then
+        [ "$quiet" -eq 1 ] || printf 'dit  cooldown %ds\n' "$cooldown" >&2
+        sleep "$cooldown"
+      fi
+      r=$((r + 1))
+    done
+    printf '\n'
+    report "$tmp/dit.raw" "DiT attention, non-causal head_dim 128, 24 heads (ms per sequence set, lower is better)" "" \
       "the attention knobs select nothing here: -DMOSSINFER_SM70=ON and a 7.0/7.2 device are both needed."
   fi
 fi
