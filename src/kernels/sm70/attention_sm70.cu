@@ -440,15 +440,21 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
   // is why the first version of this kernel was 14% slower than the tile without it. The load has to be parked in registers
   // and the store deferred past the tile's compute for there to be anything to overlap. Eight packed bf16 pairs per thread
   // per operand, i.e. 16 registers, which is affordable at one block.
-  // Ceil, not divide: 160 rows is 320 threads, and BN * D / 2 is 2048 pairs, which does not divide by 320.
+  // Ceil, not divide: 160 rows is 320 threads, and BN * D / 2 is 2048 pairs, which does not divide by 320. Where it does
+  // divide -- every tile of 128 rows or more at these widths -- the tail guard is compiled out rather than predicated: a
+  // `break` inside these unrolled loops is a control-flow edge, and ptxas cannot hoist the eight loads above it, which cost
+  // 14% on the 128-row tile when the guard was unconditional.
   constexpr int kElements = BN * D;
   constexpr int kPairs = (kElements / 2 + kThreads - 1) / kThreads;
+  constexpr bool kExactStage = kElements % (2 * kThreads) == 0;
   __nv_bfloat162 rk[kPairs], rv[kPairs];
   auto stage = [&](const __nv_bfloat16* base, std::int64_t row_stride, std::int64_t head_off, int j0, __nv_bfloat162* dst) {
 #pragma unroll
     for (int i = 0; i < kPairs; ++i) {
       const int e = 2 * (tid + i * kThreads);
-      if (e >= kElements) break;
+      if constexpr (!kExactStage) {
+        if (e >= kElements) break;
+      }
       const int j = e / D, d = e % D;
       const int token = k_start + j0 + j;
       dst[i] = j0 + j < len_k
@@ -461,7 +467,9 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
 #pragma unroll
     for (int i = 0; i < kPairs; ++i) {
       const int e = 2 * (tid + i * kThreads);
-      if (e >= kElements) break;
+      if constexpr (!kExactStage) {
+        if (e >= kElements) break;
+      }
       const int j = e / D, d = e % D;
       *reinterpret_cast<__half2*>(dst + j * kQStride + d) =
           __floats2half2_rn(__bfloat162float(rk[i].x), __bfloat162float(rk[i].y));
@@ -472,7 +480,9 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
 #pragma unroll
     for (int i = 0; i < kPairs; ++i) {
       const int e = 2 * (tid + i * kThreads);
-      if (e >= kElements) break;
+      if constexpr (!kExactStage) {
+        if (e >= kElements) break;
+      }
       const int j = e / D, d = e % D;
       dst[d * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].x));
       dst[(d + 1) * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].y));

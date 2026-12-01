@@ -17,7 +17,7 @@ What the kernels are and how they work is in [docs/sm70.md](docs/sm70.md); this 
 | Banded INT8 GEMM tile order, for grids narrower than the device in N tiles | **−2.9 %** over the four DiT GEMMs at 8484 rows | on | `MI_SM70_INT8_BAND=1` |
 | 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | on | `MI_SM70_ATTN_TE_ROWS=64` |
 | Skipping the output rescale when a tile does not raise the running max | **0.55 %** on the DiT's three sequence sets, and bit-exact | on | not a knob: `x * 1.0f` is the identity, so the multiply is simply not issued |
-| A two-tile attention pipeline with the fills staged through registers | **1.027×** on the DiT's three sequence sets: 196.647 → 191.429 ms, and faster on every shape | `MI_SM70_ATTN_DIT_PIPE=1` is off by default | unset |
+| A two-tile attention pipeline with the fills staged through registers | **1.027×** on the DiT's three sequence sets: 196.647 → 191.429 ms, and faster on every shape — measured on `c063ad9` and **0.899× on the commit after it**, which added a tail guard to the staging loop (see below) | `MI_SM70_ATTN_DIT_PIPE=1` is off by default | unset |
 | `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | on | `MI_SM70_ATTN_L2_PREFETCH=0` |
 
 All three are on by default since they were measured, and each can be turned off with the knob in the last column. None of
@@ -176,7 +176,8 @@ Laid beside the other tiles, the DiT results say something simpler than warps, a
 |---|---|---|---|---|---|---|
 | `rows=96` | 6 | 1 | 2× | no | 335.360 | 0.586× |
 | `rows=128` | 8 | 1 | 1.5× | no | 248.292 | 0.792× |
-| `pipe=1` | 8 | 1 | 1.5× | **yes** | **191.429** | **1.027×** |
+| `pipe=1` | 8 | 1 | 1.5× | **yes** | **191.429** | **1.027×** (0.899× after a regression, see below) |
+| `pipe=160` | 10 | 1 | 1.2× | yes, but spilling 312 B | 432.448 | 0.455× |
 | `rows=64` | 8 | 2 | 3× | no | 288.601 | 0.681× |
 | `rows=96x16` | 12 | 2 | 2× | no | 247.565 | 0.794× |
 | `splitd=1` | 16 | 1 | 1.5× | no | 301.948 | 0.651× |
@@ -193,6 +194,18 @@ QK making the arithmetic heavier without touching the fetch), two blocks bought 
 and the 96-row tile lost by exactly its extra re-reads. Every one of those results is consistent with a tile that waits
 2,010 cycles for 1,024 cycles of work — which is also why the earlier attempts to buy overlap by hinting the L2, or by
 reordering the loop without staging, each moved 1 %: neither put the load anywhere but in the way.
+
+One measurement in this file is a cautionary tale with a number attached. The staged kernel measured 1.027× on `c063ad9`,
+and the very next commit — which only generalised the staging loops so a 160-row tile could share them — measured **0.899×**
+for the identical configuration, twice, to 0.001 ms. The cause was three lines: a `if (e >= kElements) break;` tail guard
+inside the `#pragma unroll` staging loops. A `break` is a control-flow edge, and ptxas cannot hoist the eight loads above
+it, so the staging stopped staging. It compiles to 254 registers instead of 250 and the whole 14% of overlap disappears.
+Guarding it with `if constexpr` on a compile-time `kElements % (2 * kThreads) == 0` puts the branch back in only the tiles
+that need it, and the 128-row instantiation returns to 250 registers and no spill.
+
+What that says about every other row on this page: a measured kernel has to be re-measured when anything near it changes,
+including a change that is not supposed to do anything. `pipe=160`, the tile that change was for, is 0.455× — the 312 bytes
+of spill it needs are worth far more than the traffic it saves.
 
 The pipeline wins by moving it out of the way: each thread loads the next fill's rows into eight packed `bf16` pairs per
 operand — 16 registers — at the top of the tile, and converts and stores them only after `qk`, the softmax and `pv`, so the
