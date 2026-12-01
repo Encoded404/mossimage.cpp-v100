@@ -33,9 +33,9 @@ int device_attribute() {
   return n;
 }
 
-int sm_count() { return device_attribute<cudaDevAttrMultiProcessorCount>(); }
-
 }  // namespace
+
+int sm_count() { return device_attribute<cudaDevAttrMultiProcessorCount>(); }
 
 int int8_band(const Problem& p, int tile_n) {
   // Measured on sm_89 (64 MiB L2) at the DiT shapes, steady state at the 175 W cap: at M = 32798 (2048^2 with CFG)

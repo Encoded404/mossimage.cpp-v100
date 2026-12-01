@@ -355,6 +355,9 @@ void check_status(cutlass::Status status, const char* op, const char* stage);
 // order), else as many N tiles as half of L2 holds, at least 8.
 int int8_band(const Problem& p, int tile_n);
 
+// Multiprocessors on the current device, cached per device: a launcher calls it on every launch.
+int sm_count();
+
 template <class Gemm>
 void launch(const char* op, const Problem& p, const Int8Operands& a,
             const typename Gemm::GemmKernel::FusionCallbacks::Arguments& cb, cudaStream_t stream) {

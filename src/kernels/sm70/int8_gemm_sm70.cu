@@ -83,9 +83,9 @@ qd::SituFactorTables situ_tables(cudaStream_t stream) {
 // Benchmark knobs (docs/sm70.md, "Benchmark knobs"). Every default is the shipped behaviour: the plain launch
 // order, the m >= 1024 tile rule, the 8-warp kernel and (in attention_sm70.cu) 64 query rows for head_dim 256.
 struct Knobs {
-  enum class Band { kShipped, kAuto, kFixed };  // MI_SM70_INT8_BAND
-  enum class Tile { kAuto, kLarge, kSmall };    // MI_SM70_INT8_TILE
-  Band band = Band::kShipped;
+  enum class Band { kWave, kAuto, kFixed };  // MI_SM70_INT8_BAND: the wave rule, the L2 model everywhere, or N
+  enum class Tile { kAuto, kLarge, kSmall };  // MI_SM70_INT8_TILE
+  Band band = Band::kWave;
   int band_tiles = 1;
   Tile tile = Tile::kAuto;
   bool wide_warps = false;  // MI_SM70_INT8_WARPS=16
@@ -406,14 +406,17 @@ template <Epilogue E>
 void launch(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
             __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream) {
   const Knobs& k = knobs();
+  const int n_tiles = static_cast<int>((p.n + kBandN - 1) / kBandN);
+  const qd::Problem problem{int(p.m), int(p.n), int(p.k), p.ldx};
   int band_tiles = 1;
-  if (k.band == Knobs::Band::kAuto) {
-    band_tiles = qd::int8_band(qd::Problem{int(p.m), int(p.n), int(p.k), p.ldx}, kBandN);
+  if (k.band == Knobs::Band::kWave) {
+    band_tiles = default_band(n_tiles, qd::sm_count(), qd::int8_band(problem, kBandN));
+  } else if (k.band == Knobs::Band::kAuto) {
+    band_tiles = qd::int8_band(problem, kBandN);
   } else if (k.band == Knobs::Band::kFixed) {
     band_tiles = k.band_tiles;
   }
-  const int n_tiles = static_cast<int>((p.n + kBandN - 1) / kBandN);
-  const int band = std::max(1, std::min(band_tiles, n_tiles));  // band 1 is the shipped order
+  const int band = std::max(1, std::min(band_tiles, n_tiles));  // band 1 is the plain x-fastest order
   // More rows reuse each weight tile during DiT prefill; short text/boundary shapes retain the smaller tile.
   const bool large = k.tile == Knobs::Tile::kLarge || (k.tile == Knobs::Tile::kAuto && p.m >= 1024);
   if (!large) {

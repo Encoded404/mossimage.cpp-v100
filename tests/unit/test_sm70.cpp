@@ -172,6 +172,18 @@ TEST(Sm70Build, BandedTileOrderIsABijection) {
   }
 }
 
+// The unset MI_SM70_INT8_BAND rule, on the cases a V100 measured: the four DiT shapes are 24, 72, 24 and 128 N tiles
+// on an 80-SM device, and the first three are the ones band 8 helped.
+TEST(Sm70Build, BandFollowsTheGridWidth) {
+  constexpr int kSms = 80;
+  EXPECT_EQ(mi::kernels::sm70::default_band(24, kSms, 8), 8);    // o, down
+  EXPECT_EQ(mi::kernels::sm70::default_band(72, kSms, 8), 8);    // qkv
+  EXPECT_EQ(mi::kernels::sm70::default_band(80, kSms, 8), 1);    // exactly one device width: the plain order
+  EXPECT_EQ(mi::kernels::sm70::default_band(128, kSms, 16), 1);  // up_gate
+  // Without a device attribute there is nothing to compare the grid against, so the model's band stands.
+  EXPECT_EQ(mi::kernels::sm70::default_band(128, 0, 8), 8);
+}
+
 TEST(Sm70Build, ProbeAndCuda12Recommendation) {
   const auto archs = mi::backend::parse_cuda_architectures("70-real,80-real");
   mi::backend::DeviceInfo d;
