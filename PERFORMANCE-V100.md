@@ -16,6 +16,7 @@ What the kernels are and how they work is in [docs/sm70.md](docs/sm70.md); this 
 |---|---|---|---|
 | Banded INT8 GEMM tile order, for grids narrower than the device in N tiles | **−2.9 %** over the four DiT GEMMs at 8484 rows | on | `MI_SM70_INT8_BAND=1` |
 | 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | on | `MI_SM70_ATTN_TE_ROWS=64` |
+| Skipping the output rescale when a tile does not raise the running max | **0.55 %** on the DiT's three sequence sets, and bit-exact | on | not a knob: `x * 1.0f` is the identity, so the multiply is simply not issued |
 | `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | on | `MI_SM70_ATTN_L2_PREFETCH=0` |
 
 All three are on by default since they were measured, and each can be turned off with the knob in the last column. None of
@@ -43,6 +44,24 @@ the four measured widths.
 
 An earlier three-round run had the same change at 5.1 %; the split above is the one that repeated, and the difference
 between the two is the measurement, not the kernel — see the error section below.
+
+### Skipping the softmax rescale
+
+Every tile multiplied the whole output accumulator by `alpha`, 64 multiplies per thread at `head_dim 128`, and `alpha` is
+`exp2f((m_old - m_new) * log2e)` — exactly `1.0f` whenever the tile did not raise the running max. A tile raises it with
+probability `1/t` at tile `t`, so the expected number of rescales over `n` tiles is the harmonic number of `n`: about six
+of 387 at 12,377 keys, i.e. 98 % of tiles skip. Best of three rounds, milliseconds:
+
+| | L_8581 | L_12377 | L_12377_8297 | total |
+|---|---|---|---|---|
+| before | 33.058 | 67.598 | 97.069 | 197.725 |
+| after | 32.862 | 67.229 | 96.544 | **196.637** |
+| | −0.59 % | −0.55 % | −0.54 % | **−0.55 %** |
+
+Small, consistent, and bit-exact — but its *diagnostic* value is larger than its size. The kernel runs at 22 % of peak with
+a serial QK → softmax → PV chain per tile, and removing 64 of that chain's multiplies on 98 % of tiles bought half a
+percent. So the ALU in that chain was already fully hidden behind the MMAs; what the SM waits for is memory. That is what
+made the fills, not the arithmetic, the thing to pipeline.
 
 ### The text encoder's attention tile
 
@@ -199,5 +218,10 @@ tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the 
 2. **A shorter lead for the GEMM hint.** One fold group is 32 stages too early (see above); one or two stages is what
    the pipeline could use, and reaching that means hooking the iteration rather than the fold boundary. Cheap to try once
    there is a hook: the instruction and its addressing are already worth 0 registers.
-3. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
+3. **The two-tile attention pipeline** (`MI_SM70_ATTN_DIT_PIPE=1`), implemented and unmeasured. It runs the
+   `head_dim 128` kernel at 128 rows with three K slots and two V slots, so the QK of tile *t+1* issues its MMAs and then
+   tile *t* runs its softmax on the other score set, while the fills of K(*t+2*) and V(*t+1*) land before the single
+   barrier. 209 registers, no spill, 91,648 B — one block. It is the only remaining idea whose mechanism matches the
+   roofline above; the risk is the K/V re-read at 1.5× the 192-row tile's.
+4. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
    a V100 against the 10.7–19.4 here, i.e. 38–57 % of peak versus 8.6–15.5 %.

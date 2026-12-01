@@ -212,6 +212,211 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
   }
 }
 
+// The two-tile pipeline, head_dim 128 only: MI_SM70_ATTN_DIT_PIPE=1. The single-tile kernel above spends every tile in a
+// chain of QK -> softmax -> PV with one fill in front of it, and at 22% of peak the SM has nothing else to issue while it
+// waits. Here the work of tile t overlaps the work of its neighbours: the K the QK of t+1 needs was filled an iteration
+// earlier, so that QK issues its MMAs and then tile t's softmax runs its ALU on the other score set; the fills of K(t+2)
+// and V(t+1) are issued before any of it and land before the single barrier at the end of the tile. K therefore holds
+// three slots (t, t+1, filling t+2) and V two, since V(t+1) is only read by PV(t+1).
+//
+// It is a separate kernel rather than a mode inside the one above, for the same reason the prefetch is a second
+// instantiation: the kernel that was measured must not change shape underneath the numbers taken from it.
+template <int D, int BN, int kBM>
+__global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p) {
+  constexpr int kThreads = kBM * 2;
+  constexpr int kQStride = D + 8, kVStride = BN + 8;
+  constexpr int kKSlots = 3, kVSlots = 2;
+  using Acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
+  using A = wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major>;
+  using B = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>;
+  extern __shared__ __align__(32) char storage[];
+  __half* qs = reinterpret_cast<__half*>(storage);
+  __half* ks = qs + kBM * kQStride;                 // kKSlots * BN * kQStride
+  __half* vt = ks + kKSlots * BN * kQStride;       // kVSlots * D * kVStride
+  __half* ps = vt + kVSlots * D * kVStride;        // kBM * kVStride
+  const int tid = threadIdx.x, warp = tid / 32;
+  const int batch = blockIdx.y, head = blockIdx.z;
+  const int q_start = p.cu_q[batch], k_start = p.cu_k[batch];
+  const int len_q = p.cu_q[batch + 1] - q_start, len_k = p.cu_k[batch + 1] - k_start;
+  const int row_base = blockIdx.x * kBM;
+  if (row_base >= len_q) return;
+  const int rows = min(kBM, len_q - row_base);
+  const int kv_head = head / (p.heads / p.kv_heads), shift = len_k - len_q;
+
+  // ps is scratch until the first P tile. Encode coordinates into an accumulator fragment once.
+  float* coords = reinterpret_cast<float*>(ps);
+  for (int i = tid; i < 256; i += kThreads) coords[i] = static_cast<float>(i);
+  __syncthreads();
+  Acc positions;
+  wmma::load_matrix_sync(positions, coords, 16, wmma::mem_row_major);
+  int rr[Acc::num_elements], cc[Acc::num_elements];
+#pragma unroll
+  for (int e = 0; e < Acc::num_elements; ++e) {
+    rr[e] = static_cast<int>(positions.x[e]) / 16;
+    cc[e] = static_cast<int>(positions.x[e]) % 16;
+  }
+  for (int i = tid; i < kBM * D; i += kThreads) {
+    const int r = i / D, d = i % D;
+    qs[r * kQStride + d] = __float2half_rn(r < rows
+        ? __bfloat162float(p.q[(q_start + row_base + r) * p.q_row + head * p.q_head + d]) : 0.f);
+  }
+  __syncthreads();
+
+  auto fill_k = [&](int slot, int j0) {
+    __half* dst = ks + slot * BN * kQStride;
+    for (int i = tid; i < BN * D; i += kThreads) {
+      const int j = i / D, d = i % D, token = k_start + j0 + j;
+      dst[j * kQStride + d] = __float2half_rn(j0 + j < len_k
+          ? __bfloat162float(p.k[token * p.k_row + kv_head * p.k_head + d]) : 0.f);
+    }
+  };
+  auto fill_v = [&](int slot, int j0) {
+    __half* dst = vt + slot * D * kVStride;
+    for (int i = tid; i < BN * D; i += kThreads) {
+      const int j = i / D, d = i % D, token = k_start + j0 + j;
+      dst[d * kVStride + j] = __float2half_rn(j0 + j < len_k
+          ? __bfloat162float(p.v[token * p.v_row + kv_head * p.v_head + d]) : 0.f);
+    }
+  };
+  // One score set per tile in flight: QK writes the set of the tile it computes.
+  auto qk = [&](Acc (&s)[BN / 16], int slot) {
+    const __half* src = ks + slot * BN * kQStride;
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) wmma::fill_fragment(s[j], 0.f);
+#pragma unroll
+    for (int d = 0; d < D; d += 16) {
+      A a;
+      wmma::load_matrix_sync(a, qs + warp * 16 * kQStride + d, kQStride);
+#pragma unroll
+      for (int j = 0; j < BN / 16; ++j) {
+        B b;
+        wmma::load_matrix_sync(b, src + j * 16 * kQStride + d, kQStride);
+        wmma::mma_sync(s[j], a, b, s[j]);
+      }
+    }
+  };
+  Acc o[D / 16];
+#pragma unroll
+  for (int d = 0; d < D / 16; ++d) wmma::fill_fragment(o[d], 0.f);
+  float m[2] = {-1e30f, -1e30f}, l[2] = {0.f, 0.f};
+  const int end = p.causal ? min(len_k, max(0, row_base + rows + shift)) : len_k;
+  const int ntiles = (end + BN - 1) / BN;
+
+  // softmax of one tile: masks, the running max, P into ps, the running sum and the output rescale.
+  auto softmax_tile = [&](Acc (&s)[BN / 16], int j0) {
+    float mx[2] = {-1e30f, -1e30f};
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) {
+#pragma unroll
+      for (int e = 0; e < Acc::num_elements; ++e) {
+        const int key = j0 + j * 16 + cc[e], row = row_base + warp * 16 + rr[e];
+        float value = s[j].x[e] * p.scale;
+        if (key >= len_k || (p.causal && key > row + shift)) value = -1e30f;
+        s[j].x[e] = value;
+        mx[(e & 2) / 2] = fmaxf(mx[(e & 2) / 2], value);
+      }
+    }
+    float alpha[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+      mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 8));
+      mx[r] = fmaxf(mx[r], m[r]);
+      alpha[r] = m[r] <= -1e29f ? 0.f : exp2f((m[r] - mx[r]) * kLog2e);
+      m[r] = mx[r];
+    }
+    float sum[2] = {0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < BN / 16; ++j) {
+#pragma unroll
+      for (int e = 0; e < Acc::num_elements; ++e) {
+        const int r = (e & 2) / 2;
+        const float value = s[j].x[e] <= -1e29f ? 0.f : exp2f((s[j].x[e] - m[r]) * kLog2e);
+        sum[r] += value;
+        ps[(warp * 16 + rr[e]) * kVStride + j * 16 + cc[e]] = __float2half_rn(value);
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      sum[r] += __shfl_xor_sync(0xffffffffu, sum[r], 2);
+      sum[r] += __shfl_xor_sync(0xffffffffu, sum[r], 8);
+    }
+    if (__any_sync(0xffffffffu, alpha[0] != 1.f || alpha[1] != 1.f)) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) l[r] = l[r] * alpha[r] + sum[r];
+#pragma unroll
+      for (int d = 0; d < D / 16; ++d) {
+#pragma unroll
+        for (int e = 0; e < Acc::num_elements; ++e) o[d].x[e] *= alpha[(e & 2) / 2];
+      }
+    } else {
+      l[0] += sum[0];
+      l[1] += sum[1];
+    }
+  };
+  auto pv = [&](int slot) {
+    const __half* src = vt + slot * D * kVStride;
+    __syncwarp();  // this warp alone writes and reads its P rows
+#pragma unroll
+    for (int j = 0; j < BN; j += 16) {
+      A a;
+      wmma::load_matrix_sync(a, ps + warp * 16 * kVStride + j, kVStride);
+#pragma unroll
+      for (int d = 0; d < D / 16; ++d) {
+        B b;
+        wmma::load_matrix_sync(b, src + d * 16 * kVStride + j, kVStride);
+        wmma::mma_sync(o[d], a, b, o[d]);
+      }
+    }
+  };
+
+  // Two score sets, named rather than indexed: an array of fragments subscripted by a runtime parity lands in local memory
+  // (it cost 128 bytes of spill per thread), so the loop is unrolled in pairs and the parity is a compile-time choice.
+  Acc s0[BN / 16], s1[BN / 16];
+  auto tile = [&](Acc (&cur)[BN / 16], Acc (&nxt)[BN / 16], int t) {
+    const int j0 = t * BN;
+    if (t + 2 < ntiles) fill_k((t + 2) % kKSlots, j0 + 2 * BN);
+    if (t + 1 < ntiles) {
+      fill_v((t + 1) % kVSlots, j0 + BN);
+      qk(nxt, (t + 1) % kKSlots);
+    }
+    softmax_tile(cur, j0);
+    pv(t % kVSlots);
+    __syncthreads();
+  };
+  int t = 0;
+  if (ntiles > 0) {
+    fill_k(0, 0);
+    fill_v(0, 0);
+    __syncthreads();
+    if (ntiles > 1) fill_k(1, BN);
+    qk(s0, 0);
+  }
+  for (; t + 1 < ntiles; t += 2) {
+    tile(s0, s1, t);
+    tile(s1, s0, t + 1);
+  }
+  if (t < ntiles) tile(s0, s1, t);
+#pragma unroll
+  for (int e = 0; e < Acc::num_elements; ++e) {
+    const int r = (e & 2) / 2, row = warp * 16 + rr[e];
+    if (row < rows) {
+      const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
+#pragma unroll
+      for (int d = 0; d < D / 16; ++d) {
+        p.o[(q_start + row_base + row) * p.o_row + head * p.o_head + d * 16 + cc[e]] = __float2bfloat16_rn(o[d].x[e] * inv);
+      }
+      if (cc[e] == 0 && p.lse) p.lse[static_cast<std::int64_t>(head) * p.total_q + q_start + row_base + row] =
+          l[r] > 0.f ? m[r] + logf(l[r]) : INFINITY;
+    }
+  }
+}
+
+// The pipeline's shared memory: Q rows, three K slots, two V slots and the padded P tile.
+constexpr int smem_bytes_pipe(int D, int BN, int kBM) {
+  return ((kBM + 3 * BN) * (D + 8) + (2 * D + kBM) * (BN + 8)) * static_cast<int>(sizeof(__half));
+}
+
 // The dynamic shared memory of one tile: Q rows, the K tile, the transposed V tile and the padded P tile.
 constexpr int smem_bytes(int D, int BN, int kBM) {
   return ((kBM + BN) * (D + 8) + (D + kBM) * (BN + 8)) * static_cast<int>(sizeof(__half));
@@ -227,6 +432,24 @@ void launch(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStrea
   const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
                   static_cast<unsigned>(p.heads));
   kernel<<<grid, kThreads, bytes, stream>>>(p);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+// MI_SM70_ATTN_DIT_PIPE=1 runs the head_dim-128 kernel as the two-tile pipeline above instead of the single-tile loop.
+bool dit_pipe() {
+  static const bool on = bench::is("MI_SM70_ATTN_DIT_PIPE", "1");
+  return on;
+}
+
+void launch_pipe(const Params& p, int max_seqlen, int batch, cudaStream_t stream) {
+  constexpr int kBM = 128, BN = 32;
+  constexpr int bytes = smem_bytes_pipe(128, BN, kBM);
+  static_assert(bytes <= 96 * 1024);
+  auto kernel = &attention_pipe_kernel<128, BN, kBM>;
+  set_max_dynamic_smem<bytes>(kernel);
+  const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
+                  static_cast<unsigned>(p.heads));
+  kernel<<<grid, kBM * 2, bytes, stream>>>(p);
   MI_CUDA_CHECK_LAUNCH();
 }
 
@@ -304,7 +527,9 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   // cp.async, so that is the default; MI_SM70_ATTN_L2_PREFETCH=0 turns it off and gets back the kernel without the hint.
   // Read once per process like the other knobs (bench_env.h).
   static const bool prefetch = !bench::is("MI_SM70_ATTN_L2_PREFETCH", "0");
-  if (head_dim == 128) {
+  if (head_dim == 128 && dit_pipe()) {
+    launch_pipe(p, max_seqlen, batch, stream);
+  } else if (head_dim == 128) {
     const DitRows rows = dit_rows();
     const bool long_enough = max_seqlen >= 1024;
     if (rows == DitRows::k64) launch<128, 32, 64>(p, max_seqlen, batch, prefetch, stream);
@@ -355,6 +580,8 @@ void append_attention_facts(std::vector<KernelFacts>& out) {
       smem_bytes(128, 16, 96));
   add("attn D128 96x16 pf", reinterpret_cast<const void*>(&attention_kernel<128, 16, 96, true>), 96 * 2,
       smem_bytes(128, 16, 96));
+  add("attn D128 128x32 pipe", reinterpret_cast<const void*>(&attention_pipe_kernel<128, 32, 128>), 128 * 2,
+      smem_bytes_pipe(128, 32, 128));
   add("attn D128 64x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 64, true>), 64 * 2,
       smem_bytes(128, 32, 64));
   add("attn D128 128x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 128, true>), 128 * 2,

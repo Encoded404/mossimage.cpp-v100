@@ -13,6 +13,7 @@
 #   dit   the DiT's non-causal head_dim-128 attention at the 1024^2 and 2048^2 sequence lengths, which is the other half
 #         of what MI_SM70_ATTN_L2_PREFETCH reaches (that kernel runs 12 warps). Knobs: MI_SM70_ATTN_DIT_ROWS (64 = the
 #         four-warp tile that fits two blocks per SM, at three times the K/V re-read; 192, twelve warps, is the default);
+#         MI_SM70_ATTN_DIT_PIPE (1 = the two-tile pipeline, 128 rows, one block),
 #         MI_SM70_ATTN_TE_ROWS does not apply.
 #
 # Read the ms and the harness's TFLOPS, not its "% of peak" column: that one is a per-architecture constant. The
@@ -225,6 +226,7 @@ shipped|
 prefetch=0|MI_SM70_ATTN_L2_PREFETCH=0
 rows=64|MI_SM70_ATTN_DIT_ROWS=64
 rows=96|MI_SM70_ATTN_DIT_ROWS=96
+pipe=1|MI_SM70_ATTN_DIT_PIPE=1
 rows=96x16|MI_SM70_ATTN_DIT_ROWS=96x16
 rows=64+prefetch=0|MI_SM70_ATTN_DIT_ROWS=64 MI_SM70_ATTN_L2_PREFETCH=0
 EOF
