@@ -14,7 +14,7 @@
 #include "kernels/sm70/banded_tile.h"
 #include "kernels/sm70/bench_env.h"
 
-// Set by cmake/modules/sm70.cmake from MOSSINFER_SM70_WIDE (on by default): the 16-warp mainloop below.
+// Set by cmake/modules/sm70.cmake from MOSSINFER_SM70_WIDE (on in a Volta build): the 16-warp mainloop below.
 #ifndef MOSSINFER_SM70_WIDE
 #define MOSSINFER_SM70_WIDE 0
 #endif
