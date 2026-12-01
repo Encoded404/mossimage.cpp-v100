@@ -1107,6 +1107,20 @@ TEST(GpuQuantKernels, Throughput) {
       line((std::string("int8 ") + quant::int8_tile_name(tile)).c_str(), ms[2 + i], true, ms[1].ms);
       ++i;
     }
+    // What the epilogue costs at this shape, which is the only way to separate it from the tile and band effects: the
+    // same GEMM through a plain epilogue and, where the gate and residual buffers fit (n at most 3072, which is where the
+    // DiT's o and down sites are), through the gated residual one. o is the site cuBLASLt beats, and its epilogue is the
+    // one difference a tile or band sweep cannot show.
+    {
+      std::vector<std::function<void()>> ep = {[&] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr); }};
+      const char* ep_names[] = {"epilogue plain", "epilogue gated+residual"};
+      if (s.n <= 3072)
+        ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr); });
+      const std::vector<Rate> e = steady(timer, ep, 1);
+      for (std::size_t k = 0; k < e.size(); ++k)
+        std::printf("[quant perf]   %-20s %6.3f ms  (%+.3f against int8 auto at this shape)\n", ep_names[k], e[k].ms,
+                    e[k].ms - ms[2].ms);
+    }
     int8_sum += ms[2].ms;
     bf16_sum += ms[1].ms;
     RecordProperty(std::string("int8 speedup ") + s.name, std::to_string(ms[1].ms / ms[2].ms));
@@ -1184,6 +1198,84 @@ TEST(GpuQuantKernels, Throughput) {
     for (std::size_t i = 2; i < ms.size(); ++i) std::printf(" %.3f", ms[i].ms);
     std::printf(" ms\n");
   }
+}
+
+// What the rotate+quantize kernel's bandwidth goes to. It moves 3 bytes per element (bf16 in, int8 out) and reaches about
+// 420 GB/s on a V100 -- under half of the card's -- for a streaming op with no reuse, so either the per-element division
+// that its bit-exactness pins, or the 16x16 shared-memory transpose its layout needs, is paying for the rest. These three
+// probes bracket it with the same traffic and the same block shape as the real kernel: stream only, stream plus the
+// division, and stream plus the transpose. They compute the wrong numbers on purpose; they exist to be timed.
+namespace rotate_probe {
+
+__device__ __forceinline__ void transpose16(float* tile, float (&v)[16], int h) {
+#pragma unroll
+  for (int j = 0; j < 16; ++j) tile[j * 17 + h] = v[j];
+  __syncwarp();
+#pragma unroll
+  for (int j = 0; j < 16; ++j) v[j] = tile[h * 17 + j];
+  __syncwarp();
+}
+
+// kMode 0: load and store only. 1: plus a correctly rounded division per element. 2: plus the transpose.
+template <int kMode>
+__global__ void probe_kernel(const __nv_bfloat16* x, std::int64_t ldx, std::int8_t* q, std::int64_t ldq, int groups,
+                            float scale) {
+  extern __shared__ float tiles[];  // two 16x17 tiles per warp
+  const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
+  const int half = lane >> 4, h = lane & 15;
+  const int t = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (t >= groups) return;
+  const std::int64_t row = blockIdx.y;
+  float* tile = tiles + (2 * warp + half) * 16 * 17;
+  float v[16];
+  const auto* src = reinterpret_cast<const uint4*>(x + row * ldx + t * 16);
+  const uint4 raw = *src;
+  const auto* halves = reinterpret_cast<const __nv_bfloat16*>(&raw);
+#pragma unroll
+  for (int j = 0; j < 16; ++j) v[j] = __bfloat162float(halves[j]);
+  if constexpr (kMode == 1) {
+#pragma unroll
+    for (int j = 0; j < 16; ++j) v[j] = nearbyintf(__bfloat162float(__float2bfloat16_rn(__fdiv_rn(v[j], scale))));
+  } else if constexpr (kMode == 2) {
+    transpose16(tile, v, h);
+  }
+  std::int8_t bytes[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) bytes[j] = static_cast<std::int8_t>(fminf(127.0f, fmaxf(-128.0f, v[j])));
+  *reinterpret_cast<uint4*>(q + row * ldq + t * 16) = *reinterpret_cast<const uint4*>(bytes);
+}
+
+}  // namespace rotate_probe
+
+TEST(GpuQuantKernels, RotateQuantizeDecomposed) {
+  MI_REQUIRE_PERF();
+  constexpr std::int64_t m = kM1024;
+  constexpr int k = 3072;
+  Buf<std::uint16_t> xb = dev_act(31, m, k);
+  Buf<std::int8_t> q8(static_cast<std::size_t>(m * k));
+  Buf<float> s8(static_cast<std::size_t>(m));
+  const __nv_bfloat16* x_ptr = as_bf16(xb);
+  const int groups = k / 16, warps = 8;
+  const std::size_t smem = sizeof(float) * 2 * 16 * 17 * warps;
+  const dim3 grid(static_cast<unsigned>((groups + warps * 32 - 1) / (warps * 32)), static_cast<unsigned>(m));
+  const auto probe = [&](int mode) {
+    switch (mode) {
+      case 0: rotate_probe::probe_kernel<0><<<grid, warps * 32, smem>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
+      case 1: rotate_probe::probe_kernel<1><<<grid, warps * 32, smem>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
+      default: rotate_probe::probe_kernel<2><<<grid, warps * 32, smem>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
+    }
+    MI_CUDA_CHECK_LAUNCH();
+  };
+  Timer timer;
+  const std::vector<std::function<void()>> fns = {
+      [&] { quant::rotate_quantize(x_ptr, k, q8.get(), k, s8.get(), m, k, nullptr); },
+      [&] { probe(0); }, [&] { probe(1); }, [&] { probe(2); },
+  };
+  const std::vector<Rate> r = steady(timer, fns);
+  const char* names[] = {"rotate_quantize (whole kernel)", "probe stream only", "probe stream + division", "probe stream + transpose"};
+  const double bytes = 3.0 * static_cast<double>(m) * k;
+  for (std::size_t i = 0; i < r.size(); ++i)
+    std::printf("[rotate perf] %-30s %6.3f ms %6.0f GB/s\n", names[i], r[i].ms, bytes / r[i].ms / 1e6);
 }
 
 // The sustained rate under a long INT8 GEMM loop vs the same for bf16 (ffn_down shape, 1024^2 CFG batch). Clocks and
