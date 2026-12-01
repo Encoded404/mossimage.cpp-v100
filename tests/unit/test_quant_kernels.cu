@@ -1050,6 +1050,18 @@ TEST(GpuQuantKernels, Throughput) {
     int kind;  // 0 plain (qkv), 1 gated residual (o, down), 2 SiTU-GLU (up_gate)
   };
   const Site sites[] = {{"qkv", 9216, 3072, 0}, {"o", 3072, 3072, 1}, {"up_gate", 16384, 3072, 2}, {"down", 3072, 8192, 1}};
+  // sm_7x runs the engine's bf16 tier as fp16 with fp32 accumulation, and kernels::Gemm::linear takes an f16 weight
+  // there (the loader converts it once: sm75::convert_weight_inplace). Convert the one weight buffer the same way, in
+  // place and once, so the reference column measures the cuBLASLt path the engine actually runs on this device. Above
+  // 7.x it stays bf16.
+  const DType w_dtype = mi::kernels::sm75::turing() ? DType::kF16 : DType::kBF16;
+  if (w_dtype == DType::kF16) {
+    mi::kernels::sm75::convert_bf16_to_f16(wb.get(), wb.get(), nmax * kmax, nullptr);
+    MI_CUDA_CHECK_LAUNCH();
+  }
+  const auto w_view = [&](std::int64_t n, std::int64_t k) {
+    return Tensor::view(wb.get(), w_dtype, mi::Device::kCUDA, {n, k});
+  };
   double int8_sum = 0, bf16_sum = 0;
   // Warm up into the power-capped steady state before ranking tiles.
   for (const double t0 = wall_seconds(); wall_seconds() - t0 < 2.0;) {
@@ -1057,7 +1069,7 @@ TEST(GpuQuantKernels, Throughput) {
   }
   for (const Site& s : sites) {
     const quant::Int8Operands o = Int8Operands_for(xq, xs, wq, wsc, m, s.n, s.k);
-    const Tensor x_t = view_bf16(xb.get(), m, s.k), w_t = view_bf16(wb.get(), s.n, s.k);
+    const Tensor x_t = view_bf16(xb.get(), m, s.k), w_t = w_view(s.n, s.k);
     const Tensor out_t = view_bf16(out.get(), m, s.kind == 2 ? s.n / 2 : s.n), res_t = view_bf16(res.get(), m, 3072);
     const Tensor big_t = view_bf16(out.get(), m, s.n), gate_t = Tensor::view(gate.get(), DType::kBF16, mi::Device::kCUDA, {std::int64_t{3072}});
     const auto int8_run = [&](Int8Tile tile) {
@@ -1159,7 +1171,7 @@ TEST(GpuQuantKernels, Throughput) {
   // Text-encoder shapes, kAuto INT8 vs cuBLASLt bf16.
   for (const ModelShape& s : kTeShapes) {
     const quant::Int8Operands o = Int8Operands_for(xq, xs, wq, wsc, s.m, s.n, s.k);
-    const Tensor x_t = view_bf16(xb.get(), s.m, s.k), w_t = view_bf16(wb.get(), s.n, s.k), o_t = view_bf16(out.get(), s.m, s.n);
+    const Tensor x_t = view_bf16(xb.get(), s.m, s.k), w_t = w_view(s.n, s.k), o_t = view_bf16(out.get(), s.m, s.n);
     const double ops = 2.0 * static_cast<double>(s.m * s.n) * static_cast<double>(s.k);
     std::vector<std::function<void()>> fns = {[&] { gemm.linear(o_t, x_t, w_t, nullptr, ws.get(), ws.size(), nullptr); }};
     for (Int8Tile tile : all_tiles()) fns.push_back([&, tile] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr, tile); });
@@ -1185,7 +1197,14 @@ TEST(GpuQuantKernels, SustainedClock) {
   Buf<std::uint16_t> xb = dev_act(8, m, k), wb = dev_act(9, n, k), out(static_cast<std::size_t>(m * n));
   mi::kernels::Gemm gemm;
   mi::DeviceBuffer ws(mi::kernels::Gemm::kWorkspaceBytes);
-  const Tensor x_t = view_bf16(xb.get(), m, k), w_t = view_bf16(wb.get(), n, k), o_t = view_bf16(out.get(), m, n);
+  // fp16 on sm_7x, where kernels::Gemm::linear takes an f16 weight (see GpuQuantKernels.Throughput).
+  const DType w_dtype = mi::kernels::sm75::turing() ? DType::kF16 : DType::kBF16;
+  if (w_dtype == DType::kF16) {
+    mi::kernels::sm75::convert_bf16_to_f16(wb.get(), wb.get(), n * k, nullptr);
+    MI_CUDA_CHECK_LAUNCH();
+  }
+  const Tensor x_t = view_bf16(xb.get(), m, k), o_t = view_bf16(out.get(), m, n);
+  const Tensor w_t = Tensor::view(wb.get(), w_dtype, mi::Device::kCUDA, {n, k});
   const double ops = 2.0 * static_cast<double>(m * n) * static_cast<double>(k);
   Timer timer;
   const auto loop = [&](const char* name, const std::function<void()>& fn) {
