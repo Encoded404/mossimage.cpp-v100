@@ -29,6 +29,7 @@ Lowest VRAM against normal use at 1024×1024. `min_memory` streams the DiT and c
 
 - [docs/integration.md](docs/integration.md): building the engine into an application. Start here.
 - [docs/sm70.md](docs/sm70.md): Volta (Tesla V100) support: CUDA 12 build, exact INT8 accumulation, validation and performance.
+- [PERFORMANCE-V100.md](PERFORMANCE-V100.md): what each V100 speed change was worth, measured on one Tesla V100-PCIE-32GB, including what did not work and how large the measurement error is.
 - [docs/sm75.md](docs/sm75.md): Turing (compute capability 7.5) support: build and package, what runs, measured speed on an RTX 2080 Ti, limitations.
 - [docs/vulkan.md](docs/vulkan.md): `moss-infer-vulkan`, the Vulkan fallback for GPUs the CUDA engine does not support.
 - [docs/hip.md](docs/hip.md): `moss-infer-hip`, the ROCm program for AMD GPUs on Linux: built for gfx1100, gfx1200 and gfx1201, validated on gfx1200 (RX 9060 XT).

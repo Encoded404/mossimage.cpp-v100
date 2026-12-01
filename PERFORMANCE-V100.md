@@ -1,0 +1,158 @@
+# Speed improvements on a single Tesla V100
+
+Every figure on this page was measured on **one** card: a Tesla V100-PCIE-32GB (80 SMs, 6 MiB of L2, 900 GB/s, the
+250 W PCIe power cap), driver 580.159.04, CUDA 12.9, built with `-DMOSSINFER_SM70=ON`. Nothing here is multi-GPU, uses
+NVLink, or was measured on an SXM2; a second card would change the arithmetic and the clocks both. Where a number is
+quoted from an SXM2 it says so.
+
+The workload is MOSS-Image SFT, the Comfy-Org INT8 ConvRot DiT and the Qwen3.5 9B W4A8 text encoder, quality tier `high`,
+exact attention, Euler, CFG 3.
+
+What the kernels are and how they work is in [docs/sm70.md](docs/sm70.md); this page is what each change was worth.
+
+## Worth turning on
+
+| Change | Measured on the V100 | Default | Undo |
+|---|---|---|---|
+| Banded INT8 GEMM tile order, for grids narrower than the device in N tiles | **−2.9 %** over the four DiT GEMMs at 8484 rows | on | `MI_SM70_INT8_BAND=1` |
+| 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | 64 rows | `MI_SM70_ATTN_TE_ROWS=96` |
+| `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | off | `MI_SM70_ATTN_L2_PREFETCH=1` |
+
+None of the three changes a result. The band only reorders CTAs, the row count only changes which tile a block of query
+rows lands in, and the prefetch is a cache hint: [docs/sm70.md](docs/sm70.md) records the bijection test for the order
+and the exact int32 accumulation that all three preserve.
+
+### The INT8 GEMM's tile order
+
+The banded order trades the weight-tile sharing inside a wave, where the plain order's CTAs all read one weight tile,
+for activation reuse across waves. Best of five interleaved rounds, milliseconds per site:
+
+| Site | plain order | banded (8) | |
+|---|---|---|---|
+| `qkv` 9216×3072 | 8.342 | 7.858 | −5.8 % |
+| `o` 3072×3072 | 3.358 | 3.050 | −9.2 % |
+| `up_gate` 16384×3072 | **15.676** | 15.859 | +1.2 %, left plain |
+| `down` 3072×8192 | 7.219 | 6.869 | −4.8 % |
+| **total** | **34.595** | **33.636** | **−2.9 %** |
+
+`up_gate` is the shape where it does not pay, and it is the largest of the four, so banding every grid would have turned
+three wins into a wash. The default therefore bands only while the grid is narrower than the device in N tiles — 24 and
+72 here, not 128 — which is what makes the table read −2.9 % instead of ~0 %. `Sm70Build.BandFollowsTheGridWidth` pins
+the four measured widths.
+
+An earlier three-round run had the same change at 5.1 %; the split above is the one that repeated, and the difference
+between the two is the measurement, not the kernel — see the error section below.
+
+### The text encoder's attention tile
+
+The causal `head_dim 256` kernel ran four warps per CTA on a four-scheduler SM, one CTA per SM at 74.5 KiB of the 96 KiB
+shared-memory budget. Ninety-six query rows makes it six warps at 93.5 KiB, which is the ceiling in that direction:
+
+| Prompt | 64 rows | 96 rows | |
+|---|---|---|---|
+| 2048 | 3.212 | 2.438 | 1.32× |
+| 8192 | 41.124 | 28.397 | 1.45× |
+| 4096 + 4096 | 20.742 | 14.561 | 1.42× |
+| **total** | **65.078** | **45.396** | **1.43×** |
+
+Same arithmetic on the same operands, and the gain grows with prompt length, as a kernel with too few warps should.
+It is nearly free either way — the encoder runs once per generation, 0.8 ms at 2048 tokens and 13 ms at 8192 — so this
+is a win to take rather than one that moves the step.
+
+### The L2 prefetch
+
+The K/V fill is exposed for the same reason Volta has no `cp.async`: the tile is loaded, the block waits, and only then
+does the tile compute. At `head_dim 256` a tile is 32 KiB of global traffic against roughly 2,000 cycles of tensor-core
+work, so there is something to overlap. `MI_SM70_ATTN_L2_PREFETCH=1` issues `prefetch.global.L2` hints for the next
+tile's rows while the current one runs its QK, softmax and PV phases: one 128-byte line per thread per operand, two
+instructions per thread per tile, 0–2 registers and no spill (the kernel is instantiated twice, so the shipped path
+keeps the registers it was measured at). Best of three interleaved rounds, milliseconds:
+
+| Prompt | 64 rows | + prefetch | 96 rows | + prefetch |
+|---|---|---|---|---|
+| 2048 | 3.177 | 3.107 (−2.2 %) | 2.433 | 2.410 (−0.9 %) |
+| 8192 | 40.911 | 40.072 (−2.1 %) | 28.306 | 28.066 (−0.8 %) |
+| 4096 + 4096 | 20.715 | 20.405 (−1.5 %) | 14.558 | 14.460 (−0.7 %) |
+| **total** | **64.803** | **63.584 (−1.9 %)** | **45.297** | **44.936 (−0.8 %)** |
+
+Two things are worth reading out of that. The gain is consistent in every shape and both tiles, so it is a real 1–2 %,
+not noise — but it halves once the row-count change is in place, because six warps hide more of the fill than four do,
+which is also why the longer prompts gain least (their fills are already spread over more rounds). It stays off by
+default because a hint competes for L2 with the current tile's own loads, and a 0.8 % effect on a kernel that is a sixth
+of the step is not worth taking on trust: the A/B is two processes and a minute.
+
+Both attention kernels carry the hint, all four tile instantiations, so the DiT's `head_dim 128` path has it as well:
+
+```sh
+tools/bench-sm70.sh -t attn -n 3 -w 300 -o shipped,rows=96,prefetch=1,prefetch=1+rows=96
+tools/bench-sm70.sh -t dit  -n 3 -w 300 -o shipped,prefetch=1
+```
+
+The DiT case is the one where it has least to do: a quarter of the text encoder's K/V per token, 12 warps per CTA
+already, and a head's K/V at 4096 tokens is 6 MiB against 6 MiB of L2.
+
+## What did not work
+
+| Attempt | Result |
+|---|---|
+| 16-warp INT8 mainloop (512 threads, folded int32 sums) | **0.86×**, 43.6 against 37.5 ms |
+| The 64×128 tile at 8484 rows | 2.4 % slower than the 128×128 tile, in the same sweep |
+| Band 16 on every grid | 6.6 % with one round, 1.5 % with three, −0.1 % with five interleaved |
+| "INT8 is about twice as slow as bf16 on Volta" | wrong: both tiers run fp16 tensor cores there |
+
+The 16-warp mainloop is the interesting failure. It halves the registers per thread, 240 down to 111, which is what
+lets a 512-thread CTA fit at all, but it pays for that with the whole 96 KiB of shared memory, so the block has no L1,
+and it folds 64 KiB of int32 sums through shared memory four times per K. It stays behind `MI_SM70_INT8_WARPS=16` for a
+shape where the trade flips. The 64×128 tile measured 39.404 ms against 38.481 ms for the 128×128 one in the same
+sweep, so the `M >= 1024` rule stands.
+
+Band 16 is the measurement error made visible: 6.6 % ahead in the first single-round sweep, 1.5 % with three rounds,
+and −0.1 % once the rounds were interleaved, with `up_gate` 6.9 % slower throughout. The early figure was the drift
+between settings, not the band.
+
+## What the card actually does
+
+- INT8 GEMM at 8484 rows: **47.7–59.1 TFLOP/s**, i.e. 38–47 % of the V100's 125 TFLOP/s dense fp16 peak.
+- Text encoder attention (causal, `head_dim 256`): **10.7–19.4 TFLOP/s**, i.e. 8.6–15.5 %, after the row-count change.
+- The step: 42 blocks of these four GEMMs at the shipped order are 1.58 s, against the 1.88 s step recorded in
+  [docs/sm70.md](docs/sm70.md) — but that 1.88 s was measured on a V100-SXM2-32GB, so the two figures come from different
+  cards and the ~84 % is indicative rather than a decomposition of one run. What it does say is that the GEMMs, not the
+  attention, are where this workload's time goes.
+- The bf16 column of the benchmark on this device is the engine's fp16 tier (fp16 weights, rows converted in chunks
+  inside the GEMM workspace), not a bare cuBLASLt fp16 GEMM, so "vs bf16" here compares two fp16 tensor-core paths.
+
+## How the numbers were taken, and how big their error is
+
+- [`tools/bench-sm70.sh`](tools/bench-sm70.sh) runs each setting in its own process, because the knobs are read once per
+  process: an A/B is two runs, never a `getenv` per launch. `-n` repeats the whole set, interleaved, keeps the best value
+  per cell, and reverses the order every second round with two seconds between rounds — a setting measured at the same
+  point in the sequence every time inherits the previous one's heat.
+- **The error is larger than most of the effects.** A single site can move 20 % between two runs of one setting, and the
+  plain order was once seen at 996 MHz where the banded runs stayed at 1233–1377 MHz. The script prints the clock range
+  under the table for that reason: a fast row that came with a fast clock is not evidence. Effects under ~5 % need the
+  repeats.
+- The attention numbers repeat to 0.4 % between sessions; the GEMM totals to about 4 %.
+
+Reproducing any row of the first table:
+
+```sh
+tools/bench-sm70.sh -n 5 -w 300 -o shipped,plain        # the GEMM order, the rule against the plain order
+tools/bench-sm70.sh -n 3 -t attn -o shipped,rows=96     # the text encoder's tile
+```
+
+## What is still on the table
+
+1. **The DiT's attention occupancy**, and by some distance the largest item. Its `head_dim 128` kernel runs 12 warps in
+   one CTA per SM (166 registers, 86.5 KiB), so every barrier and every softmax stall serialises the whole SM. The
+   redesign that took Turing's 1024² DiT attention call from 32.8 to 14.3 ms — several CTAs per SM, Q fragments loaded
+   from global instead of staged in shared memory — needs its inner loop rewritten for Volta's `m8n8k4` atoms, but
+   nothing else blocks it. The planner puts attention at ~17 % of the DiT's FLOPs at 1024².
+2. **Split-D for the text encoder's `head_dim 256` kernel.** It holds the whole 256-wide fp32 accumulator per warp
+   (245 registers), which is why it can only afford four to six warps; splitting the output dimension across a warp pair
+   halves that and buys the warps back. Pays only at long prompts.
+3. **The same hint in the INT8 GEMM's mainloop.** Its K/V fill is the identical problem — a cooperative global-to-shared
+   copy behind a barrier — and the per-K-step loads, 8 KiB against about a thousand cycles of MMA, are not obviously
+   free. It is a cheaper measurement than it looks (two prefetch instructions per thread per stage) and it sits on 84 %
+   of the step rather than 16 %, so a 2 % gain there is worth more than everything the attention prefetch does.
+4. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
+   a V100 against the 10.7–19.4 here, i.e. 38–57 % of peak versus 8.6–15.5 %.
