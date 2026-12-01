@@ -121,6 +121,7 @@ already, and a head's K/V at 4096 tokens is 6 MiB against 6 MiB of L2.
 | "INT8 is about twice as slow as bf16 on Volta" | wrong: both tiers run fp16 tensor cores there |
 | The same L2 hint one fold group ahead in the INT8 mainloop | **3–4 % slower**, in both orders it was tried in |
 | Two blocks per SM in the DiT's attention kernel | **0.795×**: occupancy is worth 1.35×, and giving up rows to get it costs more |
+| A two-tile pipeline that overlaps the QK of one tile with the softmax of the last | **0.681×**: it is correct, and it spends four warps to buy 1.3 % |
 
 The 16-warp mainloop is the interesting failure. It halves the registers per thread, 240 down to 111, which is what
 lets a 512-thread CTA fit at all, but it pays for that with the whole 96 KiB of shared memory, so the block has no L1,
@@ -167,6 +168,30 @@ shipped tile is already at the number of query rows the SM can hold, and any sec
 deferred: the only variant left with a mechanism is 96 rows with a 32-key tile (the streamed-Q change, 35,840 bytes), which
 would match the 192-row tile's warps and rows-in-flight while paying only L2 traffic for the second read of K/V — bounded
 above by the 96x16 measurement, i.e. roughly parity.
+
+The pipeline result is worth stating plainly, because it is the error the rest of this page corrects. It ran the
+`head_dim 128` kernel at 128 rows with three K slots and two V slots, so tile *t+1*'s QK issues its MMAs before tile *t*'s
+softmax — the overlap the single-tile loop cannot express — and it is *correct*: 12 of 12 correctness tests pass, cosine
+0.9999986 against torch SDPA and against an fp32 reference at 12,377 tokens. It is also 0.681×, worse than the 64-row tile.
+Going from 192 to 128 rows cost four of the twelve warps, and the overlap was worth the 1.3 % the prefetch hint had already
+told us a hidden fill is worth.
+
+Laid beside the other tiles, every DiT result here collapses to one variable:
+
+| setting | warps per SM | K/V re-read | ms | relative |
+|---|---|---|---|---|
+| `rows=96` | 6 | 2× | 335.607 | 0.589× |
+| `rows=64` | 8 | 3× | 288.601 | 0.685× |
+| `pipe=1` | 8 | 1.5× | 288.770 | 0.685× |
+| `rows=96x16` | 12 | 2× | 248.605 | 0.795× |
+| shipped | 12 | 1× | 197.725 | 1.000× |
+
+Two settings with the same warp count but double the K/V traffic land within 0.1 % of each other. **Warps are the
+currency.** At 16 % of HBM peak there is nothing for the extra traffic to compete for, which is why the traffic column
+barely moves the result until the warp count is already at twelve. And warps are set by the register file, which the
+shipped tile fills to 97 %. Every attempt to buy warps has to pay in either rows (measured: −32 %) or a cross-warp score
+reduction (24 KiB of shared traffic per tile, or twice the QK work if the scores are duplicated) — the same order as the
+gain. That is the honest ceiling of this structure on this card.
 
 The same run also confirms the attention prefetch on the second kernel: `prefetch=0` is 1.3 % slower, which is the sign and
 the size the text encoder showed.
@@ -218,10 +243,5 @@ tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the 
 2. **A shorter lead for the GEMM hint.** One fold group is 32 stages too early (see above); one or two stages is what
    the pipeline could use, and reaching that means hooking the iteration rather than the fold boundary. Cheap to try once
    there is a hook: the instruction and its addressing are already worth 0 registers.
-3. **The two-tile attention pipeline** (`MI_SM70_ATTN_DIT_PIPE=1`), implemented and unmeasured. It runs the
-   `head_dim 128` kernel at 128 rows with three K slots and two V slots, so the QK of tile *t+1* issues its MMAs and then
-   tile *t* runs its softmax on the other score set, while the fills of K(*t+2*) and V(*t+1*) land before the single
-   barrier. 209 registers, no spill, 91,648 B — one block. It is the only remaining idea whose mechanism matches the
-   roofline above; the risk is the K/V re-read at 1.5× the 192-row tile's.
-4. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
+3. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
    a V100 against the 10.7–19.4 here, i.e. 38–57 % of peak versus 8.6–15.5 %.
