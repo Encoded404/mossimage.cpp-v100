@@ -7,7 +7,8 @@
 #   gemm  the INT8 ConvRot GEMMs at the 8484-row 1024x1024 step (qkv 9216x3072, o 3072x3072, up_gate 16384x3072,
 #         down 3072x8192): ms per site plus the harness's projected step. Knobs: MI_SM70_INT8_BAND (CTA order),
 #         MI_SM70_INT8_TILE (tile shape), MI_SM70_INT8_WARPS (16 = the 16-warp mainloop).
-#   attn  the text encoder's causal head_dim-256 attention at long prompts. Knob: MI_SM70_ATTN_TE_ROWS (96 = six warps).
+#   attn  the text encoder's causal head_dim-256 attention at long prompts. Knobs: MI_SM70_ATTN_TE_ROWS (96 = six
+#         warps), MI_SM70_ATTN_L2_PREFETCH (1 = hint the next K/V tile into L2 from inside the kernel).
 #
 # Read the ms and the harness's TFLOPS, not its "% of peak" column: that one is a per-architecture constant. The
 # projected step replaces the measured bf16 step (MI_QUANT_BF16_STEP_MS, default 1380 ms) with these GEMM times, so it
@@ -139,6 +140,8 @@ attn_settings() {
   cat <<'EOF'
 shipped|
 rows=96|MI_SM70_ATTN_TE_ROWS=96
+prefetch=1|MI_SM70_ATTN_L2_PREFETCH=1
+prefetch=1+rows=96|MI_SM70_ATTN_L2_PREFETCH=1 MI_SM70_ATTN_TE_ROWS=96
 EOF
 }
 

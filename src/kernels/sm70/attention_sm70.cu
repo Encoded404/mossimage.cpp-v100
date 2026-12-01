@@ -19,6 +19,14 @@ namespace {
 namespace wmma = nvcuda::wmma;
 constexpr float kLog2e = 1.4426950408889634f;
 
+// Volta has no cp.async, so a tile's global K/V fetch cannot overlap the previous tile's compute except by hinting the
+// L2 and letting the loads run ahead. The fetch is not small next to the work: at D 256 / BN 32 a tile is 32 KiB of
+// global traffic against roughly 2,000 cycles of tensor-core work, which is why MI_SM70_ATTN_L2_PREFETCH is worth
+// measuring. One 128-byte line per instruction; the caller spreads them over the block.
+__device__ __forceinline__ void prefetch_l2(const void* p) {
+  asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+}
+
 struct Params {
   const __nv_bfloat16* q = nullptr;
   const __nv_bfloat16* k = nullptr;
@@ -36,7 +44,10 @@ struct Params {
   bool causal = false;
 };
 
-template <int D, int BN, int kBM>
+// kPrefetch is a template parameter, not a runtime flag: as a branch, ptxas keeps the prefetch's addressing live on the
+// shipped path too (measured: 7 registers per thread more, and a 16-byte spill in the 192-row tile). Compiled
+// separately, the off instantiation is the kernel that was measured.
+template <int D, int BN, int kBM, bool kPrefetch>
 __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
   constexpr int kThreads = kBM * 2;
   constexpr int kQStride = D + 8, kVStride = BN + 8;
@@ -86,6 +97,23 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
       const bool valid = j0 + j < len_k;
       ks[j * kQStride + d] = __float2half_rn(valid ? __bfloat162float(p.k[token * p.k_row + kv_head * p.k_head + d]) : 0.f);
       vt[d * kVStride + j] = __float2half_rn(valid ? __bfloat162float(p.v[token * p.v_row + kv_head * p.v_head + d]) : 0.f);
+    }
+    if constexpr (kPrefetch) {
+      // Pull the next tile's K/V rows into L2 while the QK, softmax and PV phases of this one run: the tile is
+      // BN * D * 2 bytes, i.e. one 128-byte line per thread at these tile sizes, so each thread issues at most one
+      // hint per pointer and there is no loop to keep live across the barrier.
+      constexpr int kLineElems = 128 / static_cast<int>(sizeof(__nv_bfloat16));  // one cache line
+      constexpr int kLines = BN * D / kLineElems;                                // the tile is a whole number of them
+      static_assert(BN * D % kLineElems == 0);
+      static_assert(kLines <= kThreads);  // one line per thread, no loop
+      const int next = j0 + BN;
+      if (next < end && tid < kLines) {
+        const int j = tid * kLineElems / D, d = tid * kLineElems % D;
+        if (next + j < len_k) {
+          prefetch_l2(p.k + static_cast<std::int64_t>(k_start + next + j) * p.k_row + kv_head * p.k_head + d);
+          prefetch_l2(p.v + static_cast<std::int64_t>(k_start + next + j) * p.v_row + kv_head * p.v_head + d);
+        }
+      }
     }
     __syncthreads();
     Acc s[BN / 16];
@@ -174,12 +202,17 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
   }
 }
 
+// The dynamic shared memory of one tile: Q rows, the K tile, the transposed V tile and the padded P tile.
+constexpr int smem_bytes(int D, int BN, int kBM) {
+  return ((kBM + BN) * (D + 8) + (D + kBM) * (BN + 8)) * static_cast<int>(sizeof(__half));
+}
+
 template <int D, int BN, int kBM>
-void launch(const Params& p, int max_seqlen, int batch, cudaStream_t stream) {
+void launch(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStream_t stream) {
   constexpr int kThreads = kBM * 2;
-  constexpr int bytes = ((kBM + BN) * (D + 8) + (D + kBM) * (BN + 8)) * sizeof(__half);
+  constexpr int bytes = smem_bytes(D, BN, kBM);
   static_assert(bytes <= 96 * 1024);
-  auto kernel = &attention_kernel<D, BN, kBM>;
+  auto kernel = prefetch ? &attention_kernel<D, BN, kBM, true> : &attention_kernel<D, BN, kBM, false>;
   set_max_dynamic_smem<bytes>(kernel);
   const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
                   static_cast<unsigned>(p.heads));
@@ -238,15 +271,18 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   p.causal = causal;
   const int batch = static_cast<int>(cu_seqlens_q.dim(0) - 1);
 
+  // MI_SM70_ATTN_L2_PREFETCH=1, read once per process like the other knobs (bench_env.h): hint the next K/V tile into
+  // L2 from inside the kernel, the only overlap Volta offers without cp.async. Off is the shipped behaviour.
+  static const bool prefetch = bench::is("MI_SM70_ATTN_L2_PREFETCH", "1");
   if (head_dim == 128) {
-    if (max_seqlen >= 1024) launch<128, 32, 192>(p, max_seqlen, batch, stream);
-    else launch<128, 32, 128>(p, max_seqlen, batch, stream);
+    if (max_seqlen >= 1024) launch<128, 32, 192>(p, max_seqlen, batch, prefetch, stream);
+    else launch<128, 32, 128>(p, max_seqlen, batch, prefetch, stream);
   } else if (te_rows_wide()) {
     // Six warps instead of four at 95,744 of Volta's 98,304 bytes of shared memory, and a third less K/V re-read per
     // query row: the text encoder's long-prompt case (docs/sm70.md). Default: the shipped 64 rows.
-    launch<256, 32, 96>(p, max_seqlen, batch, stream);
+    launch<256, 32, 96>(p, max_seqlen, batch, prefetch, stream);
   } else {
-    launch<256, 32, 64>(p, max_seqlen, batch, stream);
+    launch<256, 32, 64>(p, max_seqlen, batch, prefetch, stream);
   }
 }
 
