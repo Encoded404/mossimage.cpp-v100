@@ -164,12 +164,24 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
     for (int r = 0; r < 2; ++r) {
       sum[r] += __shfl_xor_sync(0xffffffffu, sum[r], 2);
       sum[r] += __shfl_xor_sync(0xffffffffu, sum[r], 8);
-      l[r] = l[r] * alpha[r] + sum[r];
     }
+    // Rescale the output and the running sum only when this tile raised the running max. A tile does that with
+    // probability 1/t at tile t, so the expected number of rescales is the harmonic number of the tile count: about six of
+    // 387 tiles at 12,377 keys, i.e. 98% of them skip D/16 * Acc::num_elements = 64 multiplies per thread here.
+    // alpha is exp2f(0) == 1.f exactly when the max did not move, and a multiply by 1.f is the identity in IEEE
+    // arithmetic, so the skip cannot change a result. The vote keeps the whole warp on one path: the max is shared
+    // across a row group's lanes, not across the warp.
+    if (__any_sync(0xffffffffu, alpha[0] != 1.f || alpha[1] != 1.f)) {
 #pragma unroll
-    for (int d = 0; d < D / 16; ++d) {
+      for (int r = 0; r < 2; ++r) l[r] = l[r] * alpha[r] + sum[r];
 #pragma unroll
-      for (int e = 0; e < Acc::num_elements; ++e) o[d].x[e] *= alpha[(e & 2) / 2];
+      for (int d = 0; d < D / 16; ++d) {
+#pragma unroll
+        for (int e = 0; e < Acc::num_elements; ++e) o[d].x[e] *= alpha[(e & 2) / 2];
+      }
+    } else {
+      l[0] += sum[0];
+      l[1] += sum[1];
     }
     __syncwarp();  // this warp alone writes and reads its P rows
 #pragma unroll
