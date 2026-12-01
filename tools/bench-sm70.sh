@@ -8,10 +8,10 @@
 #         down 3072x8192): ms per site plus the harness's projected step. Knobs: MI_SM70_INT8_BAND (CTA order;
 #         `shipped` is the default rule, `plain` the order it used to be), MI_SM70_INT8_L2_PREFETCH (mainloop hint),
 #         MI_SM70_INT8_TILE (tile shape), MI_SM70_INT8_WARPS (16 = the 16-warp mainloop).
-#   attn  the text encoder's causal head_dim-256 attention at long prompts. Knobs: MI_SM70_ATTN_TE_ROWS (96 = six
-#         warps), MI_SM70_ATTN_L2_PREFETCH (1 = hint the next K/V tile into L2 from inside the kernel).
+#   attn  the text encoder's causal head_dim-256 attention at long prompts. Knobs: MI_SM70_ATTN_TE_ROWS (64 = the four-warp
+#         tile; 96, six warps, is the default), MI_SM70_ATTN_L2_PREFETCH (0 = no L2 hint for the next K/V tile).
 #   dit   the DiT's non-causal head_dim-128 attention at the 1024^2 and 2048^2 sequence lengths, which is the other half
-#         of what MI_SM70_ATTN_L2_PREFETCH reaches (that kernel runs 12 warps).
+#         of what MI_SM70_ATTN_L2_PREFETCH reaches (that kernel runs 12 warps). MI_SM70_ATTN_TE_ROWS does not apply.
 #
 # Read the ms and the harness's TFLOPS, not its "% of peak" column: that one is a per-architecture constant. The
 # projected step replaces the measured bf16 step (MI_QUANT_BF16_STEP_MS, default 1380 ms) with these GEMM times, so it
@@ -210,16 +210,16 @@ EOF
 attn_settings() {
   cat <<'EOF'
 shipped|
-rows=96|MI_SM70_ATTN_TE_ROWS=96
-prefetch=1|MI_SM70_ATTN_L2_PREFETCH=1
-prefetch=1+rows=96|MI_SM70_ATTN_L2_PREFETCH=1 MI_SM70_ATTN_TE_ROWS=96
+rows=64|MI_SM70_ATTN_TE_ROWS=64
+prefetch=0|MI_SM70_ATTN_L2_PREFETCH=0
+rows=64+prefetch=0|MI_SM70_ATTN_TE_ROWS=64 MI_SM70_ATTN_L2_PREFETCH=0
 EOF
 }
 
 dit_settings() {
   cat <<'EOF'
 shipped|
-prefetch=1|MI_SM70_ATTN_L2_PREFETCH=1
+prefetch=0|MI_SM70_ATTN_L2_PREFETCH=0
 EOF
 }
 

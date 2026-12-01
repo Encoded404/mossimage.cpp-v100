@@ -15,10 +15,11 @@ What the kernels are and how they work is in [docs/sm70.md](docs/sm70.md); this 
 | Change | Measured on the V100 | Default | Undo |
 |---|---|---|---|
 | Banded INT8 GEMM tile order, for grids narrower than the device in N tiles | **−2.9 %** over the four DiT GEMMs at 8484 rows | on | `MI_SM70_INT8_BAND=1` |
-| 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | 64 rows | `MI_SM70_ATTN_TE_ROWS=96` |
-| `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | off | `MI_SM70_ATTN_L2_PREFETCH=1` |
+| 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | on | `MI_SM70_ATTN_TE_ROWS=64` |
+| `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | on | `MI_SM70_ATTN_L2_PREFETCH=0` |
 
-None of the three changes a result. The band only reorders CTAs, the row count only changes which tile a block of query
+All three are on by default since they were measured, and each can be turned off with the knob in the last column. None of
+them changes a result. The band only reorders CTAs, the row count only changes which tile a block of query
 rows lands in, and the prefetch is a cache hint: [docs/sm70.md](docs/sm70.md) records the bijection test for the order
 and the exact int32 accumulation that all three preserve.
 
@@ -157,8 +158,9 @@ between settings, not the band.
 Reproducing any row of the first table:
 
 ```sh
-tools/bench-sm70.sh -n 5 -w 300 -o shipped,plain        # the GEMM order, the rule against the plain order
-tools/bench-sm70.sh -n 3 -t attn -o shipped,rows=96     # the text encoder's tile
+tools/bench-sm70.sh -n 5 -w 300 -o shipped,plain                          # the GEMM order, the rule against the plain
+tools/bench-sm70.sh -n 3 -t attn -o shipped,rows=64,prefetch=0            # the text encoder's tile, and the hint
+tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the DiT's, where the hint does least
 ```
 
 ## What is still on the table

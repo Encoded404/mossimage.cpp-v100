@@ -220,10 +220,12 @@ void launch(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStrea
 
 bool head_dim_supported(int d) { return d == 128 || d == 256; }
 
-// MI_SM70_ATTN_TE_ROWS=96 selects the wider head_dim-256 tile; once per process, like the INT8 knobs (bench_env.h).
+// The head_dim-256 tile is six warps (96 query rows) unless MI_SM70_ATTN_TE_ROWS=64 asks for the four-warp tile it was
+// first shipped as; once per process, like the INT8 knobs (bench_env.h). 96 rows measured 1.43x on a V100 over the three
+// long-prompt shapes (docs/sm70.md).
 bool te_rows_wide() {
-  static const bool wide = bench::is("MI_SM70_ATTN_TE_ROWS", "96");
-  return wide;
+  static const bool narrow = bench::is("MI_SM70_ATTN_TE_ROWS", "64");
+  return !narrow;
 }
 
 }  // namespace
@@ -269,15 +271,16 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   p.causal = causal;
   const int batch = static_cast<int>(cu_seqlens_q.dim(0) - 1);
 
-  // MI_SM70_ATTN_L2_PREFETCH=1, read once per process like the other knobs (bench_env.h): hint the next K/V tile into
-  // L2 from inside the kernel, the only overlap Volta offers without cp.async. Off is the shipped behaviour.
-  static const bool prefetch = bench::is("MI_SM70_ATTN_L2_PREFETCH", "1");
+  // The next K/V tile is hinted into L2 from inside the kernel (prefetch.h), the only overlap Volta offers without
+  // cp.async, so that is the default; MI_SM70_ATTN_L2_PREFETCH=0 turns it off and gets back the kernel without the hint.
+  // Read once per process like the other knobs (bench_env.h).
+  static const bool prefetch = !bench::is("MI_SM70_ATTN_L2_PREFETCH", "0");
   if (head_dim == 128) {
     if (max_seqlen >= 1024) launch<128, 32, 192>(p, max_seqlen, batch, prefetch, stream);
     else launch<128, 32, 128>(p, max_seqlen, batch, prefetch, stream);
   } else if (te_rows_wide()) {
     // Six warps instead of four at 95,744 of Volta's 98,304 bytes of shared memory, and a third less K/V re-read per
-    // query row: the text encoder's long-prompt case (docs/sm70.md). Default: the shipped 64 rows.
+    // query row: 1.43x on the text encoder's long prompts, so this is the default and four warps is the fallback.
     launch<256, 32, 96>(p, max_seqlen, batch, prefetch, stream);
   } else {
     launch<256, 32, 64>(p, max_seqlen, batch, prefetch, stream);
@@ -301,7 +304,7 @@ void append_attention_facts(std::vector<KernelFacts>& out) {
       smem_bytes(256, 32, 96));
   add("attn D256 64x32", reinterpret_cast<const void*>(&attention_kernel<256, 32, 64, false>), 64 * 2,
       smem_bytes(256, 32, 64));
-  // The MI_SM70_ATTN_L2_PREFETCH=1 instantiations, which are what the knob selects.
+  // The hinting instantiations, which is what the shipped default launches; the four above are MI_SM70_ATTN_L2_PREFETCH=0.
   add("attn D128 192x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 192, true>), 192 * 2,
       smem_bytes(128, 32, 192));
   add("attn D128 128x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 128, true>), 128 * 2,
