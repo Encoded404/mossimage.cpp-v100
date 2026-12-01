@@ -367,7 +367,9 @@ TEST(GpuSm70Resources, KernelsDoNotSpill) {
                               {"int8 situ 64x128", 2},     {"int8 plain 64x128 pf", 2},
                               {"int8 residual 64x128 pf", 2}, {"int8 situ 64x128 pf", 2},
                               // The only attention tile that fits two blocks per SM: 128 threads, 40 KiB, 165 registers.
-                              {"attn D128 64x32", 2},        {"attn D128 64x32 pf", 2}};
+                              {"attn D128 64x32", 2},        {"attn D128 64x32 pf", 2},
+                              // 96 rows with a 16-key tile: two blocks without a register squeeze (166 of 170).
+                              {"attn D128 96x16", 2},        {"attn D128 96x16 pf", 2}};
 
   std::printf("[sm70 resources] %-26s %4s %5s %6s %9s %5s\n", "kernel", "thr", "regs", "spill", "smem KiB", "CTAs");
   for (const auto& f : facts) {

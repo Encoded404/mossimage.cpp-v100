@@ -170,9 +170,10 @@ tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the 
    arithmetic says why a rewrite is the only way past it: a thread's share of the accumulators is `kBM*D/threads` plus
    `kBM*BN/threads` floats with `threads = 2*kBM`, i.e. **80 registers at every tile size**, so two blocks per SM need a
    block of 128 threads or fewer — at 192 rows the budget is 85 registers per thread and 80 of them are accumulators. The
-   one tile that qualifies is 64 query rows (128 threads, 40 KiB, 165 registers, two blocks), and it sits behind
-   `MI_SM70_ATTN_DIT_ROWS=64` as the cheap test of the hypothesis: it buys independence between blocks at three times the
-   K/V re-read. A larger tile cannot follow while Q is staged — 96 rows misses two blocks by 3,584 bytes, 128 rows by
+   one tile that qualifies by registers alone is 64 query rows (128 threads, 40 KiB, 165 registers, two blocks); 96 rows
+   with a 16-key tile is the other (192 threads, 166 of the 170 registers two blocks allow, 41 KiB), and it is the bigger
+   of the two at 12 warps per SM against eight. Both sit behind `MI_SM70_ATTN_DIT_ROWS` (`64`, `96x16`) as the cheap test
+   of the hypothesis: they buy independence between blocks at three times — or, for 96 rows, twice — the K/V re-read. A larger tile cannot follow while Q is staged — 96 rows misses two blocks by 3,584 bytes, 128 rows by
    14,848 — and dropping Q from shared memory moves the limit to registers, where a 256-thread tile has exactly 128 per
    thread to spend at two blocks and `__launch_bounds__(256, 2)` reaches it at 32 bytes of spill. If the 64-row tile wins,
    that route is worth its spill; if it loses to the traffic, traffic is the binding constraint and the rewrite has to
