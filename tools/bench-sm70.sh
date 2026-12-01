@@ -17,7 +17,8 @@
 # usage: tools/bench-sm70.sh [options]
 #   -b, --bin PATH      the mossinfer_tests binary (default: $MOSSINFER_TESTS, else build/*/mossinfer_tests)
 #   -w, --window MS     measurement window per case (default 1000; passed as MI_QUANT_PERF_WINDOW_MS)
-#   -n, --repeat N      run every setting N times and keep the best (default 1)
+#   -n, --repeat N      run the whole set N times, interleaved, and keep the best per cell (default 1; the
+#                       rounds take turns forwards and backwards, with a 2 s cooldown between them)
 #   -o, --only LIST     comma-separated settings to run, e.g. shipped,band=8,warps=16+band=8
 #   -t, --tests LIST    gemm, attn or both (default both)
 #   -d, --docker NAME   run inside that container (docker exec -e ... NAME), for a GPU passed through to it
@@ -41,6 +42,9 @@ bin=${MOSSINFER_TESTS:-}
 docker=${MOSSINFER_DOCKER:-}
 window=1000
 repeat=1
+# Seconds between rounds. A round ends on whichever setting ran last, so without a pause that setting's heat is what the
+# next round's first measurement starts from; two seconds lets the card come back to the clock it idles at.
+cooldown=2
 only=
 tests=both
 quiet=0
@@ -142,16 +146,43 @@ check_only() {
   done
 }
 
+# The settings this run will measure, one "name|envs" per line, in list order.
+select_settings() {
+  while IFS='|' read -r name envs; do
+    [ -n "$name" ] || continue
+    selected "$name" || continue
+    printf '%s|%s\n' "$name" "$envs"
+  done <"$1"
+}
+
+# The order of one round. A round starts from whatever power and clock state the last one left, so the direction
+# alternates: without it the setting measured first every round is the one that gets the cooler card.
+round_order() {
+  if [ "$(( $2 % 2 ))" -eq 0 ]; then
+    awk '{ l[NR] = $0 } END { for (i = NR; i > 0; --i) print l[i] }' "$1"
+  else
+    cat "$1"
+  fi
+}
+
+announce_phase() {
+  if [ "$quiet" -ne 1 ]; then
+    names=$(cut -d'|' -f1 "$2" | tr '\n' ' ')
+    settings=$(wc -l <"$2")
+    if [ "$settings" -eq 1 ]; then settings="1 setting"; else settings="$settings settings"; fi
+    if [ "$repeat" -eq 1 ]; then
+      printf '%s  %s: %s\n' "$1" "$settings" "$names" >&2
+    else
+      printf '%s  %s, %d runs each, order alternating: %s\n' "$1" "$settings" "$repeat" "$names" >&2
+    fi
+  fi
+}
+
 # A phase whose every setting --only filtered out is not a failure: say so and carry on, since a filter that names GEMM
 # settings is a legitimate way to ask for one phase. Without --only, no rows means the harness printed nothing.
 skip_phase() {
   if [ -z "$only" ]; then die "the $1 phase produced no rows: $2"; fi
   printf '%s  no setting matched --only %s, skipping\n' "$1" "$only" >&2
-}
-
-# " 2/3  " for a repeated run, nothing when there is only one.
-repeat_note() {
-  if [ "$repeat" -gt 1 ]; then printf '%s/%s  ' "$1" "$repeat"; fi
 }
 
 # The settings. Format: <name>|<VAR=VAL ...>, name printable and usable in --only.
@@ -202,7 +233,7 @@ attn_rows() {
 
 # <raw rows> <title> [step]: the comparison table, best run per cell, ratio against the first setting.
 report() {
-  awk -F'\t' -v title="$2" -v with_step="${3:-}" '
+  awk -F'\t' -v title="$2" -v with_step="${3:-}" -v hint="$4" '
     {
       k = $1 SUBSEP $2
       if (!(k in ms) || $3 + 0 < ms[k]) ms[k] = $3 + 0
@@ -250,42 +281,47 @@ report() {
       }
       # Every setting the same is what a build without the sm_70 family, or a device that is not 7.x, looks like: the
       # knobs are read but select nothing. Say so instead of leaving the reader to wonder.
-      if (n > 1 && distinct == 1) {
-        printf "\nnote: all %d settings gave the same numbers: this build or device has no sm_70 INT8 kernels, so the\n", n
-        printf "  knobs select nothing here (configure -DMOSSINFER_SM70=ON, and run on compute capability 7.x).\n"
-      }
+      if (n > 1 && distinct == 1) printf "\nnote: all %d settings gave the same numbers: %s\n", n, hint
     }' "$1"
 }
 
-runs_note=
-if [ "$repeat" -gt 1 ]; then runs_note=" ($repeat runs)"; fi
 check_only
 
 # ---- gemm ----
 if [ "$tests" = gemm ] || [ "$tests" = both ]; then
   : >"$tmp/gemm.raw"
   gemm_settings >"$tmp/gemm.settings"
-  while IFS='|' read -r name envs; do
-    [ -n "$name" ] || continue
-    selected "$name" || continue
-    [ "$quiet" -eq 1 ] || printf 'gemm  %s%s\n' "$name" "$runs_note" >&2
-    i=0
-    while [ "$i" -lt "$repeat" ]; do
-      log=$tmp/gemm.$i.log
-      start=$(date +%s)
-      # shellcheck disable=SC2086
-      run "$log" GpuQuantKernels.Throughput $envs
-      gemm_rows "$name" "$log" >>"$tmp/gemm.raw"
-      i=$((i + 1))
-      [ "$quiet" -eq 1 ] || printf 'gemm  %s  %s%ss\n' "$name" "$(repeat_note "$i")" "$(( $(date +%s) - start ))" >&2
-    done
-    [ -s "$tmp/gemm.raw" ] || die "$bin printed no [quant perf] rows: is it a MOSSINFER_SM70 build (MI_RUN_PERF=1 set here)?"
-  done <"$tmp/gemm.settings"
-  if [ ! -s "$tmp/gemm.raw" ]; then
+  select_settings "$tmp/gemm.settings" >"$tmp/gemm.sel"
+  if [ ! -s "$tmp/gemm.sel" ]; then
     skip_phase gemm "is it a MOSSINFER_SM70 build, and did MI_RUN_PERF=1 reach it?"
   else
+    announce_phase gemm "$tmp/gemm.sel"
+    r=1
+    n_run=0
+    while [ "$r" -le "$repeat" ]; do
+      round_order "$tmp/gemm.sel" "$r" >"$tmp/gemm.order"
+      while IFS='|' read -r name envs; do
+        [ -n "$name" ] || continue
+        n_run=$((n_run + 1))
+        log=$tmp/gemm.$n_run.log
+        start=$(date +%s)
+        # shellcheck disable=SC2086
+        run "$log" GpuQuantKernels.Throughput $envs
+        before=$(wc -c <"$tmp/gemm.raw")
+        gemm_rows "$name" "$log" >>"$tmp/gemm.raw"
+        [ "$(wc -c <"$tmp/gemm.raw")" -gt "$before" ] ||
+          die "$bin printed no [quant perf] rows for $name: is it a MOSSINFER_SM70 build (MI_RUN_PERF=1 set here)?"
+        [ "$quiet" -eq 1 ] || printf 'gemm  %s  %d/%d  %ss\n' "$name" "$r" "$repeat" "$(( $(date +%s) - start ))" >&2
+      done <"$tmp/gemm.order"
+      if [ "$r" -lt "$repeat" ]; then
+        [ "$quiet" -eq 1 ] || printf 'gemm  cooldown %ds\n' "$cooldown" >&2
+        sleep "$cooldown"
+      fi
+      r=$((r + 1))
+    done
     printf '\n'
-    report "$tmp/gemm.raw" "INT8 ConvRot GEMM, M 8484 (ms per site, lower is better)" step
+    report "$tmp/gemm.raw" "INT8 ConvRot GEMM, M 8484 (ms per site, lower is better)" step \
+      "this build or device has no sm_70 INT8 kernels, so configure -DMOSSINFER_SM70=ON and run on 7.x."
     printf '%s\n' "step ms projects these GEMM times into a ${bf16_step:-1380} ms bf16 step (MI_QUANT_BF16_STEP_MS): a" \
                   "model, so compare it across rows, not with a measured step."
     printf '\n%s\n' "The same run also prints the bf16 columns and the rotate sites; for those, run the harness directly:"
@@ -297,26 +333,36 @@ fi
 if [ "$tests" = attn ] || [ "$tests" = both ]; then
   : >"$tmp/attn.raw"
   attn_settings >"$tmp/attn.settings"
-  while IFS='|' read -r name envs; do
-    [ -n "$name" ] || continue
-    selected "$name" || continue
-    [ "$quiet" -eq 1 ] || printf 'attn  %s%s\n' "$name" "$runs_note" >&2
-    i=0
-    while [ "$i" -lt "$repeat" ]; do
-      log=$tmp/attn.$i.log
-      start=$(date +%s)
-      # shellcheck disable=SC2086
-      run "$log" GpuAttentionPerf.TeShapes $envs
-      attn_rows "$name" "$log" >>"$tmp/attn.raw"
-      i=$((i + 1))
-      [ "$quiet" -eq 1 ] || printf 'attn  %s  %s%ss\n' "$name" "$(repeat_note "$i")" "$(( $(date +%s) - start ))" >&2
-    done
-    [ -s "$tmp/attn.raw" ] || die "$bin printed no te L_ rows: does it carry tests/unit/test_attention.cu?"
-  done <"$tmp/attn.settings"
-  if [ ! -s "$tmp/attn.raw" ]; then
+  select_settings "$tmp/attn.settings" >"$tmp/attn.sel"
+  if [ ! -s "$tmp/attn.sel" ]; then
     skip_phase attn "does it carry tests/unit/test_attention.cu?"
   else
+    announce_phase attn "$tmp/attn.sel"
+    r=1
+    n_run=0
+    while [ "$r" -le "$repeat" ]; do
+      round_order "$tmp/attn.sel" "$r" >"$tmp/attn.order"
+      while IFS='|' read -r name envs; do
+        [ -n "$name" ] || continue
+        n_run=$((n_run + 1))
+        log=$tmp/attn.$n_run.log
+        start=$(date +%s)
+        # shellcheck disable=SC2086
+        run "$log" GpuAttentionPerf.TeShapes $envs
+        before=$(wc -c <"$tmp/attn.raw")
+        attn_rows "$name" "$log" >>"$tmp/attn.raw"
+        [ "$(wc -c <"$tmp/attn.raw")" -gt "$before" ] ||
+          die "$bin printed no te L_ rows for $name: does it carry tests/unit/test_attention.cu?"
+        [ "$quiet" -eq 1 ] || printf 'attn  %s  %d/%d  %ss\n' "$name" "$r" "$repeat" "$(( $(date +%s) - start ))" >&2
+      done <"$tmp/attn.order"
+      if [ "$r" -lt "$repeat" ]; then
+        [ "$quiet" -eq 1 ] || printf 'attn  cooldown %ds\n' "$cooldown" >&2
+        sleep "$cooldown"
+      fi
+      r=$((r + 1))
+    done
     printf '\n'
-    report "$tmp/attn.raw" "Text encoder attention, causal head_dim 256 (ms per prompt shape, lower is better)"
+    report "$tmp/attn.raw" "Text encoder attention, causal head_dim 256 (ms per prompt shape, lower is better)" "" \
+      "the attention knobs select nothing here: -DMOSSINFER_SM70=ON and a 7.0/7.2 device are both needed."
   fi
 fi
