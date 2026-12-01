@@ -437,6 +437,40 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
           ? __bfloat162float(p.v[token * p.v_row + kv_head * p.v_head + d]) : 0.f);
     }
   };
+  // The fills above are LDG-then-STS in the same threads, so issuing one early makes those threads wait on the spot: that
+  // is why the first version of this kernel was 14% slower than the tile without it. The load has to be parked in registers
+  // and the store deferred past the tile's compute for there to be anything to overlap. Eight packed bf16 pairs per thread
+  // per operand, i.e. 16 registers, which is affordable at one block.
+  constexpr int kPairs = BN * D / kThreads / 2;
+  __nv_bfloat162 rk[kPairs], rv[kPairs];
+  auto stage = [&](const __nv_bfloat16* base, std::int64_t row_stride, std::int64_t head_off, int j0, __nv_bfloat162* dst) {
+#pragma unroll
+    for (int i = 0; i < kPairs; ++i) {
+      const int e = 2 * (tid + i * kThreads), j = e / D, d = e % D;
+      const int token = k_start + j0 + j;
+      dst[i] = j0 + j < len_k
+          ? *reinterpret_cast<const __nv_bfloat162*>(base + static_cast<std::int64_t>(token) * row_stride + head_off + d)
+          : __nv_bfloat162{};
+    }
+  };
+  auto commit_k = [&](int slot) {
+    __half* dst = ks + slot * BN * kQStride;
+#pragma unroll
+    for (int i = 0; i < kPairs; ++i) {
+      const int e = 2 * (tid + i * kThreads), j = e / D, d = e % D;
+      *reinterpret_cast<__half2*>(dst + j * kQStride + d) =
+          __floats2half2_rn(__bfloat162float(rk[i].x), __bfloat162float(rk[i].y));
+    }
+  };
+  auto commit_v = [&](int slot) {
+    __half* dst = vt + slot * D * kVStride;
+#pragma unroll
+    for (int i = 0; i < kPairs; ++i) {
+      const int e = 2 * (tid + i * kThreads), j = e / D, d = e % D;
+      dst[d * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].x));
+      dst[(d + 1) * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].y));
+    }
+  };
   // One score set per tile in flight: QK writes the set of the tile it computes.
   auto qk = [&](Acc (&s)[BN / 16], int slot) {
     const __half* src = ks + slot * BN * kQStride;
@@ -534,14 +568,17 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
   Acc s0[BN / 16], s1[BN / 16];
   auto tile = [&](Acc (&cur)[BN / 16], Acc (&nxt)[BN / 16], int t) {
     const int j0 = t * BN;
-    if (t + 2 < ntiles) fill_k((t + 2) % kKSlots, j0 + 2 * BN);
-    if (t + 1 < ntiles) {
-      fill_v((t + 1) % kVSlots, j0 + BN);
-      qk(nxt, (t + 1) % kKSlots);
-    }
+    // Issue the next fills' loads into registers, then do this tile's work, then store: the loads are in flight for the
+    // whole of qk + softmax + pv rather than for the handful of cycles before the barrier.
+    if (t + 1 < ntiles) stage(p.v, p.v_row, kv_head * p.v_head, j0 + BN, rv);
+    if (t + 2 < ntiles) stage(p.k, p.k_row, kv_head * p.k_head, j0 + 2 * BN, rk);
+    if (t + 1 < ntiles) qk(nxt, (t + 1) % kKSlots);
     softmax_tile(cur, j0);
     pv(t % kVSlots);
-    __syncthreads();
+    __syncthreads();  // this tile's reads are done, so the slots about to be written are free
+    if (t + 1 < ntiles) commit_v((t + 1) % kVSlots);
+    if (t + 2 < ntiles) commit_k((t + 2) % kKSlots);
+    __syncthreads();  // and the stores are visible to the next iteration's qk and pv
   };
   int t = 0;
   if (ntiles > 0) {
@@ -549,6 +586,7 @@ __global__ __launch_bounds__(kBM * 2) void attention_pipe_kernel(const Params p)
     fill_v(0, 0);
     __syncthreads();
     if (ntiles > 1) fill_k(1, BN);
+    __syncthreads();
     qk(s0, 0);
   }
   for (; t + 1 < ntiles; t += 2) {

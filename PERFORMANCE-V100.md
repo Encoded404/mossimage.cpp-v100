@@ -121,7 +121,7 @@ already, and a head's K/V at 4096 tokens is 6 MiB against 6 MiB of L2.
 | "INT8 is about twice as slow as bf16 on Volta" | wrong: both tiers run fp16 tensor cores there |
 | The same L2 hint one fold group ahead in the INT8 mainloop | **3–4 % slower**, in both orders it was tried in |
 | Two blocks per SM in the DiT's attention kernel | **0.795×**: occupancy is worth 1.35×, and giving up rows to get it costs more |
-| A two-tile pipeline that overlaps the QK of one tile with the softmax of the last | **0.681×**, and **0.860× against the same tile without it**: a Volta fill is LDG-then-STS in one thread, so there was nothing to overlap |
+| A two-tile pipeline that overlaps the QK of one tile with the softmax of the last | **0.681×**, and **0.860× against the same tile without it**: a Volta fill is LDG-then-STS in one thread, so there was nothing to overlap. It now stages the loads in registers (250 registers, no spill) and is waiting on a measurement |
 
 The 16-warp mainloop is the interesting failure. It halves the registers per thread, 240 down to 111, which is what
 lets a 512-thread CTA fit at all, but it pays for that with the whole 96 KiB of shared memory, so the block has no L1,
