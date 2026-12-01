@@ -6,7 +6,7 @@
 #
 #   gemm  the INT8 ConvRot GEMMs at the 8484-row 1024x1024 step (qkv 9216x3072, o 3072x3072, up_gate 16384x3072,
 #         down 3072x8192): ms per site plus the harness's projected step. Knobs: MI_SM70_INT8_BAND (CTA order;
-#         `shipped` is the default rule, `plain` the order it used to be),
+#         `shipped` is the default rule, `plain` the order it used to be), MI_SM70_INT8_L2_PREFETCH (mainloop hint),
 #         MI_SM70_INT8_TILE (tile shape), MI_SM70_INT8_WARPS (16 = the 16-warp mainloop).
 #   attn  the text encoder's causal head_dim-256 attention at long prompts. Knobs: MI_SM70_ATTN_TE_ROWS (96 = six
 #         warps), MI_SM70_ATTN_L2_PREFETCH (1 = hint the next K/V tile into L2 from inside the kernel).
@@ -194,6 +194,8 @@ gemm_settings() {
 shipped|
 plain|MI_SM70_INT8_BAND=1
 band=auto|MI_SM70_INT8_BAND=auto
+prefetch=1|MI_SM70_INT8_L2_PREFETCH=1
+prefetch=1+plain|MI_SM70_INT8_BAND=1 MI_SM70_INT8_L2_PREFETCH=1
 band=2|MI_SM70_INT8_BAND=2
 band=4|MI_SM70_INT8_BAND=4
 band=8|MI_SM70_INT8_BAND=8

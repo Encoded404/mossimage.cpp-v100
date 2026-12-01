@@ -17,6 +17,7 @@ What the kernels are and how they work is in [docs/sm70.md](docs/sm70.md); this 
 | Banded INT8 GEMM tile order, for grids narrower than the device in N tiles | **−2.9 %** over the four DiT GEMMs at 8484 rows | on | `MI_SM70_INT8_BAND=1` |
 | 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | 64 rows | `MI_SM70_ATTN_TE_ROWS=96` |
 | `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | off | `MI_SM70_ATTN_L2_PREFETCH=1` |
+| The same hint one fold group ahead in the INT8 GEMM's mainloop | implemented, **not yet measured** | off | `MI_SM70_INT8_L2_PREFETCH=1` |
 
 None of the three changes a result. The band only reorders CTAs, the row count only changes which tile a block of query
 rows lands in, and the prefetch is a cache hint: [docs/sm70.md](docs/sm70.md) records the bijection test for the order
@@ -150,9 +151,11 @@ tools/bench-sm70.sh -n 3 -t attn -o shipped,rows=96     # the text encoder's til
 2. **Split-D for the text encoder's `head_dim 256` kernel.** It holds the whole 256-wide fp32 accumulator per warp
    (245 registers), which is why it can only afford four to six warps; splitting the output dimension across a warp pair
    halves that and buys the warps back. Pays only at long prompts.
-3. **The same hint in the INT8 GEMM's mainloop.** Its K/V fill is the identical problem — a cooperative global-to-shared
-   copy behind a barrier — and the per-K-step loads, 8 KiB against about a thousand cycles of MMA, are not obviously
-   free. It is a cheaper measurement than it looks (two prefetch instructions per thread per stage) and it sits on 84 %
-   of the step rather than 16 %, so a 2 % gain there is worth more than everything the attention prefetch does.
+3. **Measuring the GEMM mainloop's hint** (`MI_SM70_INT8_L2_PREFETCH=1`, above). It prefetches one fold group ahead —
+   1 KiB per operand row, one line per thread — which is the unit the two-stage pipeline cannot hide, and the
+   instantiation costs no registers on the large tile and one on one of the small tile's epilogues, with no spill in
+   either. It sits on 84 % of the step rather than 16 %, so 2 % there is worth more than everything the attention hint
+   does. Run it against both orders: under the banded order a band's weight rows are already shared by the CTAs that
+   hint them, which is either where it helps most or where it is redundant.
 4. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
    a V100 against the 10.7–19.4 here, i.e. 38–57 % of peak versus 8.6–15.5 %.

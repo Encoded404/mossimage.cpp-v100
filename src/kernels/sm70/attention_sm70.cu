@@ -11,6 +11,7 @@
 
 #include "core/cuda_check.h"
 #include "kernels/sm70/bench_env.h"
+#include "kernels/sm70/prefetch.h"
 #include "kernels/sm70/sm70.h"
 
 namespace mi::kernels::sm70 {
@@ -20,12 +21,9 @@ namespace wmma = nvcuda::wmma;
 constexpr float kLog2e = 1.4426950408889634f;
 
 // Volta has no cp.async, so a tile's global K/V fetch cannot overlap the previous tile's compute except by hinting the
-// L2 and letting the loads run ahead. The fetch is not small next to the work: at D 256 / BN 32 a tile is 32 KiB of
-// global traffic against roughly 2,000 cycles of tensor-core work, which is why MI_SM70_ATTN_L2_PREFETCH is worth
-// measuring. One 128-byte line per instruction; the caller spreads them over the block.
-__device__ __forceinline__ void prefetch_l2(const void* p) {
-  asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
-}
+// L2 and letting the loads run ahead (prefetch.h). The fetch is not small next to the work: at D 256 / BN 32 a tile is
+// 32 KiB of global traffic against roughly 2,000 cycles of tensor-core work, which is why MI_SM70_ATTN_L2_PREFETCH is
+// worth measuring.
 
 struct Params {
   const __nv_bfloat16* q = nullptr;

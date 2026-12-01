@@ -363,7 +363,9 @@ TEST(GpuSm70Resources, KernelsDoNotSpill) {
     const char* name;
     int ctas;
   };
-  const AtLeast at_least[] = {{"int8 plain 64x128", 2}, {"int8 residual 64x128", 2}, {"int8 situ 64x128", 2}};
+  const AtLeast at_least[] = {{"int8 plain 64x128", 2},    {"int8 residual 64x128", 2},
+                              {"int8 situ 64x128", 2},     {"int8 plain 64x128 pf", 2},
+                              {"int8 residual 64x128 pf", 2}, {"int8 situ 64x128 pf", 2}};
 
   std::printf("[sm70 resources] %-26s %4s %5s %6s %9s %5s\n", "kernel", "thr", "regs", "spill", "smem KiB", "CTAs");
   for (const auto& f : facts) {
