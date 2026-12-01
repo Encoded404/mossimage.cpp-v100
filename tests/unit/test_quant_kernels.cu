@@ -1116,10 +1116,19 @@ TEST(GpuQuantKernels, Throughput) {
       const char* ep_names[] = {"epilogue plain", "epilogue gated+residual"};
       if (s.n <= 3072)
         ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr); });
+      // The same pair at each tile shape: the 128-row tile runs one CTA per SM, so its epilogue has nothing to overlap
+      // with, while the 64-row tile fits two and one CTA's epilogue can hide behind the other's mainloop.
+      if (s.n <= 3072) {
+        for (Int8Tile t : {Int8Tile::k128x128x64, Int8Tile::k64x128x64}) {
+          ep.push_back([&, t] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr, t); });
+          ep.push_back([&, t] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr, t); });
+        }
+      }
       const std::vector<Rate> e = steady(timer, ep, 1);
+      const char* tile_names[] = {"plain", "gated+residual", "plain 128x128", "gated 128x128", "plain 64x128", "gated 64x128"};
       for (std::size_t k = 0; k < e.size(); ++k)
-        std::printf("[quant perf]   %-20s %6.3f ms  (%+.3f against int8 auto at this shape)\n", ep_names[k], e[k].ms,
-                    e[k].ms - ms[2].ms);
+        std::printf("[quant perf]   %-20s %6.3f ms  (%+.3f against int8 auto at this shape)\n",
+                    k < 2 ? ep_names[k] : tile_names[k], e[k].ms, e[k].ms - ms[2].ms);
     }
     int8_sum += ms[2].ms;
     bf16_sum += ms[1].ms;
@@ -1229,10 +1238,11 @@ __global__ void probe_kernel(const __nv_bfloat16* x, std::int64_t ldx, std::int8
   float* tile = tiles + (2 * warp + half) * 16 * 17;
   float v[16];
   const auto* src = reinterpret_cast<const uint4*>(x + row * ldx + t * 16);
-  const uint4 raw = *src;
-  const auto* halves = reinterpret_cast<const __nv_bfloat16*>(&raw);
+  const uint4 lo = src[0], hi = src[1];  // 32 bytes: the 16 bf16 of this group
 #pragma unroll
-  for (int j = 0; j < 16; ++j) v[j] = __bfloat162float(halves[j]);
+  for (int j = 0; j < 8; ++j) v[j] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&lo)[j]);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) v[8 + j] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(&hi)[j]);
   if constexpr (kMode == 1) {
 #pragma unroll
     for (int j = 0; j < 16; ++j) v[j] = nearbyintf(__bfloat162float(__float2bfloat16_rn(__fdiv_rn(v[j], scale))));
@@ -1260,8 +1270,9 @@ TEST(GpuQuantKernels, RotateQuantizeDecomposed) {
   const dim3 grid(static_cast<unsigned>((groups + warps * 32 - 1) / (warps * 32)), static_cast<unsigned>(m));
   const auto probe = [&](int mode) {
     switch (mode) {
-      case 0: rotate_probe::probe_kernel<0><<<grid, warps * 32, smem>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
-      case 1: rotate_probe::probe_kernel<1><<<grid, warps * 32, smem>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
+      // Only the transpose mode needs the tiles; the other two run without them, so their occupancy is the streaming one.
+      case 0: rotate_probe::probe_kernel<0><<<grid, warps * 32, 0>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
+      case 1: rotate_probe::probe_kernel<1><<<grid, warps * 32, 0>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
       default: rotate_probe::probe_kernel<2><<<grid, warps * 32, smem>>>(reinterpret_cast<const __nv_bfloat16*>(xb.get()), k, q8.get(), k, groups, 1.5f); break;
     }
     MI_CUDA_CHECK_LAUNCH();
