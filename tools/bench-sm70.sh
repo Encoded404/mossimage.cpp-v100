@@ -185,6 +185,7 @@ gemm_rows() {
     /^\[quant perf\] (qkv|o|up_gate|down) M / { site = $3 }
     /^\[quant perf\] +int8 auto / {
       for (i = 1; i <= NF; i++) if ($i == "ms") { printf "%s\t%s\t%s\n", name, site, $(i - 1); break }
+      for (i = 1; i <= NF; i++) if ($i == "MHz") { printf "%s\tclock\t%s\n", name, $(i - 1); break }
     }
     /^\[quant perf\] per block:/ {
       for (i = 1; i <= NF; i++) if ($i == "projected" && $(i + 1) == "step") printf "%s\tstep\t%s\n", name, $(i + 2)
@@ -206,7 +207,10 @@ report() {
       k = $1 SUBSEP $2
       if (!(k in ms) || $3 + 0 < ms[k]) ms[k] = $3 + 0
       if (!($1 in seen)) { seen[$1] = 1; ord[++n] = $1 }
-      if ($2 != "step" && !($2 in is_col)) { is_col[$2] = 1; col[++nc] = $2 }
+      if ($2 == "clock") {
+        if (!($1 in lo) || $3 + 0 < lo[$1]) lo[$1] = $3 + 0
+        if (!($1 in hi) || $3 + 0 > hi[$1]) hi[$1] = $3 + 0
+      } else if ($2 != "step" && !($2 in is_col)) { is_col[$2] = 1; col[++nc] = $2 }
     }
     END {
       printf "%s\n", title
@@ -234,6 +238,14 @@ report() {
           if ((ord[r], "step") in ms) printf "%10.0f", ms[ord[r], "step"]
           else printf "%10s", "-"
         }
+        printf "\n"
+      }
+      # The SM clock the setting ran at. The milliseconds move with it, and a PCIe V100 sits close enough to its power
+      # cap that a banded order, which trades HBM traffic for tensor-core work, can be the one that gets throttled: a
+      # 20% jump between two runs of one setting is usually this and not the kernel.
+      if (n > 0 && length(lo) > 0) {
+        printf "\nclock, MHz:"
+        for (r = 1; r <= n; r++) printf "  %s %.0f-%.0f", ord[r], lo[ord[r]], hi[ord[r]]
         printf "\n"
       }
       # Every setting the same is what a build without the sm_70 family, or a device that is not 7.x, looks like: the
