@@ -121,7 +121,7 @@ already, and a head's K/V at 4096 tokens is 6 MiB against 6 MiB of L2.
 | "INT8 is about twice as slow as bf16 on Volta" | wrong: both tiers run fp16 tensor cores there |
 | The same L2 hint one fold group ahead in the INT8 mainloop | **3–4 % slower**, in both orders it was tried in |
 | Two blocks per SM in the DiT's attention kernel | **0.795×**: occupancy is worth 1.35×, and giving up rows to get it costs more |
-| A two-tile pipeline that overlaps the QK of one tile with the softmax of the last | **0.681×**: it is correct, and it spends four warps to buy 1.3 % |
+| A two-tile pipeline that overlaps the QK of one tile with the softmax of the last | **0.681×**, and **0.860× against the same tile without it**: a Volta fill is LDG-then-STS in one thread, so there was nothing to overlap |
 
 The 16-warp mainloop is the interesting failure. It halves the registers per thread, 240 down to 111, which is what
 lets a 512-thread CTA fit at all, but it pays for that with the whole 96 KiB of shared memory, so the block has no L1,
@@ -176,22 +176,30 @@ softmax — the overlap the single-tile loop cannot express — and it is *corre
 Going from 192 to 128 rows cost four of the twelve warps, and the overlap was worth the 1.3 % the prefetch hint had already
 told us a hidden fill is worth.
 
-Laid beside the other tiles, every DiT result here collapses to one variable:
+Laid beside the other tiles, what the DiT results say is narrower than "warps are everything", and the 128-row tile
+without the pipeline is what proved it:
 
-| setting | warps per SM | K/V re-read | ms | relative |
-|---|---|---|---|---|
-| `rows=96` | 6 | 2× | 335.607 | 0.589× |
-| `rows=64` | 8 | 3× | 288.601 | 0.685× |
-| `pipe=1` | 8 | 1.5× | 288.770 | 0.685× |
-| `rows=96x16` | 12 | 2× | 248.605 | 0.795× |
-| shipped | 12 | 1× | 197.725 | 1.000× |
+| setting | warps per SM | blocks | K/V re-read | ms | relative |
+|---|---|---|---|---|---|
+| `rows=96` | 6 | 1 | 2× | 335.360 | 0.586× |
+| `rows=128` | 8 | 1 | 1.5× | 248.283 | **0.792×** |
+| `pipe=1` | 8 | 1 | 1.5× | 288.770 | 0.681× |
+| `rows=64` | 8 | 2 | 3× | 288.601 | 0.681× |
+| `rows=96x16` | 12 | 2 | 2× | 247.565 | 0.794× |
+| shipped | 12 | 1 | 1× | 196.634 | 1.000× |
 
-Two settings with the same warp count but double the K/V traffic land within 0.1 % of each other. **Warps are the
-currency.** At 16 % of HBM peak there is nothing for the extra traffic to compete for, which is why the traffic column
-barely moves the result until the warp count is already at twelve. And warps are set by the register file, which the
-shipped tile fills to 97 %. Every attempt to buy warps has to pay in either rows (measured: −32 %) or a cross-warp score
-reduction (24 KiB of shared traffic per tile, or twice the QK work if the scores are duplicated) — the same order as the
-gain. That is the honest ceiling of this structure on this card.
+The pipeline costs **14 %** against the identical tile without it — same rows, warps, traffic and shared-memory budget
+class — so it did not merely fail to buy overlap, it paid for code that overlapped nothing. The reason is `cp.async`'s
+absence, which the earlier prefetch work had already taught and this kernel then ignored: a fill on Volta is an `LDG`
+followed by an `STS` **in the same threads**, so issuing the fill "early" makes those threads wait for the load right
+there, before they ever reach the softmax it was supposed to overlap. Real overlap needs the loaded values parked in
+registers between the two halves, and that costs 8–16 registers per thread. So the pipeline is a correct kernel built on a
+memory model Volta does not have.
+
+Traffic also does matter at fixed warps — 1.5× and 3× at 8 warps differ by 13 % — so the earlier reading of this table,
+that warps were the only variable, was wrong. What is left of the trend: throughput still rises with warps (0.586 → 0.792 →
+1.000 for 6, 8 and 12), but per warp it falls as warps rise (9.8, 9.9, 8.3 per hundred), i.e. a 16-warp split-D tile at
+1.0× traffic projects to about **1.2×**, not the 1.35× the occupancy experiment suggested.
 
 The same run also confirms the attention prefetch on the second kernel: `prefetch=0` is 1.3 % slower, which is the sign and
 the size the text encoder showed.
