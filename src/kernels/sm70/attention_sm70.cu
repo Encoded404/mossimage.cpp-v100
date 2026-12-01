@@ -232,10 +232,11 @@ bool te_rows_wide() {
 // it re-reads, 128 below that, and 64 to ask for the tile that fits two CTAs on an SM. The 64-row tile is the occupancy
 // experiment: 128 threads and 40 KiB of shared memory, so two blocks of four warps run independently where the 192-row
 // block runs twelve warps behind one barrier, at the cost of re-reading the head's K/V three times.
-enum class DitRows { kAuto, k64, k128, k192 };
+enum class DitRows { kAuto, k64, k96, k128, k192 };
 DitRows dit_rows() {
   static const DitRows rows = [] {
     if (bench::is("MI_SM70_ATTN_DIT_ROWS", "64")) return DitRows::k64;
+    if (bench::is("MI_SM70_ATTN_DIT_ROWS", "96")) return DitRows::k96;
     if (bench::is("MI_SM70_ATTN_DIT_ROWS", "128")) return DitRows::k128;
     if (bench::is("MI_SM70_ATTN_DIT_ROWS", "192")) return DitRows::k192;
     return DitRows::kAuto;
@@ -294,6 +295,7 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
     const DitRows rows = dit_rows();
     const bool long_enough = max_seqlen >= 1024;
     if (rows == DitRows::k64) launch<128, 32, 64>(p, max_seqlen, batch, prefetch, stream);
+    else if (rows == DitRows::k96) launch<128, 32, 96>(p, max_seqlen, batch, prefetch, stream);
     else if (rows == DitRows::k128 || (!long_enough && rows == DitRows::kAuto))
       launch<128, 32, 128>(p, max_seqlen, batch, prefetch, stream);
     else launch<128, 32, 192>(p, max_seqlen, batch, prefetch, stream);
@@ -326,8 +328,12 @@ void append_attention_facts(std::vector<KernelFacts>& out) {
   // The hinting instantiations, which is what the shipped default launches; the four above are MI_SM70_ATTN_L2_PREFETCH=0.
   add("attn D128 64x32", reinterpret_cast<const void*>(&attention_kernel<128, 32, 64, false>), 64 * 2,
       smem_bytes(128, 32, 64));
+  add("attn D128 96x32", reinterpret_cast<const void*>(&attention_kernel<128, 32, 96, false>), 96 * 2,
+      smem_bytes(128, 32, 96));
   add("attn D128 192x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 192, true>), 192 * 2,
       smem_bytes(128, 32, 192));
+  add("attn D128 96x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 96, true>), 96 * 2,
+      smem_bytes(128, 32, 96));
   add("attn D128 64x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 64, true>), 64 * 2,
       smem_bytes(128, 32, 64));
   add("attn D128 128x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 128, true>), 128 * 2,
