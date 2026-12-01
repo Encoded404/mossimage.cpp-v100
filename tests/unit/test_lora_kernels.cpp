@@ -1,6 +1,7 @@
 // LoRA side branch kernels: the LoRA-fused GEMMs (bit-identical to their plain counterparts with t = 0; bit-exact
 // math on exactly summable operands), the coefficient scaling, compute_t and the side-branch layout (shared fused-qkv
-// ranges, strengths, generations), the INT8 path's unfused norm + rotate, and the device merge of low-rank adapters.
+// ranges, strengths, generations), the INT8 path's unfused norm + rotate, and the bf16 / INT8 device merge of
+// low-rank adapters.
 #include <gtest/gtest.h>
 
 #include <cuda_bf16.h>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "core/cuda_check.h"
@@ -703,6 +705,100 @@ TEST(LoraKernels, DeviceMergeEqualsHostMerge) {
     Dev w(huge, mi::DType::kBF16, {kD, kD});
     EXPECT_THROW(merge_bf16_device(s, module, static_cast<std::uint16_t*>(w.t.data), kD, kD, false, scratch.get(), full,
                                    nullptr), LoraError);
+  }
+}
+
+// The device INT8 ConvRot merge gives merge_requantize_int8's bits: the same three adapters as the bf16 test (ranks 8,
+// 40 and 5, a fused-qkv row offset, an alpha), the base an INT8 ConvRot grid, the weight on the device or in pinned host
+// memory, and exactly the minimum / full scratch.
+TEST(LoraKernels, DeviceInt8MergeEqualsHostMerge) {
+  REQUIRE_GPU();
+  constexpr std::int64_t kD = 3072;
+  constexpr int kGroup = 256;
+  mi::testing::TempDir dir("lora_device_merge_int8");
+  const auto low_rank = [](const std::string& p, std::int64_t n, std::int64_t k, std::int64_t r, std::uint32_t seed,
+                           float alpha) {
+    std::vector<StTensor> t{{p + ".lora_down.weight", DType::kBF16, {r, k}, randn(static_cast<std::size_t>(r * k), seed, 0.3f)},
+                            {p + ".lora_up.weight", DType::kF32, {n, r}, randn(static_cast<std::size_t>(n * r), seed + 1, 0.3f)}};
+    if (alpha >= 0) t.push_back({p + ".alpha", DType::kF32, {}, {alpha}});
+    return t;
+  };
+  std::vector<StTensor> a = low_rank("diffusion_model.layers.3.proj.qkv", 3 * kD, kD, 8, 11, 3.0f);
+  for (auto& x : low_rank("diffusion_model.layers.3.proj.k", kD, kD, 40, 13, -1)) a.push_back(x);
+  write_st(dir.path() / "a.safetensors", a);
+  write_st(dir.path() / "b.safetensors", low_rank("diffusion_model.layers.3.proj.k", kD, kD, 5, 17, 2.0f));
+  const LoraSpec specs[] = {{dir.path() / "a.safetensors", 0.7f}, {dir.path() / "b.safetensors", -1.3f}};
+  LoadOptions opt;
+  opt.placement = Placement::kMerge;
+  opt.int8_block_gemms = true;
+  LoraStack s(specs, moss_dit_targets(), opt);
+  const std::string module = "layers.3.proj.k";
+  ASSERT_EQ(s.adapters_of(module).size(), 3u);
+  ASSERT_TRUE(device_mergeable_int8(s, module, kGroup));
+  EXPECT_FALSE(device_mergeable_int8(s, module, 64));
+
+  const std::vector<float> w = randn(static_cast<std::size_t>(kD * kD), 19, 0.5f);
+  std::vector<std::int8_t> q(static_cast<std::size_t>(kD * kD));
+  std::vector<float> scale(static_cast<std::size_t>(kD));
+  ASSERT_TRUE(quant::quantize_convrot_rows(w.data(), kD, kD, kGroup, q.data(), scale.data()));
+  std::vector<std::int8_t> want_q = q;
+  std::vector<float> want_scale = scale;
+  ASSERT_EQ(merge_requantize_int8(s, module, want_q.data(), want_scale.data(), kD, kD, kGroup), 3);
+
+  const std::size_t full = device_merge_int8_full_scratch(s, module, false);
+  DeviceBuffer scratch(full);
+  const std::size_t lo = device_merge_int8_min_scratch(s, module, false);
+  DeviceBuffer small_scratch(lo);
+  // Weight on the device, every row in one chunk and one row tile at a time.
+  for (const auto& [bytes, scratch_ptr] : {std::pair<std::size_t, void*>{full, scratch.get()},
+                                           std::pair<std::size_t, void*>{lo, small_scratch.get()}}) {
+    Dev dq(q, mi::DType::kI8, {kD, kD});
+    Dev ds(scale, mi::DType::kF32, {kD});
+    EXPECT_EQ(merge_requantize_int8_device(s, module, static_cast<std::int8_t*>(dq.t.data),
+                                            static_cast<float*>(ds.t.data), kD, kD, kGroup, false, scratch_ptr, bytes,
+                                            nullptr),
+              3);
+    EXPECT_EQ(dq.get<std::int8_t>(), want_q);
+    EXPECT_EQ(ds.get<float>(), want_scale);
+  }
+  // Weight in pinned host memory, chunks of about 160 rows (a short last chunk).
+  {
+    const std::size_t small = device_merge_int8_min_scratch(s, module, true) + 130 * (53 * 4 + kD + 4);
+    std::int8_t* pinned_q = nullptr;
+    float* pinned_s = nullptr;
+    MI_CUDA_CHECK(cudaMallocHost(&pinned_q, q.size()));
+    MI_CUDA_CHECK(cudaMallocHost(&pinned_s, scale.size() * sizeof(float)));
+    std::copy(q.begin(), q.end(), pinned_q);
+    std::copy(scale.begin(), scale.end(), pinned_s);
+    DeviceBuffer sb(small);
+    EXPECT_EQ(merge_requantize_int8_device(s, module, pinned_q, pinned_s, kD, kD, kGroup, true, sb.get(), small, nullptr),
+              3);
+    EXPECT_TRUE(std::equal(want_q.begin(), want_q.end(), pinned_q));
+    EXPECT_TRUE(std::equal(want_scale.begin(), want_scale.end(), pinned_s));
+    MI_CUDA_CHECK(cudaFreeHost(pinned_q));
+    MI_CUDA_CHECK(cudaFreeHost(pinned_s));
+  }
+  // Exactly the minimum and full scratch: one row tile per chunk at the minimum, every row at full.
+  for (const bool host : {false, true}) {
+    const std::size_t min_bytes = device_merge_int8_min_scratch(s, module, host);
+    const std::size_t max_bytes = device_merge_int8_full_scratch(s, module, host);
+    EXPECT_EQ(device_merge_int8_chunk_rows(s, module, host, max_bytes), kD) << host;
+    EXPECT_EQ(device_merge_int8_chunk_rows(s, module, host, max_bytes - 1), kD - 32) << host;
+    EXPECT_EQ(device_merge_int8_chunk_rows(s, module, host, min_bytes), 32) << host;
+    EXPECT_EQ(device_merge_int8_chunk_rows(s, module, host, min_bytes - 1), 0) << host;
+  }
+  // Strength 0 everywhere: nothing to merge.
+  s.set_strength(0, 0.0f);
+  s.set_strength(1, 0.0f);
+  {
+    Dev dq(q, mi::DType::kI8, {kD, kD});
+    Dev ds(scale, mi::DType::kF32, {kD});
+    EXPECT_EQ(merge_requantize_int8_device(s, module, static_cast<std::int8_t*>(dq.t.data),
+                                            static_cast<float*>(ds.t.data), kD, kD, kGroup, false, scratch.get(), full,
+                                            nullptr),
+              0);
+    EXPECT_EQ(dq.get<std::int8_t>(), q);
+    EXPECT_EQ(ds.get<float>(), scale);
   }
 }
 

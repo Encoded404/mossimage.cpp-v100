@@ -1,0 +1,34 @@
+// Device merge of low-rank adapters into an INT8 ConvRot weight (models/lora merge_requantize_int8_device): the host
+// merge's arithmetic (models/lora merge_requantize_int8: quant::dequantize_rows, then the fp64 low-rank sum, then
+// quant::quantize_convrot_rows) on the GPU, so the requantized bits are the same.
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace mi::kernels::lora {
+
+// The ConvRot group this kernel takes. Real MOSS files use 256; other valid groups stay on the host merge.
+inline constexpr int kMergeConvRotGroup = 256;
+// Largest k whose original-basis and rotated rows fit in shared memory (2 * k * 4 bytes plus the reduction tile,
+// within the 96 KiB opt-in limit every supported compute capability has).
+inline constexpr std::int64_t kMergeConvRotMaxK = 11800;
+
+// q [n, k] and scale [n] of `group == 256`, in place, per row (q and scale are the first rows of the chunk):
+//   w = dequantize(q, scale)                 (per 256-column group: (q · scale) · H256, fp32 in i order)
+//   w += coef[a] · f32(sum_j f64(up[row, j]) · f64(down[j, c]))   per adapter, j ascending
+//   q, scale = quantize_convrot(w)           (w · H256, row absmax / 127, round to nearest even)
+// up fp32 [n, rank] (row stride ldu), down fp32 [rank, k] (row stride ldd), bounds int [adapters + 1] and coef
+// fp32 [adapters], in device memory. A non-finite merged value sets *bad (device int) to 1; q and scale are written
+// all the same (the caller discards the weight). Launches on `stream`; no allocation; synchronizes nothing.
+// Throws std::invalid_argument on bad arguments or a k the shared-memory row cannot hold.
+void merge_requantize_int8_convrot256(std::int8_t* q, float* scale, std::int64_t n, std::int64_t k, const float* up,
+                                      std::int64_t ldu, const float* down, std::int64_t ldd, const int* bounds,
+                                      const float* coef, int adapters, int* bad, cudaStream_t stream);
+
+// Fills the process-wide sign table this kernel reads (one launch of 256 threads). The merge calls it itself; exposed
+// only so a caller can warm it outside a capture.
+void merge_requantize_int8_init(cudaStream_t stream);
+
+}  // namespace mi::kernels::lora

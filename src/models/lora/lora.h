@@ -233,7 +233,8 @@ int merge_bf16(const LoraStack& stack, std::string_view module, std::uint16_t* w
 
 // An INT8 weight q [n, k] with per-row scale [n] (ConvRot group `group`, 0 = unrotated) in host memory: dequantized
 // (quant::dequantize_rows), merged, and requantized round-to-nearest (quant::quantize_convrot_rows), in place. Returns
-// the number of adapters merged (0: untouched). Throws LoraError when a merged row is not finite.
+// the number of adapters merged (0: untouched). Throws LoraError when a merged row is not finite. A ConvRot group of 256
+// on a GPU takes the device merge instead (lora_merge_device.h), which gives these bits.
 int merge_requantize_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, float* scale,
                           std::int64_t n, std::int64_t k, int group, int threads = 0);
 
@@ -262,6 +263,9 @@ class PristineWeights {
   // dst (and dst_bias, null exactly when the module has no bias) = the pristine bf16 bits of `module`, unmerged (a
   // device merge follows). Throws LoraError as remerge_bf16.
   void restore_bf16(std::string_view module, std::uint16_t* dst, std::uint16_t* dst_bias = nullptr) const;
+  // q and scale = the pristine INT8 bits of `module`, unmerged (a device merge follows). Throws LoraError as
+  // remerge_int8.
+  void restore_int8(std::string_view module, std::int8_t* q, float* scale) const;
 
  private:
   struct Entry {

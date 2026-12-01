@@ -1,6 +1,7 @@
-// Device merge of the runtime LoRA stack's low-rank adapters into bf16 weights (kernels/lora/lora_merge.h): the same
-// bits as merge_bf16 (lora.h), computed on the GPU where the weight already is, so a merge at load costs no host round
-// trip (download, host merge, upload) and no host merge time.
+// Device merge of the runtime LoRA stack's low-rank adapters into bf16 or INT8 ConvRot weights (kernels/lora/
+// lora_merge.h, lora_merge_int8.h): the same bits as merge_bf16 / merge_requantize_int8 (lora.h), computed on the GPU
+// where the weight already is, so a merge at load costs no host round trip (download, host merge, upload) and no host
+// merge time.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -38,5 +39,30 @@ std::int64_t device_merge_chunk_rows(const LoraStack& stack, std::string_view mo
 // gives the same bits for every finite bias (merge_bf16 also refuses a non-finite bias; this path never reads it).
 int merge_bf16_device(const LoraStack& stack, std::string_view module, std::uint16_t* w, std::int64_t n, std::int64_t k,
                       bool host_weight, void* scratch, std::size_t scratch_bytes, cudaStream_t stream);
+
+// ---- INT8 ConvRot ----
+// The device merge for an INT8 ConvRot weight (merge_requantize_int8, lora.h): dequantize with the ConvRot
+// rotation, add the adapters' rank sums in fp64, rotate again and requantize, all in shared memory per row. Only the
+// 256-column ConvRot group is taken (the group real MOSS files use); other groups stay on the host merge.
+bool device_mergeable_int8(const LoraStack& stack, std::string_view module, int group);
+
+// Device scratch the INT8 merge needs at least (one row tile), the amount that merges `module` in one chunk, and the
+// rows one chunk takes with `scratch_bytes`. host_weight: the weight is in pinned host memory (its rows and scales
+// are staged in the scratch too).
+std::size_t device_merge_int8_min_scratch(const LoraStack& stack, std::string_view module, bool host_weight);
+std::size_t device_merge_int8_full_scratch(const LoraStack& stack, std::string_view module, bool host_weight);
+std::int64_t device_merge_int8_chunk_rows(const LoraStack& stack, std::string_view module, bool host_weight,
+                                          std::size_t scratch_bytes);
+
+// merge_requantize_int8 of `module` into the INT8 ConvRot weight q [n, k] and its per-row scale [n] on the GPU, bit
+// for bit: q and scale in device memory (merged in place), or with host_weight in pinned host memory (row chunks
+// staged). The module must be device_mergeable_int8. scratch: device memory, 256-byte aligned, at least
+// device_merge_int8_min_scratch bytes. Runs on `stream` and synchronizes it. Returns the number of adapters merged (0:
+// untouched). Throws LoraError for a module the device merge does not take, a shape mismatch, too little scratch or a
+// non-finite merged value (q and scale are then partially merged and must be discarded); weights::FormatError for a
+// non-finite factor.
+int merge_requantize_int8_device(const LoraStack& stack, std::string_view module, std::int8_t* q, float* scale,
+                                 std::int64_t n, std::int64_t k, int group, bool host_weight, void* scratch,
+                                 std::size_t scratch_bytes, cudaStream_t stream);
 
 }  // namespace mi::lora

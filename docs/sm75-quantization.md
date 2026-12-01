@@ -66,7 +66,7 @@ have it. The 8-bit mode is therefore a memory-footprint/bandwidth path on Turing
 
 **G4 - LoRA on quantized DiTs (done, P4).** On sm_75 every adapter is merged (the side branches are sm_80+ kernels).
 Verified on the RTX 2080: `reference + --lora` merges into bf16; `high + --lora` merges into the INT8 ConvRot weights
-through `merge_requantize_int8` and reports "merged into INT8 (requantization error)" per file; `turbo + --lora` is
+through `merge_requantize_int8` (on the GPU at load, bit for bit the host merge) and reports "merged into INT8 (requantization error)" per file; `turbo + --lora` is
 refused up front with a message naming the reason (INT4 ConvRot has no merge path; Turing has no side branches) and
 suggesting `tier high` or `tier reference`.
 
@@ -107,7 +107,7 @@ Turing.
 sm_75-specific definition of `high`. Small (planner + load options), but it changes what `high` means on Turing, so
 P2 is the cleaner long-term answer.
 
-**P4 - LoRA on quantized tiers (done).** `high + --lora` works on sm_75 (host requantize merge, warning as on sm_80);
+**P4 - LoRA on quantized tiers (done).** `high + --lora` works on sm_75 (GPU requantize merge, warning as on sm_80);
 `turbo + --lora` refuses with the reason and the working alternatives.
 
 **P5 - docs and app.** Update `docs/sm75.md`'s limits with the outcome, add the INT4 production step and the measured

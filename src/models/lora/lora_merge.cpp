@@ -296,6 +296,13 @@ int PristineWeights::remerge_bf16(const LoraStack& stack, std::string_view modul
   return merge_bf16(stack, module, dst, e.n, e.k, dst_bias, threads);
 }
 
+void PristineWeights::restore_int8(std::string_view module, std::int8_t* q, float* scale) const {
+  const Entry& e = entry(module, true);
+  if (q == nullptr || scale == nullptr) fail("restore_int8: null destination for '" + std::string(module) + "'");
+  std::copy(e.q.begin(), e.q.end(), q);
+  std::copy(e.scale.begin(), e.scale.end(), scale);
+}
+
 int PristineWeights::remerge_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, float* scale,
                                   int threads) const {
   const Entry& e = entry(module, true);

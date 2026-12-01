@@ -117,7 +117,7 @@ constexpr const char* kUsage =
     "edit workflow's 22) skips only the rows, not the references.\n"
     "--lora-placement sets where low-rank adapters on the DiT blocks go: side_branch (fast loads, instant strength\n"
     "changes, a per-step cost: ~5 % on bf16, ~12 % on INT8 for the edit adapter), merge (merged at load: no per-step\n"
-    "cost; bf16 on the GPU, ~1 s; INT8 requantized on the host, tens of seconds; refused on INT4 / NVFP4) or default\n"
+    "cost; bf16 on the GPU, ~1 s; INT8 requantized at load on the GPU; refused on INT4 / NVFP4) or default\n"
     "(the side branch, except an edit adapter on bf16 modules: merged). Changing what is merged reloads the DiT. On\n"
     "INT8, a DiT with the adapter baked in (moss-infer quantize --lora) has no per-step cost and loads fast.\n";
 
