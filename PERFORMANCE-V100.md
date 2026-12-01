@@ -101,6 +101,7 @@ already, and a head's K/V at 4096 tokens is 6 MiB against 6 MiB of L2.
 | Band 16 on every grid | 6.6 % with one round, 1.5 % with three, −0.1 % with five interleaved |
 | "INT8 is about twice as slow as bf16 on Volta" | wrong: both tiers run fp16 tensor cores there |
 | The same L2 hint one fold group ahead in the INT8 mainloop | **3–4 % slower**, in both orders it was tried in |
+| Two blocks per SM in the DiT's attention kernel | **0.795×**: occupancy is worth 1.35×, and giving up rows to get it costs more |
 
 The 16-warp mainloop is the interesting failure. It halves the registers per thread, 240 down to 111, which is what
 lets a 512-thread CTA fit at all, but it pays for that with the whole 96 KiB of shared memory, so the block has no L1,
@@ -123,6 +124,33 @@ while the DRAM traffic the hint starts early competes with the stage loads that 
 kernel's fill has no such competitor, which is why the same instruction pays there and costs here. A lead of one stage
 would be the thing to try, and that needs a hook inside CUTLASS's iteration rather than at the fold boundary; the knob
 stays, off, for whoever wants to try it.
+
+The DiT attention occupancy is the largest negative result here, because it is the one the plan had ranked first. The tile
+runs twelve warps in one CTA per SM, so a barrier or a softmax stall idles the whole SM; the fix looked like two blocks of
+fewer query rows. Three rounds, best per cell, milliseconds:
+
+| setting | blocks × warps per SM | K/V re-read | L_8581 | L_12377 | L_12377_8297 | total | vs shipped |
+|---|---|---|---|---|---|---|---|
+| `shipped` (192 rows) | 1 × 12 | 1× | 33.058 | 67.600 | 97.067 | **197.725** | 1.000× |
+| `prefetch=0` | 1 × 12 | 1× | 33.497 | 68.494 | 98.335 | 200.326 | 0.987× |
+| `rows=64` | 2 × 4 = 8 | 3× | 48.901 | 103.020 | 136.680 | 288.601 | 0.685× |
+| `rows=96` | 1 × 6 | 2× | 55.362 | 114.794 | 165.451 | 335.607 | 0.589× |
+| `rows=96x16` | 2 × 6 = 12 | 2× | 41.099 | 84.854 | 122.652 | 248.605 | 0.795× |
+
+The occupancy does pay: `96x16` is **1.35× faster than `rows=96`** at the same K/V traffic, and 1.16× faster than `rows=64`
+at two thirds of it. It just cannot buy back the rows. Rows per block decide how often a head's K/V is re-read, and that
+is the dominant term at these sequence lengths — 12,377 tokens is 6.3 MiB of K/V per head against 6 MiB of L2.
+
+That is not a tuning problem but the register file: one 192-row block is 384 threads × 166 registers = 63,744 of the SM's
+65,536, **97 %**, with 120 KiB of its 256 KiB in accumulators. Two such blocks would need 127,488 registers. So the
+shipped tile is already at the number of query rows the SM can hold, and any second block must come from halving the rows
+— which is exactly what costs the K/V traffic. The occupancy item is therefore closed as a dead end for this kernel, not
+deferred: the only variant left with a mechanism is 96 rows with a 32-key tile (the streamed-Q change, 35,840 bytes), which
+would match the 192-row tile's warps and rows-in-flight while paying only L2 traffic for the second read of K/V — bounded
+above by the 96x16 measurement, i.e. roughly parity.
+
+The same run also confirms the attention prefetch on the second kernel: `prefetch=0` is 1.3 % slower, which is the sign and
+the size the text encoder showed.
 
 Band 16 is the measurement error made visible: 6.6 % ahead in the first single-round sweep, 1.5 % with three rounds,
 and −0.1 % once the rounds were interleaved, with `up_gate` 6.9 % slower throughout. The early figure was the drift
@@ -165,25 +193,11 @@ tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the 
 
 ## What is still on the table
 
-1. **The DiT's attention occupancy**, and by some distance the largest item. Its `head_dim 128` kernel runs 12 warps in
-   one CTA per SM (166 registers, 84.5 KiB), so every barrier and every softmax stall serialises the whole SM. The
-   arithmetic says why a rewrite is the only way past it: a thread's share of the accumulators is `kBM*D/threads` plus
-   `kBM*BN/threads` floats with `threads = 2*kBM`, i.e. **80 registers at every tile size**, so two blocks per SM need a
-   block of 128 threads or fewer — at 192 rows the budget is 85 registers per thread and 80 of them are accumulators. The
-   one tile that qualifies by registers alone is 64 query rows (128 threads, 40 KiB, 165 registers, two blocks); 96 rows
-   with a 16-key tile is the other (192 threads, 166 of the 170 registers two blocks allow, 41 KiB), and it is the bigger
-   of the two at 12 warps per SM against eight. Both sit behind `MI_SM70_ATTN_DIT_ROWS` (`64`, `96x16`) as the cheap test
-   of the hypothesis: they buy independence between blocks at three times — or, for 96 rows, twice — the K/V re-read. A larger tile cannot follow while Q is staged — 96 rows misses two blocks by 3,584 bytes, 128 rows by
-   14,848 — and dropping Q from shared memory moves the limit to registers, where a 256-thread tile has exactly 128 per
-   thread to spend at two blocks and `__launch_bounds__(256, 2)` reaches it at 32 bytes of spill. If the 64-row tile wins,
-   that route is worth its spill; if it loses to the traffic, traffic is the binding constraint and the rewrite has to
-   attack that instead. The planner puts attention at ~17 % of
-   the DiT's FLOPs at 1024², and Turing's equivalent redesign took its 1024² call from 32.8 to 14.3 ms.
-2. **Split-D for the text encoder's `head_dim 256` kernel.** It holds the whole 256-wide fp32 accumulator per warp
+1. **Split-D for the text encoder's `head_dim 256` kernel.** It holds the whole 256-wide fp32 accumulator per warp
    (245 registers), which is why it can only afford four to six warps; splitting the output dimension across a warp pair
    halves that and buys the warps back. Pays only at long prompts.
-3. **A shorter lead for the GEMM hint.** One fold group is 32 stages too early (see above); one or two stages is what
+2. **A shorter lead for the GEMM hint.** One fold group is 32 stages too early (see above); one or two stages is what
    the pipeline could use, and reaching that means hooking the iteration rather than the fold boundary. Cheap to try once
    there is a hook: the instruction and its addressing are already worth 0 registers.
-4. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
+3. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
    a V100 against the 10.7–19.4 here, i.e. 38–57 % of peak versus 8.6–15.5 %.
