@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <mutex>
+#include <vector>
 
 #include "core/cuda_check.h"
 #include "core/tensor.h"
@@ -64,5 +65,23 @@ void int8_gemm(const quant::Int8Operands& op, const __nv_bfloat16* bias, __nv_bf
 void int8_gemm_gated_residual(const quant::Int8Operands& op, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
                               __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream);
 void int8_gemm_situ_glu(const quant::Int8Operands& op, __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream);
+
+// What ptxas allocated for one kernel, as the driver reports it. A spill is the failure this family cannot afford, a
+// spilled tile costing about half its throughput before anything else, and a register count that crosses 128 or 256
+// quietly halves the CTAs per SM, so the test that gates the kernels reads these numbers instead of a hand-run
+// `cuobjdump -res-usage` and prints them. `shared_bytes` is the dynamic shared memory the launch asks for, which
+// cudaFuncAttributes cannot report: it knows only the static part.
+struct KernelFacts {
+  const char* name = "";
+  int threads = 0;
+  int registers = 0;
+  int spill_bytes = 0;   // local memory per thread, i.e. ptxas's stack frame
+  int shared_bytes = 0;  // per launch, dynamic
+};
+
+// One entry per built kernel. Empty unless a 7.x device is current (`volta()`): the sm_70 cubins are not loaded
+// elsewhere and the query would fail.
+std::vector<KernelFacts> int8_kernel_facts();
+std::vector<KernelFacts> attention_kernel_facts();
 
 }  // namespace mi::kernels::sm70

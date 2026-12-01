@@ -286,4 +286,41 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   }
 }
 
+namespace {
+
+// The four attention tiles the dispatcher above can pick, for GpuSm70Resources.
+void append_attention_facts(std::vector<KernelFacts>& out) {
+  const auto add = [&out](const char* name, const void* kernel, int threads, int bytes) {
+    cudaFuncAttributes a{};
+    MI_CUDA_CHECK(cudaFuncGetAttributes(&a, kernel));
+    out.push_back({name, threads, a.numRegs, static_cast<int>(a.localSizeBytes), bytes});
+  };
+  add("attn D128 192x32", reinterpret_cast<const void*>(&attention_kernel<128, 32, 192, false>), 192 * 2,
+      smem_bytes(128, 32, 192));
+  add("attn D128 128x32", reinterpret_cast<const void*>(&attention_kernel<128, 32, 128, false>), 128 * 2,
+      smem_bytes(128, 32, 128));
+  add("attn D256 96x32", reinterpret_cast<const void*>(&attention_kernel<256, 32, 96, false>), 96 * 2,
+      smem_bytes(256, 32, 96));
+  add("attn D256 64x32", reinterpret_cast<const void*>(&attention_kernel<256, 32, 64, false>), 64 * 2,
+      smem_bytes(256, 32, 64));
+  // The MI_SM70_ATTN_L2_PREFETCH=1 instantiations, which are what the knob selects.
+  add("attn D128 192x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 192, true>), 192 * 2,
+      smem_bytes(128, 32, 192));
+  add("attn D128 128x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 128, true>), 128 * 2,
+      smem_bytes(128, 32, 128));
+  add("attn D256 96x32 pf", reinterpret_cast<const void*>(&attention_kernel<256, 32, 96, true>), 96 * 2,
+      smem_bytes(256, 32, 96));
+  add("attn D256 64x32 pf", reinterpret_cast<const void*>(&attention_kernel<256, 32, 64, true>), 64 * 2,
+      smem_bytes(256, 32, 64));
+}
+
+}  // namespace
+
+std::vector<KernelFacts> attention_kernel_facts() {
+  std::vector<KernelFacts> out;
+  if (!volta()) return out;
+  append_attention_facts(out);
+  return out;
+}
+
 }  // namespace mi::kernels::sm70

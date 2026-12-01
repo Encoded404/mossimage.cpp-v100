@@ -466,4 +466,35 @@ void int8_gemm_situ_glu(const quant::Int8Operands& op, __nv_bfloat16* out, std::
   launch<Epilogue::kSitu>(op, nullptr, nullptr, out, ldo, stream);
 }
 
+namespace {
+
+// Every tile and epilogue kernel the dispatcher can pick, for GpuSm70Resources, named for the MI_SM70_INT8_TILE and
+// MI_SM70_INT8_WARPS values that select them.
+template <Epilogue E, typename Tile>
+void append_int8_facts(std::vector<KernelFacts>& out, const char* name) {
+  cudaFuncAttributes a{};
+  MI_CUDA_CHECK(cudaFuncGetAttributes(&a, &int8_kernel<E, Tile>));
+  out.push_back({name, Kernel<E, Tile>::kThreads, a.numRegs, static_cast<int>(a.localSizeBytes),
+                 static_cast<int>(sizeof(typename Kernel<E, Tile>::SharedStorage))});
+}
+
+}  // namespace
+
+std::vector<KernelFacts> int8_kernel_facts() {
+  std::vector<KernelFacts> out;
+  if (!volta()) return out;
+  append_int8_facts<Epilogue::kPlain, Sm70LargeTile>(out, "int8 plain 128x128");
+  append_int8_facts<Epilogue::kResidual, Sm70LargeTile>(out, "int8 residual 128x128");
+  append_int8_facts<Epilogue::kSitu, Sm70LargeTile>(out, "int8 situ 128x128");
+  append_int8_facts<Epilogue::kPlain, Sm70SmallTile>(out, "int8 plain 64x128");
+  append_int8_facts<Epilogue::kResidual, Sm70SmallTile>(out, "int8 residual 64x128");
+  append_int8_facts<Epilogue::kSitu, Sm70SmallTile>(out, "int8 situ 64x128");
+#if MOSSINFER_SM70_WIDE
+  append_int8_facts<Epilogue::kPlain, Sm70WideTile>(out, "int8 plain 128x128 w16");
+  append_int8_facts<Epilogue::kResidual, Sm70WideTile>(out, "int8 residual 128x128 w16");
+  append_int8_facts<Epilogue::kSitu, Sm70WideTile>(out, "int8 situ 128x128 w16");
+#endif
+  return out;
+}
+
 }  // namespace mi::kernels::sm70

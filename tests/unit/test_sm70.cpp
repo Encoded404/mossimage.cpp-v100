@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "backend/probe.h"
@@ -328,6 +329,47 @@ TEST(GpuSm70, VaeAttentionFp32SlabsAndStrides) {
     EXPECT_EQ(qkv.host(), values);
     EXPECT_THROW(mi::kernels::sm70::vae_attention_fp32(handle.lt, q, k, v, o, scale, scratch, bytes - 1, nullptr),
                  std::invalid_argument);
+  }
+}
+#endif
+
+#if MOSSINFER_HAVE_SM70
+// ptxas's allocation is the regression this family cannot see coming: a spilled tile costs about half its throughput
+// before it costs anything else, and a register count that crosses 128 or 256 quietly halves the CTAs per SM. Both
+// kernel sets are at zero spill today; this is what keeps them there, and it prints the table so a change's cost is in
+// the log rather than in someone's memory of a cuobjdump run.
+TEST(GpuSm70Resources, KernelsDoNotSpill) {
+  if (!mi::kernels::sm70::volta()) GTEST_SKIP() << "the sm_70 kernels run on compute capability 7.0/7.2 only";
+  std::vector<mi::kernels::sm70::KernelFacts> facts = mi::kernels::sm70::int8_kernel_facts();
+  for (const auto& f : mi::kernels::sm70::attention_kernel_facts()) facts.push_back(f);
+  ASSERT_FALSE(facts.empty()) << "the family is built but reported no kernels";
+
+  // What each kernel is built to achieve: the small GEMM tile takes two CTAs per SM, everything else one, because the
+  // tile that keeps the whole head dimension in registers is shared-memory bound on purpose. A kernel this table does
+  // not name is held to one.
+  struct AtLeast {
+    const char* name;
+    int ctas;
+  };
+  const AtLeast at_least[] = {{"int8 plain 64x128", 2}, {"int8 residual 64x128", 2}, {"int8 situ 64x128", 2}};
+
+  std::printf("[sm70 resources] %-26s %4s %5s %6s %9s %5s\n", "kernel", "thr", "regs", "spill", "smem KiB", "CTAs");
+  for (const auto& f : facts) {
+    // Volta: 65,536 registers and 2,048 threads per SM, at most 32 blocks, and 96 KiB of shared memory per block.
+    const int by_regs = f.registers > 0 ? 65536 / (f.registers * f.threads) : 32;
+    const int by_smem = (96 * 1024) / std::max(f.shared_bytes, 1);
+    const int by_threads = 2048 / f.threads;
+    const int ctas = std::min({by_regs, by_smem, by_threads, 32});
+    int want = 1;
+    for (const AtLeast& e : at_least) {
+      if (std::strcmp(f.name, e.name) == 0) want = e.ctas;
+    }
+    std::printf("[sm70 resources] %-26s %4d %5d %6d %9.1f %5d\n", f.name, f.threads, f.registers, f.spill_bytes,
+                static_cast<double>(f.shared_bytes) / 1024.0, ctas);
+    EXPECT_EQ(f.spill_bytes, 0) << f.name << " spills " << f.spill_bytes << " bytes per thread";
+    EXPECT_LE(f.shared_bytes, 96 * 1024) << f.name;
+    EXPECT_GE(ctas, want) << f.name << " fits " << ctas << " CTAs per SM at " << f.registers << " registers and "
+                          << f.shared_bytes << " bytes of shared memory, built for " << want;
   }
 }
 #endif
