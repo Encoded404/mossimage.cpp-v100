@@ -166,10 +166,15 @@ tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the 
 ## What is still on the table
 
 1. **The DiT's attention occupancy**, and by some distance the largest item. Its `head_dim 128` kernel runs 12 warps in
-   one CTA per SM (166 registers, 86.5 KiB), so every barrier and every softmax stall serialises the whole SM. The
-   redesign that took Turing's 1024² DiT attention call from 32.8 to 14.3 ms — several CTAs per SM, Q fragments loaded
-   from global instead of staged in shared memory — needs its inner loop rewritten for Volta's `m8n8k4` atoms, but
-   nothing else blocks it. The planner puts attention at ~17 % of the DiT's FLOPs at 1024².
+   one CTA per SM (166 registers, 84.5 KiB), so every barrier and every softmax stall serialises the whole SM. The
+   arithmetic says why a rewrite is the only way past it: a thread's share of the accumulators is `kBM*D/threads` plus
+   `kBM*BN/threads` floats with `threads = 2*kBM`, i.e. **80 registers at every tile size**, so two blocks per SM need a
+   block of 128 threads or fewer — at 192 rows the budget is 85 registers per thread and 80 of them are accumulators. The
+   one tile that qualifies is 64 query rows (128 threads, 40 KiB, 165 registers, two blocks), and it sits behind
+   `MI_SM70_ATTN_DIT_ROWS=64` as the cheap test of the hypothesis: it buys independence between blocks at three times the
+   K/V re-read. If it wins, the split-D/Q-from-global rewrite is worth building on top of it; if it loses to the traffic,
+   traffic is the binding constraint and the rewrite has to attack that instead. The planner puts attention at ~17 % of
+   the DiT's FLOPs at 1024², and Turing's equivalent redesign took its 1024² call from 32.8 to 14.3 ms.
 2. **Split-D for the text encoder's `head_dim 256` kernel.** It holds the whole 256-wide fp32 accumulator per warp
    (245 registers), which is why it can only afford four to six warps; splitting the output dimension across a warp pair
    halves that and buys the warps back. Pays only at long prompts.
