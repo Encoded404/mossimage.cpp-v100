@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "core/cuda_check.h"
+#include "kernels/sm70/bench_env.h"
 #include "kernels/sm70/sm70.h"
 
 namespace mi::kernels::sm70 {
@@ -179,7 +180,7 @@ void launch(const Params& p, int max_seqlen, int batch, cudaStream_t stream) {
   constexpr int bytes = ((kBM + BN) * (D + 8) + (D + kBM) * (BN + 8)) * sizeof(__half);
   static_assert(bytes <= 96 * 1024);
   auto kernel = &attention_kernel<D, BN, kBM>;
-  if constexpr (bytes > 48 * 1024) MI_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  set_max_dynamic_smem<bytes>(kernel);
   const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
                   static_cast<unsigned>(p.heads));
   kernel<<<grid, kThreads, bytes, stream>>>(p);
@@ -187,6 +188,12 @@ void launch(const Params& p, int max_seqlen, int batch, cudaStream_t stream) {
 }
 
 bool head_dim_supported(int d) { return d == 128 || d == 256; }
+
+// MI_SM70_ATTN_TE_ROWS=96 selects the wider head_dim-256 tile; once per process, like the INT8 knobs (bench_env.h).
+bool te_rows_wide() {
+  static const bool wide = bench::is("MI_SM70_ATTN_TE_ROWS", "96");
+  return wide;
+}
 
 }  // namespace
 
@@ -234,6 +241,10 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   if (head_dim == 128) {
     if (max_seqlen >= 1024) launch<128, 32, 192>(p, max_seqlen, batch, stream);
     else launch<128, 32, 128>(p, max_seqlen, batch, stream);
+  } else if (te_rows_wide()) {
+    // Six warps instead of four at 95,744 of Volta's 98,304 bytes of shared memory, and a third less K/V re-read per
+    // query row: the text encoder's long-prompt case (docs/sm70.md). Default: the shipped 64 rows.
+    launch<256, 32, 96>(p, max_seqlen, batch, stream);
   } else {
     launch<256, 32, 64>(p, max_seqlen, batch, stream);
   }

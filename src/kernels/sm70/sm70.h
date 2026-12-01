@@ -2,10 +2,37 @@
 // and quantized linears use Volta's fp16 MMA, with fp32 accumulation and the engine's bf16 epilogue rounding.
 #pragma once
 
+#include <atomic>
+#include <cstddef>
+
+#include "core/cuda_check.h"
 #include "core/tensor.h"
 #include "kernels/quant/quant.h"
 
 namespace mi::kernels::sm70 {
+
+// Raises a kernel's dynamic shared-memory limit once per device: cudaFuncSetAttribute is a driver call under a lock, so
+// doing it on every launch is waste. `kBytes` is a template parameter on purpose: every epilogue/tile instantiation
+// shares one function-pointer type, so a flag keyed on that type alone would skip all but the first. Call it from the
+// host launcher, where `kBytes` is that launch's constexpr shared-memory size.
+template <std::size_t kBytes, class Kernel>
+inline void set_max_dynamic_smem(Kernel kernel) {
+  if constexpr (kBytes <= 48 * 1024) return;  // the default limit already covers it
+  constexpr int kMaxDevices = 64;
+  static std::atomic<bool> done[kMaxDevices];
+  const auto set = [kernel] {
+    MI_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kBytes)));
+  };
+  int device = 0;
+  MI_CUDA_CHECK(cudaGetDevice(&device));
+  if (device < 0 || device >= kMaxDevices) {  // no slot to cache it: set it every time
+    set();
+    return;
+  }
+  if (done[device].load(std::memory_order_acquire)) return;
+  set();  // a benign race may set the same value twice
+  done[device].store(true, std::memory_order_release);
+}
 
 bool available();
 // Cached per device; true only on compute capability 7.0/7.2 in a build carrying the Volta kernel family.

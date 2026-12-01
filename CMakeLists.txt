@@ -35,6 +35,13 @@ option(MOSSINFER_SM70 "Build the sm_70 (Volta) kernels and accept compute capabi
 if(MOSSINFER_SM70 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
   message(FATAL_ERROR "MOSSINFER_SM70 needs CUDA 12.x: CUDA 13 removed Volta compilation and library support")
 endif()
+# Volta INT8 GEMM with 16 warps per CTA (a second mainloop of src/kernels/sm70/int8_gemm_sm70.cu). Built by default so
+# that MI_SM70_INT8_WARPS=16 can select it without a rebuild; the kernel that runs is still the shipped 8-warp one
+# unless that variable is set. OFF drops the second shape (e.g. if a future CUTLASS no longer lets it fit Volta's 96 KiB).
+option(MOSSINFER_SM70_WIDE "Also build the 16-warp Volta INT8 GEMM variant (needs MOSSINFER_SM70)" ON)
+if(MOSSINFER_SM70_WIDE AND NOT MOSSINFER_SM70)
+  message(FATAL_ERROR "MOSSINFER_SM70_WIDE is a Volta variant: it needs MOSSINFER_SM70=ON")
+endif()
 
 find_package(CUDAToolkit 12.4 REQUIRED)
 # sm_120 (Blackwell GeForce) needs CUDA 12.8.

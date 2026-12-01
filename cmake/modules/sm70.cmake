@@ -26,6 +26,13 @@ if(_mi_sm70_sources)
                         ${CMAKE_SOURCE_DIR}/src/kernels/quant/int8_gemm_residual.cu
                         ${CMAKE_SOURCE_DIR}/src/kernels/quant/int8_gemm_situ.cu
                  APPEND PROPERTY COMPILE_DEFINITIONS MOSSINFER_HAVE_SM70=1)
+    # The 16-warp INT8 GEMM mainloop (MI_SM70_INT8_WARPS=16) is a second kernel shape: built unless
+    # MOSSINFER_SM70_WIDE=OFF, selected only at run time, and still to be measured on the target (docs/sm70.md).
+    if(MOSSINFER_SM70_WIDE)
+      set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/kernels/sm70/int8_gemm_sm70.cu
+                   APPEND PROPERTY COMPILE_DEFINITIONS MOSSINFER_SM70_WIDE=1)
+      message(STATUS "SM70: the 16-warp INT8 GEMM variant is built (MI_SM70_INT8_WARPS=16 selects it)")
+    endif()
     if(EXISTS ${CMAKE_SOURCE_DIR}/tools/sm75_check.cu)
       add_executable(sm70_check ${CMAKE_SOURCE_DIR}/tools/sm75_check.cu)
       set_target_properties(sm70_check PROPERTIES CUDA_ARCHITECTURES 70-real)

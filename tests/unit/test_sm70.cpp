@@ -14,6 +14,7 @@
 #include "backend/probe.h"
 #include "core/cuda_check.h"
 #include "kernels/basic/elementwise.h"
+#include "kernels/sm70/banded_tile.h"
 #include "kernels/sm70/sm70.h"
 #include "kernels/sm70/vae_sm70.h"
 #include "kernels/sm75/sm75.h"
@@ -139,6 +140,35 @@ void check_gemm(int m, int n, int k, bool adversarial) {
 
 TEST(Sm70Build, KernelFamilyPresence) {
   EXPECT_EQ(mi::kernels::sm70::available(), MOSSINFER_HAVE_SM70 != 0);
+}
+
+// The banded tile order (MI_SM70_INT8_BAND) only reorders the CTAs: it must map every grid onto itself exactly once, for
+// every band and for grids whose N tiles are not a multiple of the band, and band 1 must be the plain order.
+TEST(Sm70Build, BandedTileOrderIsABijection) {
+  using mi::kernels::sm70::banded_tile;
+  for (int band : {1, 2, 3, 8, 17, 72, 200}) {
+    for (const auto [m_tiles, n_tiles] : {std::array{1, 1}, std::array{1, 72}, std::array{67, 72}, std::array{64, 1},
+                                          std::array{67, 70}, std::array{3, 5}, std::array{128, 128}}) {
+      SCOPED_TRACE(::testing::Message() << "band " << band << " grid " << m_tiles << "x" << n_tiles);
+      std::vector<int> hits(static_cast<std::size_t>(m_tiles) * n_tiles, 0);
+      for (int y = 0; y < n_tiles; ++y) {
+        for (int x = 0; x < m_tiles; ++x) {
+          int mt = -1, nt = -1;
+          banded_tile(band, m_tiles, n_tiles, x, y, mt, nt);
+          ASSERT_GE(mt, 0);
+          ASSERT_LT(mt, m_tiles);
+          ASSERT_GE(nt, 0);
+          ASSERT_LT(nt, n_tiles);
+          ++hits[static_cast<std::size_t>(nt) * m_tiles + mt];
+          if (band == 1) {  // the shipped order: CTA (x, y) computes tile (x, y)
+            ASSERT_EQ(mt, x);
+            ASSERT_EQ(nt, y);
+          }
+        }
+      }
+      for (int h : hits) ASSERT_EQ(h, 1);
+    }
+  }
 }
 
 TEST(Sm70Build, ProbeAndCuda12Recommendation) {

@@ -1279,6 +1279,9 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   in.caps.dit_host_pinned = true;
   in.caps.int4_mma_native = moss_dit::int4_mma_native();
   in.caps.nvfp4_native = src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available();
+  // P6 cost model: compute capability 7.x runs the INT8 ConvRot GEMMs on fp16 tensor cores, the same units as the bf16
+  // path, so kInt8GemmSpeedup (measured with native INT8 MMA) does not apply there: price the two at parity.
+  in.caps.int8_gemm_speedup = kernels::sm75::turing() ? 1.0 : planner::kInt8GemmSpeedup;
   if (m.lora_stack) {
     for (int bi = 0; bi < moss_dit::kLayers; ++bi) {
       if (moss_dit::MossDit::block_has_merges(*m.lora_stack, bi)) in.caps.dit_file_source = false;

@@ -255,6 +255,13 @@ struct Workspaces {
   std::size_t host_buffers = 0;  // host bytes the generation itself holds (embeddings, noise, latents, RGB)
 };
 
+// P6 cost model: throughput of the INT8 ConvRot GEMMs (rotation and quantization included) relative to the bf16 ones,
+// from the dev box's 1024^2 CFG step (282 + 10 tokens, every block resident, A/B in one process): bf16 fused 1.38 s,
+// INT8 + exact 0.67 s, INT8 + q8_fp8 0.55 s, INT8 + q8_fp16 0.58 s, with the attention's ~19 % FLOP share of the bf16
+// step split out. That is native INT8 tensor-core work; a device that runs its INT8 GEMMs on fp16 tensor cores (compute
+// capability 7.x) overrides it with Capabilities::int8_gemm_speedup, which only changes estimates, never a result.
+inline constexpr double kInt8GemmSpeedup = 2.7;
+
 // What the engine build implements; the planner only chooses among these.
 struct Capabilities {
   int te_max_buffers = 1;          // device layer buffers the streaming text encoder supports (2+: prefetch overlap)
@@ -271,6 +278,9 @@ struct Capabilities {
   bool dit_parking = true;         // P2 stopgap: evict the DiT for the text encoder or the decode
   bool dit_streaming = false;      // P4
   int dit_max_buffers = 3;         // P4 device block buffers (>= 2; buffers - 1 blocks of lookahead)
+  // The INT8 ConvRot GEMMs' speedup over the bf16 ones (kInt8GemmSpeedup). On compute capability 7.x both run fp16
+  // tensor cores and the INT8 path only reads fewer weight bytes, so it is priced at parity there (docs/sm70.md).
+  double int8_gemm_speedup = kInt8GemmSpeedup;
   // P5 CUDA graphs of a wholly resident (or parked) DiT: device memory they hold outside the arena (0: none).
   std::size_t dit_graph_bytes = 0;
   std::size_t dit_ring_bytes = 0;  // P4 pinned host staging of the file source (its readers' rings)

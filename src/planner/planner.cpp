@@ -35,12 +35,8 @@ constexpr double kDecodeReferenceTflops = 40.0;
 // jitter between the copy and compute of neighbouring blocks.
 constexpr double kStreamOverlap = 0.9;
 constexpr double kStreamOverlapTwoBuffers = 0.8;
-// P6 cost model: throughput of the INT8 ConvRot GEMMs (rotation and quantization included) and of the 8-bit attention
-// relative to their bf16 counterparts, from the dev box's 1024^2 CFG step (282 + 10 tokens, every block resident, A/B
-// in one process): bf16 fused 1.38 s, INT8 + exact 0.67 s, INT8 + q8_fp8 0.55 s, INT8 + q8_fp16 0.58 s, with the
-// attention's ~19 % FLOP share of the bf16 step split out. The fp32-accumulating variants are not measured: assumed
-// slower than q8_fp16.
-constexpr double kInt8GemmSpeedup = 2.7;
+// P6 cost model: the 8-bit attention kernels' throughput relative to the bf16 ones, from the same measurement as
+// kInt8GemmSpeedup (planner.h). The fp32-accumulating variants are not measured: assumed slower than q8_fp16.
 // INT4 ConvRot GEMMs (P6c), the same measurement on the community INT4 file (every linear INT4, 2026-10-22, one
 // process): bf16 1.38 s, INT8 + exact 0.71 s, INT4 + exact 0.55 s, INT4 + q8_fp8 0.40 s; with the same attention split,
 // the INT4 GEMMs run 3.8x (exact) to 4.3x (q8) the bf16 ones, about 1.55x the INT8 ones.
@@ -265,9 +261,9 @@ class Planner {
     const double f8 = std::clamp(s_.dit_int8_fraction, 0.0, 1.0 - f4 - fn);
     const double gemm = s_.dit_precision != Precision::kBf16
                             ? 2.0 * static_cast<double>(s_.dit_params) * l *
-                                  ((1.0 - f8 - f4 - fn) + f8 / kInt8GemmSpeedup +
+                                  ((1.0 - f8 - f4 - fn) + f8 / in_.caps.int8_gemm_speedup +
                                    f4 / (in_.caps.int4_mma_native ? kInt4GemmSpeedup : kInt4ViaInt8Speedup) +
-                                   fn / (kInt8GemmSpeedup * (in_.caps.nvfp4_native ? kNvfp4SpeedVsInt8 : 1.0)))
+                                   fn / (in_.caps.int8_gemm_speedup * (in_.caps.nvfp4_native ? kNvfp4SpeedVsInt8 : 1.0)))
                             : static_cast<double>(s_.dit_bytes) * l;
     const double attention = 4.0 * l * keys * dim * s_.dit_blocks;
     const double attention_speedup = in_.attention == AttentionMode::kExact    ? 1.0

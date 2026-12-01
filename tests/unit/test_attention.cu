@@ -533,4 +533,22 @@ TEST(GpuAttentionPerf, DitShapes) {
   }
 }
 
+// The text encoder's causal head_dim-256 attention at the prompt lengths a long prompt makes (Qwen3.5 9B: 16 heads, 4
+// KV heads): the case MI_SM70_ATTN_TE_ROWS re-tiles. The causal work is the triangular half, 2·L²·H·d per sequence.
+TEST(GpuAttentionPerf, TeShapes) {
+  const std::vector<std::vector<int>> cases = {{2048}, {8192}, {4096, 4096}};
+  for (const auto& seqlens : cases) {
+    const Problem p = make_problem(16, 4, 256, true, seqlens);
+    Buffers buf(p);
+    buf.fill_random(p, 4);
+    const double ms = time_ms(buf, p, p.max_seqlen() >= 8192 ? 5 : 20);
+    double flops = 0;
+    for (int s : seqlens) flops += 2.0 * s * s * p.heads * p.dim;
+    std::string name = "L";
+    for (int s : seqlens) name += "_" + std::to_string(s);
+    std::printf("  te  %-18s %.3f ms  %.1f TFLOPS (causal)\n", name.c_str(), ms, flops / ms / 1e9);
+    RecordProperty(name + "_te_tflops", std::to_string(flops / ms / 1e9));
+  }
+}
+
 }  // namespace

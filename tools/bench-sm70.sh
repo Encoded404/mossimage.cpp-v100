@@ -1,0 +1,259 @@
+#!/bin/sh
+# Benchmarks the Volta (sm_70) knobs of docs/sm70.md and prints one comparison table per benchmark.
+#
+# Each setting runs in its own process, because the knobs are read once per process: an A/B is two runs, never a getenv
+# per launch. The numbers come from the engine's own harness, at the shapes the DiT and the text encoder run:
+#
+#   gemm  the INT8 ConvRot GEMMs at the 8484-row 1024x1024 step (qkv 9216x3072, o 3072x3072, up_gate 16384x3072,
+#         down 3072x8192): ms per site plus the harness's projected step. Knobs: MI_SM70_INT8_BAND (CTA order),
+#         MI_SM70_INT8_TILE (tile shape), MI_SM70_INT8_WARPS (16 = the 16-warp mainloop).
+#   attn  the text encoder's causal head_dim-256 attention at long prompts. Knob: MI_SM70_ATTN_TE_ROWS (96 = six warps).
+#
+# Read the ms and the harness's TFLOPS, not its "% of peak" column: that one is a per-architecture constant. The
+# projected step replaces the measured bf16 step (MI_QUANT_BF16_STEP_MS, default 1380 ms) with these GEMM times, so it
+# moves with the knobs but is a model, not a measurement.
+#
+# usage: tools/bench-sm70.sh [options]
+#   -b, --bin PATH      the mossinfer_tests binary (default: $MOSSINFER_TESTS, else build/*/mossinfer_tests)
+#   -w, --window MS     measurement window per case (default 1000; passed as MI_QUANT_PERF_WINDOW_MS)
+#   -n, --repeat N      run every setting N times and keep the best (default 1)
+#   -o, --only LIST     comma-separated settings to run, e.g. shipped,band=8,warps=16+band=8
+#   -t, --tests LIST    gemm, attn or both (default both)
+#   -d, --docker NAME   run inside that container (docker exec -e ... NAME), for a GPU passed through to it
+#   -q, --quiet         print the tables only
+#   -h, --help          this text
+#
+# On a V100, start with `tools/bench-sm70.sh -w 300`, then confirm the winner with `-n 3 -o <setting>`.
+# MI_QUANT_BF16_STEP_MS=<ms> sets the bf16 step the step ms column projects from (harness default 1380).
+set -eu
+
+die() {
+  printf 'bench-sm70: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+bin=${MOSSINFER_TESTS:-}
+docker=${MOSSINFER_DOCKER:-}
+window=1000
+repeat=1
+only=
+tests=both
+quiet=0
+# The measured bf16 step the harness projects these GEMM times into (its own default when unset). Set it to the bf16
+# step on this machine to make the step ms column mean something here.
+bf16_step=${MI_QUANT_BF16_STEP_MS:-}
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    -b | --bin) [ $# -ge 2 ] || die "$1 needs a path"; bin=$2; shift 2 ;;
+    -w | --window) [ $# -ge 2 ] || die "$1 needs milliseconds"; window=$2; shift 2 ;;
+    -n | --repeat) [ $# -ge 2 ] || die "$1 needs a count"; repeat=$2; shift 2 ;;
+    -o | --only) [ $# -ge 2 ] || die "$1 needs a list"; only=$2; shift 2 ;;
+    -t | --tests) [ $# -ge 2 ] || die "$1 needs gemm, attn or both"; tests=$2; shift 2 ;;
+    -d | --docker) [ $# -ge 2 ] || die "$1 needs a container name"; docker=$2; shift 2 ;;
+    -q | --quiet) quiet=1; shift ;;
+    -h | --help) usage; exit 0 ;;
+    *) die "unknown option $1 (try --help)" ;;
+  esac
+done
+
+case $tests in
+  gemm | attn | both) ;;
+  *) die "--tests takes gemm, attn or both, not '$tests'" ;;
+esac
+for n in "$window" "$repeat"; do
+  case $n in '' | *[!0-9]*) die "a number was expected, got '$n'" ;; esac
+done
+[ "$repeat" -ge 1 ] || die "--repeat must be at least 1"
+
+# ---- the binary ----
+if [ -z "$bin" ]; then
+  for c in build/linux-cuda12-sm70/mossinfer_tests build/*/mossinfer_tests; do
+    if [ -x "$c" ]; then
+      bin=$c
+      break
+    fi
+  done
+fi
+[ -n "$bin" ] || die "no mossinfer_tests under build/: pass --bin"
+if [ -z "$docker" ] && [ ! -x "$bin" ]; then
+  die "$bin is not executable (pass --bin, or --docker for a container build)"
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+# run <log> <gtest filter> [VAR=VAL ...]: one process with those knobs in its environment, output to <log>.
+run() {
+  log=$1
+  filter=$2
+  shift 2
+  set -- "$@" MI_RUN_PERF=1 MI_QUANT_PERF_WINDOW_MS="$window"
+  if [ -n "$bf16_step" ]; then set -- "$@" "MI_QUANT_BF16_STEP_MS=$bf16_step"; fi
+  status=0
+  if [ -n "$docker" ]; then
+    args=
+    for v in "$@"; do args="$args -e $v"; done
+    # The values are plain tokens, so the argument list can be word-split.
+    # shellcheck disable=SC2086
+    docker exec $args "$docker" "$bin" --gtest_filter="$filter" --gtest_color=no >"$log" 2>&1 || status=$?
+  else
+    env "$@" "$bin" --gtest_filter="$filter" --gtest_color=no >"$log" 2>&1 || status=$?
+  fi
+  if [ "$status" -ne 0 ]; then
+    tail -n 20 "$log" >&2
+    die "the benchmark exited $status, its last lines above (it needs a runnable build on a device it covers)"
+  fi
+}
+
+# selected <setting>: is it in --only (everything is, without --only)?
+selected() {
+  if [ -z "$only" ]; then return 0; fi
+  case ",$only," in
+    *",$1,"*) return 0 ;;
+  esac
+  return 1
+}
+
+# The settings. Format: <name>|<VAR=VAL ...>, name printable and usable in --only.
+gemm_settings() {
+  cat <<'EOF'
+shipped|
+band=auto|MI_SM70_INT8_BAND=auto
+band=2|MI_SM70_INT8_BAND=2
+band=4|MI_SM70_INT8_BAND=4
+band=8|MI_SM70_INT8_BAND=8
+band=16|MI_SM70_INT8_BAND=16
+tile=large|MI_SM70_INT8_TILE=large
+tile=small|MI_SM70_INT8_TILE=small
+warps=16|MI_SM70_INT8_WARPS=16
+warps=16+band=8|MI_SM70_INT8_WARPS=16 MI_SM70_INT8_BAND=8
+EOF
+}
+
+attn_settings() {
+  cat <<'EOF'
+shipped|
+rows=96|MI_SM70_ATTN_TE_ROWS=96
+EOF
+}
+
+# One log -> "<setting>\t<column>\t<ms>" rows: the DiT sites and the harness's projected step.
+gemm_rows() {
+  awk -v name="$1" '
+    /^\[quant perf\] (qkv|o|up_gate|down) M / { site = $3 }
+    /^\[quant perf\] +int8 auto / {
+      for (i = 1; i <= NF; i++) if ($i == "ms") { printf "%s\t%s\t%s\n", name, site, $(i - 1); break }
+    }
+    /^\[quant perf\] per block:/ {
+      for (i = 1; i <= NF; i++) if ($i == "projected" && $(i + 1) == "step") printf "%s\tstep\t%s\n", name, $(i + 2)
+    }' "$2"
+}
+
+# One log -> the text encoder's attention shapes in ms.
+attn_rows() {
+  awk -v name="$1" '
+    /^  te +L_/ {
+      for (i = 1; i <= NF; i++) if ($i == "ms") { printf "%s\t%s\t%s\n", name, $2, $(i - 1); break }
+    }' "$2"
+}
+
+# <raw rows> <title> [step]: the comparison table, best run per cell, ratio against the first setting.
+report() {
+  awk -F'\t' -v title="$2" -v with_step="${3:-}" '
+    {
+      k = $1 SUBSEP $2
+      if (!(k in ms) || $3 + 0 < ms[k]) ms[k] = $3 + 0
+      if (!($1 in seen)) { seen[$1] = 1; ord[++n] = $1 }
+      if ($2 != "step" && !($2 in is_col)) { is_col[$2] = 1; col[++nc] = $2 }
+    }
+    END {
+      printf "%s\n", title
+      w = 9
+      for (i = 1; i <= nc; i++) if (length(col[i]) + 1 > w) w = length(col[i]) + 1
+      printf "%-22s", "setting"
+      for (i = 1; i <= nc; i++) printf "%" w "s", col[i]
+      printf "%" (w + 1) "s %12s", "total", "vs shipped"
+      if (with_step != "") printf "%10s", "step ms"
+      printf "\n"
+      base = 0
+      distinct = 0
+      for (r = 1; r <= n; r++) {
+        t = 0
+        for (i = 1; i <= nc; i++) t += ms[ord[r], col[i]]
+        if (r == 1) base = t
+        key = sprintf("%.3f", t)
+        if (!(key in total_seen)) { total_seen[key] = 1; distinct++ }
+        printf "%-22s", ord[r]
+        for (i = 1; i <= nc; i++) printf "%" w ".3f", ms[ord[r], col[i]]
+        printf "%" (w + 1) ".3f", t
+        if (base > 0 && t > 0) printf "%11.3fx", base / t
+        else printf "%12s", "-"
+        if (with_step != "") {
+          if ((ord[r], "step") in ms) printf "%10.0f", ms[ord[r], "step"]
+          else printf "%10s", "-"
+        }
+        printf "\n"
+      }
+      # Every setting the same is what a build without the sm_70 family, or a device that is not 7.x, looks like: the
+      # knobs are read but select nothing. Say so instead of leaving the reader to wonder.
+      if (n > 1 && distinct == 1) {
+        printf "\nnote: all %d settings gave the same numbers: this build or device has no sm_70 INT8 kernels, so the\n", n
+        printf "  knobs select nothing here (configure -DMOSSINFER_SM70=ON, and run on compute capability 7.x).\n"
+      }
+    }' "$1"
+}
+
+# ---- gemm ----
+if [ "$tests" = gemm ] || [ "$tests" = both ]; then
+  : >"$tmp/gemm.raw"
+  gemm_settings >"$tmp/gemm.settings"
+  while IFS='|' read -r name envs; do
+    [ -n "$name" ] || continue
+    selected "$name" || continue
+    [ "$quiet" -eq 1 ] || printf 'gemm  %s\n' "$name" >&2
+    i=0
+    while [ "$i" -lt "$repeat" ]; do
+      log=$tmp/gemm.$i.log
+      # shellcheck disable=SC2086
+      run "$log" GpuQuantKernels.Throughput $envs
+      gemm_rows "$name" "$log" >>"$tmp/gemm.raw"
+      i=$((i + 1))
+    done
+    [ -s "$tmp/gemm.raw" ] || die "$bin printed no [quant perf] rows: is it a MOSSINFER_SM70 build (MI_RUN_PERF=1 set here)?"
+  done <"$tmp/gemm.settings"
+  [ -s "$tmp/gemm.raw" ] || die "no setting ran"
+  printf '\n'
+  report "$tmp/gemm.raw" "INT8 ConvRot GEMM, M 8484 (ms per site, lower is better)" step
+  printf '%s\n' "step ms projects these GEMM times into a ${bf16_step:-1380} ms bf16 step (MI_QUANT_BF16_STEP_MS): a" \
+                "model, so compare it across rows, not with a measured step."
+  printf '\n%s\n' "The same run also prints the bf16 columns and the rotate sites; for those, run the harness directly:"
+  printf '  %s\n' "MI_RUN_PERF=1 MI_QUANT_PERF_WINDOW_MS=$window $bin --gtest_filter=GpuQuantKernels.Throughput"
+fi
+
+# ---- attn ----
+if [ "$tests" = attn ] || [ "$tests" = both ]; then
+  : >"$tmp/attn.raw"
+  attn_settings >"$tmp/attn.settings"
+  while IFS='|' read -r name envs; do
+    [ -n "$name" ] || continue
+    selected "$name" || continue
+    [ "$quiet" -eq 1 ] || printf 'attn  %s\n' "$name" >&2
+    i=0
+    while [ "$i" -lt "$repeat" ]; do
+      log=$tmp/attn.$i.log
+      # shellcheck disable=SC2086
+      run "$log" GpuAttentionPerf.TeShapes $envs
+      attn_rows "$name" "$log" >>"$tmp/attn.raw"
+      i=$((i + 1))
+    done
+    [ -s "$tmp/attn.raw" ] || die "$bin printed no te L_ rows: does it carry tests/unit/test_attention.cu?"
+  done <"$tmp/attn.settings"
+  [ -s "$tmp/attn.raw" ] || die "no setting ran"
+  printf '\n'
+  report "$tmp/attn.raw" "Text encoder attention, causal head_dim 256 (ms per prompt shape, lower is better)"
+fi

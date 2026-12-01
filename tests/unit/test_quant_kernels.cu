@@ -30,6 +30,7 @@
 #include "kernels/basic/norm.h"
 #include "kernels/fused/fused_gemm.h"
 #include "kernels/quant/quant.h"
+#include "kernels/sm75/sm75.h"
 #include "util/npy.h"
 
 namespace {
@@ -313,11 +314,20 @@ std::vector<int> sample_rows(std::int64_t m) {
   return r;
 }
 
-constexpr std::initializer_list<Int8Tile> kTiles = {Int8Tile::kAuto,      Int8Tile::k128x128x64, Int8Tile::k128x256x64,
-                           Int8Tile::k256x128x64, Int8Tile::k64x128x64,  Int8Tile::k128x128x128};
+// Every INT8 tile the harness sweeps. sm_7x names none of them (quant::check_sm75_tile refuses a forced tile: the sm_70
+// family selects its own), so the sweep there is kAuto, which is what the engine passes; the Volta equivalents are the
+// process-wide MI_SM70_INT8_TILE and MI_SM70_INT8_WARPS knobs (tools/bench-sm70.sh).
+const std::vector<Int8Tile>& all_tiles() {
+  static const std::vector<Int8Tile> tiles = [] {
+    if (mi::kernels::sm75::turing()) return std::vector<Int8Tile>{Int8Tile::kAuto};
+    return std::vector<Int8Tile>{Int8Tile::kAuto,        Int8Tile::k128x128x64, Int8Tile::k128x256x64,
+                                 Int8Tile::k256x128x64, Int8Tile::k64x128x64,  Int8Tile::k128x128x128};
+  }();
+  return tiles;
+}
 
 // Runs the three epilogues on `d` with each of `tiles` and checks rows `rows` against the oracle, bit for bit.
-void check_gemm_against_oracle(const GemmData& d, const std::vector<int>& rows, std::initializer_list<Int8Tile> tiles,
+void check_gemm_against_oracle(const GemmData& d, const std::vector<int>& rows, const std::vector<Int8Tile>& tiles,
                                bool with_bias, const std::string& label) {
   const std::size_t mn = static_cast<std::size_t>(d.m * d.n);
   Buf<std::uint16_t> out(mn), res(mn), res0 = dev_act(static_cast<std::uint64_t>(d.m * 31 + d.n), d.m, d.n);
@@ -677,7 +687,7 @@ TEST(GpuQuantKernels, Int8GemmMatchesReference) {
   EXPECT_EQ(count_diff(acc, load("gemm_acc").to_vector<std::int32_t>()), 0u) << "oracle int32 vs torch._int_mm";
 
   Buf<std::uint16_t> out(static_cast<std::size_t>(m * n)), up(static_cast<std::size_t>(m * n));
-  for (Int8Tile tile : kTiles) {
+  for (Int8Tile tile : all_tiles()) {
     const std::string tag = quant::int8_tile_name(tile);
     quant::int8_gemm(d.ops(), nullptr, as_bf16(out), n, nullptr, tile);
     EXPECT_EQ(count_diff(out.download(), y_ref), 0u) << tag << " int8_gemm";
@@ -737,7 +747,7 @@ const ModelShape kTeShapes[] = {
 TEST(GpuQuantKernels, Int8GemmMatchesOracleAtModelShapes) {
   for (const ModelShape& s : kDitShapes) {
     GemmData d(s.m, s.n, s.k, static_cast<std::uint64_t>(s.n + s.k));
-    check_gemm_against_oracle(d, sample_rows(s.m), kTiles, false, s.name);
+    check_gemm_against_oracle(d, sample_rows(s.m), all_tiles(), false, s.name);
   }
   for (const ModelShape& s : kTeShapes) {
     GemmData d(s.m, s.n, s.k, static_cast<std::uint64_t>(s.n + 3 * s.k));
@@ -767,11 +777,11 @@ TEST(GpuQuantKernels, Int8GemmEdgeShapes) {
     for (const ModelShape& s : {ModelShape{"o", m, 3072, 3072}, ModelShape{"down", m, 3072, 8192},
                                 ModelShape{"up_gate", m, 16384, 3072}}) {
       GemmData d(s.m, s.n, s.k, static_cast<std::uint64_t>(m * 7 + s.n));
-      check_gemm_against_oracle(d, all_rows(m), kTiles, true, std::string(s.name) + " m " + std::to_string(m));
+      check_gemm_against_oracle(d, all_rows(m), all_tiles(), true, std::string(s.name) + " m " + std::to_string(m));
     }
   }
   GemmData one_group(37, 8, 256, 99);  // K = one rotation group, N = one epilogue access
-  check_gemm_against_oracle(one_group, all_rows(37), kTiles, true, "k256 n8");
+  check_gemm_against_oracle(one_group, all_rows(37), all_tiles(), true, "k256 n8");
   Buf<std::uint16_t> out(8);
   quant::Int8Operands empty = one_group.ops();
   empty.m = 0;
@@ -849,7 +859,7 @@ TEST(GpuQuantKernels, Int8GemmPaddedStridesAndKResidue) {
   };
   const auto sentinel = [&](std::int64_t, std::int64_t) { return kSentinel; };
   const auto residual_pad = [&](std::int64_t r, std::int64_t j) { return res0_h[static_cast<std::size_t>(r * ldr + j)]; };
-  for (Int8Tile tile : kTiles) {
+  for (Int8Tile tile : all_tiles()) {
     const std::string tag = std::string("tile ") + quant::int8_tile_name(tile);
     Buf<std::uint16_t> out(std::vector<std::uint16_t>(static_cast<std::size_t>(m * ldo), kSentinel));
     quant::int8_gemm(d.ops(), as_bf16(d.bias), as_bf16(out), ldo, nullptr, tile);
@@ -988,12 +998,19 @@ std::vector<Rate> steady(Timer& t, const std::vector<std::function<void()>>& fns
 }
 
 // Dense tensor-core peak at `mhz` on the current device (76 SMs on the RTX 4090 Laptop): sm_89 GeForce runs bf16 with
-// fp32 accumulation at 512 FLOP / clock / SM and int8 at 2048 OP / clock / SM.
+// fp32 accumulation at 512 FLOP / clock / SM and int8 at 2048 OP / clock / SM. The Volta path is the one this must not
+// get wrong when comparing tiers: compute capability 7.0 has fp16 tensor cores at 1024 FLOP / clock / SM and no native
+// INT8 MMA, so both of its columns are 1024 (the INT8 GEMMs there are fp16 HMMA); 7.5 is 512 fp16 / 1024 int8.
 double peak_tops(double mhz, bool int8) {
-  int dev = 0, sms = 0;
+  int dev = 0, sms = 0, major = 0, minor = 0;
   MI_CUDA_CHECK(cudaGetDevice(&dev));
   MI_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-  return sms * (int8 ? 2048.0 : 512.0) * mhz * 1e6 / 1e12;
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  double per_clock = int8 ? 2048.0 : 512.0;
+  if (major == 7 && minor < 5) per_clock = 1024.0;            // Volta: fp16 = int8-via-fp16 = 1024
+  else if (major == 7) per_clock = int8 ? 1024.0 : 512.0;     // Turing
+  return sms * per_clock * mhz * 1e6 / 1e12;
 }
 
 double wall_seconds() {
@@ -1050,16 +1067,19 @@ TEST(GpuQuantKernels, Throughput) {
         if (s.kind == 2) quant::int8_gemm_situ_glu(o, as_bf16(out), s.n / 2, nullptr, tile);
       };
     };
-    // The bf16 path the DiT block runs today: cuBLASLt for qkv, the CUTLASS fused epilogues for the others.
+    // The bf16 path the DiT block runs today: cuBLASLt for qkv, the CUTLASS fused epilogues for the others. On sm_7x
+    // those fused kernels are not built (src/kernels/fused needs sm_80+ tensor cores) and the block path is op by op,
+    // so the engine column there is cuBLASLt alone: the GEMM-to-GEMM comparison this test exists for.
+    const bool fused_bf16 = !mi::kernels::sm75::turing();
     const std::function<void()> bf16_engine = [&] {
-      if (s.kind == 0) gemm.linear(big_t, x_t, w_t, nullptr, ws.get(), ws.size(), nullptr);
-      if (s.kind == 1) mi::kernels::fused::gemm_gated_residual(res_t, x_t, w_t, gate_t, nullptr);
-      if (s.kind == 2) mi::kernels::fused::gemm_situ_glu(out_t, x_t, w_t, nullptr);
+      if (!fused_bf16 || s.kind == 0) gemm.linear(big_t, x_t, w_t, nullptr, ws.get(), ws.size(), nullptr);
+      else if (s.kind == 1) mi::kernels::fused::gemm_gated_residual(res_t, x_t, w_t, gate_t, nullptr);
+      else mi::kernels::fused::gemm_situ_glu(out_t, x_t, w_t, nullptr);
     };
     const std::function<void()> bf16_cublas = [&] { gemm.linear(big_t, x_t, w_t, nullptr, ws.get(), ws.size(), nullptr); };
     const double ops = 2.0 * static_cast<double>(m) * static_cast<double>(s.n) * static_cast<double>(s.k);
     std::vector<std::function<void()>> fns = {bf16_cublas, bf16_engine};
-    for (Int8Tile tile : kTiles) fns.push_back(int8_run(tile));
+    for (Int8Tile tile : all_tiles()) fns.push_back(int8_run(tile));
     const std::vector<Rate> ms = steady(timer, fns);
     const auto line = [&](const char* what, const Rate& r, bool int8, double ref_ms) {
       const double tops = ops / r.ms / 1e9;
@@ -1071,7 +1091,7 @@ TEST(GpuQuantKernels, Throughput) {
     line("bf16 cuBLASLt", ms[0], false, ms[1].ms);
     line("bf16 engine", ms[1], false, ms[1].ms);
     std::size_t i = 0;
-    for (Int8Tile tile : kTiles) {
+    for (Int8Tile tile : all_tiles()) {
       line((std::string("int8 ") + quant::int8_tile_name(tile)).c_str(), ms[2 + i], true, ms[1].ms);
       ++i;
     }
@@ -1142,7 +1162,7 @@ TEST(GpuQuantKernels, Throughput) {
     const Tensor x_t = view_bf16(xb.get(), s.m, s.k), w_t = view_bf16(wb.get(), s.n, s.k), o_t = view_bf16(out.get(), s.m, s.n);
     const double ops = 2.0 * static_cast<double>(s.m * s.n) * static_cast<double>(s.k);
     std::vector<std::function<void()>> fns = {[&] { gemm.linear(o_t, x_t, w_t, nullptr, ws.get(), ws.size(), nullptr); }};
-    for (Int8Tile tile : kTiles) fns.push_back([&, tile] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr, tile); });
+    for (Int8Tile tile : all_tiles()) fns.push_back([&, tile] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr, tile); });
     const std::vector<Rate> ms = steady(timer, fns);
     std::printf("[quant perf] %-11s M %lld N %5lld K %5lld | bf16 cuBLASLt %6.3f ms %5.1f TFLOPS @ %4.0f MHz | int8 auto "
                 "(%s) %6.3f ms %5.1f TOPS @ %4.0f MHz | %.2fx | tiles:",

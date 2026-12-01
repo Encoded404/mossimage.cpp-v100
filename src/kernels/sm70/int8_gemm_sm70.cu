@@ -1,12 +1,23 @@
 // Volta INT8 ConvRot GEMMs: fp16 tensor-core partials, exact int32 sums and the existing quant epilogues.
 #include "kernels/sm70/sm70.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "kernels/quant/int8_gemm_impl.cuh"
+#include "kernels/sm70/banded_tile.h"
+#include "kernels/sm70/bench_env.h"
+
+// Set by cmake/modules/sm70.cmake from MOSSINFER_SM70_WIDE (on by default): the 16-warp mainloop below.
+#ifndef MOSSINFER_SM70_WIDE
+#define MOSSINFER_SM70_WIDE 0
+#endif
 
 namespace mi::kernels::sm70 {
 namespace qd = quant::detail;
@@ -69,13 +80,105 @@ qd::SituFactorTables situ_tables(cudaStream_t stream) {
   return {d.gate.load(std::memory_order_acquire), d.hidden.load(std::memory_order_acquire)};
 }
 
-// The main loop uses CUTLASS's Volta shared-memory swizzle and pipelined register loads. Global iterators still
-// read INT8; MmaPipelined's NumericArrayConverter stages exact fp16 integers. Fold every 1024 products into int32:
-// each fp32 partial is bounded by 2^24, preserving integer sums even with cancellation at the maximum supported K.
+// Benchmark knobs (docs/sm70.md, "Benchmark knobs"). Every default is the shipped behaviour: the plain launch
+// order, the m >= 1024 tile rule, the 8-warp kernel and (in attention_sm70.cu) 64 query rows for head_dim 256.
+struct Knobs {
+  enum class Band { kShipped, kAuto, kFixed };  // MI_SM70_INT8_BAND
+  enum class Tile { kAuto, kLarge, kSmall };    // MI_SM70_INT8_TILE
+  Band band = Band::kShipped;
+  int band_tiles = 1;
+  Tile tile = Tile::kAuto;
+  bool wide_warps = false;  // MI_SM70_INT8_WARPS=16
+};
+
+Knobs read_knobs() {
+  Knobs k;
+  if (bench::is("MI_SM70_INT8_BAND", "auto")) {
+    k.band = Knobs::Band::kAuto;
+  } else {
+    const int tiles = bench::integer("MI_SM70_INT8_BAND", 0, 1, 1 << 20);
+    if (tiles > 0) {
+      k.band = Knobs::Band::kFixed;
+      k.band_tiles = tiles;
+    }
+  }
+  if (bench::is("MI_SM70_INT8_TILE", "large")) k.tile = Knobs::Tile::kLarge;
+  else if (bench::is("MI_SM70_INT8_TILE", "small")) k.tile = Knobs::Tile::kSmall;
+  k.wide_warps = bench::is("MI_SM70_INT8_WARPS", "16");
+  return k;
+}
+
+const Knobs& knobs() {
+  static const Knobs k = read_knobs();  // once per process: an A/B is two processes, never a getenv per launch
+  return k;
+}
+
+// Every tile here is 128 columns wide, so one band serves both of them and the wide kernel.
+constexpr int kBandN = 128;
+
+// The output tile this CTA computes, in the banded order of quant::detail::BandedSwizzle (int8_gemm_impl.cuh, and
+// banded_tile.h): the linear id covers bands of `band` adjacent N tiles, M fastest within a band, so the resident CTAs
+// of a band share those tiles' weights in L2 while the activation rows stream through once per band. band = 1 is
+// exactly the plain x-fastest order the kernel shipped with (tile (blockIdx.x, blockIdx.y)); the order never changes a
+// result.
+__device__ __forceinline__ void tile_origin(int band, int bm, int bn, int& m0, int& n0) {
+  int mt = 0, nt = 0;
+  banded_tile(band, static_cast<int>(gridDim.x), static_cast<int>(gridDim.y), static_cast<int>(blockIdx.x),
+              static_cast<int>(blockIdx.y), mt, nt);
+  m0 = mt * bm;
+  n0 = nt * bn;
+}
+
+enum class Epilogue { kPlain, kResidual, kSitu };
+using qd::add;
+using qd::mul;
+using qd::rbf;
+using qd::dequant;
+
+// The three epilogues, shared by the shipped 8-warp kernel (`buffer` holds fp32 partial sums) and the optional 16-warp
+// one (`buffer` holds the int32 bits of the folded sums, in the same [kBM][kBN] accumulator layout). The arithmetic, the
+// bounds checks and the rounding order are the shipped ones either way.
+template <Epilogue E, bool kIntSums, int kBM, int kBN>
+__device__ __forceinline__ void run_epilogue(const float* buffer, quant::Int8Operands p, const __nv_bfloat16* bias,
+                                             const __nv_bfloat16* gate, __nv_bfloat16* out, std::int64_t ldo,
+                                             qd::SituFactorTables tables, int m0, int n0, int tid, int kThreads) {
+  constexpr int kOutN = E == Epilogue::kSitu ? kBN / 2 : kBN;
+  const auto acc = [buffer](int idx) -> float {
+    if constexpr (kIntSums) return __int2float_rn(__float_as_int(buffer[idx]));
+    else return buffer[idx];
+  };
+  for (int i = tid; i < kBM * kOutN; i += kThreads) {
+    const int row = i / kOutN, c = i % kOutN;
+    const int r = m0 + row, col = (E == Epilogue::kSitu ? n0 / 2 : n0) + c;
+    if (r >= p.m || col >= (E == Epilogue::kSitu ? p.n / 2 : p.n)) continue;
+    const float xs = p.x_scale[r];
+    float value;
+    if constexpr (E == Epilogue::kSitu) {
+      constexpr int g = fused::detail::kUpGateGroup;
+      const int hc = (c / g) * (2 * g) + c % g;
+      const float h = rbf(dequant(acc(row * kBN + hc), xs, p.w_scale[col], 0.f));
+      const float gt = rbf(dequant(acc(row * kBN + hc + g), xs, p.w_scale[col + p.n / 2], 0.f));
+      value = qd::mul(qd::bf16_entry(tables.hidden, qd::bf16_index(h)),
+                      qd::bf16_entry(tables.gate, qd::bf16_index(gt)));
+    } else {
+      value = dequant(acc(row * kBN + c), xs, p.w_scale[col], bias ? __bfloat162float(bias[col]) : 0.f);
+      if constexpr (E == Epilogue::kResidual) {
+        value = add(__bfloat162float(out[r * ldo + col]), rbf(mul(rbf(value), __bfloat162float(gate[col]))));
+      }
+    }
+    out[r * ldo + col] = __float2bfloat16_rn(value);
+  }
+}
+
 using Sm70SmallTile = qd::TileCfg<64, 128, 32, 32, 64, 2>;
 using Sm70LargeTile = qd::TileCfg<128, 128, 32, 32, 64, 2>;
 using Sm70Instr = cutlass::gemm::GemmShape<8, 8, 4>;
 
+// The shipped mainloop. It uses CUTLASS's Volta shared-memory swizzle and pipelined register loads. Global iterators
+// still read INT8; MmaPipelined's NumericArrayConverter stages exact fp16 integers. Fold every 1024 products into
+// int32: each fp32 partial is bounded by 2^24, preserving integer sums even with cancellation at the maximum supported
+// K. The two accumulator-sized fragments it keeps live (the folded sums and the final accumulator) are why this kernel
+// is one CTA of eight warps per SM; FoldedMma below trades them for a wider CTA.
 template <class Base>
 struct ExactMma : Base {
   using typename Base::FragmentC;
@@ -110,13 +213,69 @@ struct ExactMma : Base {
   }
 };
 
-enum class Epilogue { kPlain, kResidual, kSitu };
-using qd::add;
-using qd::mul;
-using qd::rbf;
-using qd::dequant;
+// The 16-warp mainloop: the folded int32 sums are read back, added and written through the accumulator tile iterator,
+// so no accumulator-sized fragment is live across the pipelined MMA. The values are exactly the shipped ones (an int32
+// sum of 1024-product partials, rounded once by the epilogue), stored as int bits in a float buffer because that is the
+// iterator's element type. Each lane reads back only what it wrote, so the fold needs no barrier of its own.
+template <class Base, class SumsIterator>
+struct FoldedMma : Base {
+  using typename Base::FragmentC;
+  using typename Base::IteratorA;
+  using typename Base::IteratorB;
+  using typename Base::SharedStorage;
+  SharedStorage& storage;
+  SumsIterator sums;
+  int thread, warp, lane;
+  CUTLASS_DEVICE FoldedMma(SharedStorage& s, int t, int w, int l, SumsIterator it)
+      : Base(s, t, w, l), storage(s), sums(it), thread(t), warp(w), lane(l) {}
 
-template <Epilogue E, typename Tile>
+  CUTLASS_DEVICE void run(int iterations, IteratorA a, IteratorB b) {
+    constexpr int kIterations = 1024 / Base::Shape::kK;
+    using Folded = cutlass::Array<float, FragmentC::kElements>;  // int32 bits
+    for (int start = 0; start < iterations; start += kIterations) {
+      FragmentC partial, zero;
+      zero.clear();
+      Base mma(storage, thread, warp, lane);
+      mma(min(kIterations, iterations - start), partial, a, b, zero);
+      Folded folded;
+      if (start == 0) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < FragmentC::kElements; ++i) folded[i] = __int_as_float(__float2int_rn(partial[i]));
+      } else {
+        sums.load(folded);
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < FragmentC::kElements; ++i)
+          folded[i] = __int_as_float(__float_as_int(folded[i]) + __float2int_rn(partial[i]));
+      }
+      sums.store(folded);
+      __syncthreads();
+      CUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < kIterations; ++j) {
+        ++a;
+        ++b;
+      }
+    }
+  }
+};
+
+// The staging buffers of the two mainloops. The shipped one is a union: the fp32 accumulators are only read once the
+// mainloop's shared memory is dead. The folded one is a struct: its int32 sums are live while the mainloop runs.
+template <class Mma, typename Tile>
+union RegistersStorage {
+  typename Mma::SharedStorage mainloop;
+  float result[Tile::Threadblock::kM * Tile::Threadblock::kN];
+};
+
+template <class Mma, typename Tile>
+struct FoldedStorage {
+  typename Mma::SharedStorage mainloop;
+  float sums[Tile::Threadblock::kM * Tile::Threadblock::kN];  // int32 bits
+};
+
+enum class Mainloop { kRegisters, kShared };
+
+// One tile of the GEMM: the CUTLASS mainloop's types, its shared-memory layout and the epilogue's staging buffer.
+template <Epilogue E, typename Tile, Mainloop kMode = Mainloop::kRegisters>
 struct Kernel {
   using Core = cutlass::gemm::threadblock::DefaultMmaCore<
       typename Tile::Threadblock, typename Tile::Warp, Sm70Instr, cutlass::half_t, qd::RowMajor,
@@ -128,27 +287,29 @@ struct Kernel {
   using IteratorB = cutlass::transform::threadblock::PredicatedTileIterator<
       cutlass::MatrixShape<Core::Shape::kK, Core::Shape::kN>, std::int8_t, qd::ColumnMajor, 0,
       typename Core::IteratorThreadMapB, 8, false, PermuteB>;
-  using Mma = ExactMma<cutlass::gemm::threadblock::MmaPipelined<
+  using Pipelined = cutlass::gemm::threadblock::MmaPipelined<
       typename Core::Shape, IteratorA, typename Core::SmemIteratorA, IteratorB, typename Core::SmemIteratorB,
-      float, qd::RowMajor, typename Core::MmaPolicy>>;
-  union SharedStorage {
-    typename Mma::SharedStorage mainloop;
-    float result[Tile::Threadblock::kM * Tile::Threadblock::kN];
-  };
+      float, qd::RowMajor, typename Core::MmaPolicy>;
+  using IteratorC = typename Core::MmaTensorOp::IteratorC;
+  using Mma = std::conditional_t<kMode == Mainloop::kShared, FoldedMma<Pipelined, IteratorC>, ExactMma<Pipelined>>;
+  using SharedStorage = std::conditional_t<kMode == Mainloop::kShared, FoldedStorage<Mma, Tile>,
+                                           RegistersStorage<Mma, Tile>>;
+  static constexpr int kThreads = (Tile::Threadblock::kM / Tile::Warp::kM) * (Tile::Threadblock::kN / Tile::Warp::kN) * 32;
 };
 
+// The shipped kernel: 8 warps (or 4, for the 64-row tile), fp32 partial sums in the union's result buffer.
 template <Epilogue E, typename Tile>
 __global__ void int8_kernel(quant::Int8Operands p, typename Kernel<E, Tile>::IteratorA::Params pa,
-                             typename Kernel<E, Tile>::IteratorB::Params pb, const __nv_bfloat16* bias,
-                             const __nv_bfloat16* gate, __nv_bfloat16* out, std::int64_t ldo,
-                             qd::SituFactorTables tables) {
+                            typename Kernel<E, Tile>::IteratorB::Params pb, const __nv_bfloat16* bias,
+                            const __nv_bfloat16* gate, __nv_bfloat16* out, std::int64_t ldo,
+                            qd::SituFactorTables tables, int band) {
   using K = Kernel<E, Tile>;
-  constexpr int BM = Tile::Threadblock::kM, BN = Tile::Threadblock::kN;
-  constexpr int kThreads = (BM / Tile::Warp::kM) * (BN / Tile::Warp::kN) * 32;
+  constexpr int BM = Tile::Threadblock::kM, BN = Tile::Threadblock::kN, kThreads = K::kThreads;
   extern __shared__ __align__(16) char buffer[];
   auto& storage = *reinterpret_cast<typename K::SharedStorage*>(buffer);
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-  const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN;
+  int m0 = 0, n0 = 0;
+  tile_origin(band, BM, BN, m0, n0);
   typename K::IteratorA a(pa, const_cast<std::int8_t*>(p.x_q), {int(p.m), int(p.k)}, tid, {m0, 0});
   typename K::IteratorB b(pb, const_cast<std::int8_t*>(p.w), {int(p.k), int(p.n)}, tid, {0, n0});
   typename K::Mma mma(storage.mainloop, tid, warp, lane);
@@ -156,59 +317,116 @@ __global__ void int8_kernel(quant::Int8Operands p, typename Kernel<E, Tile>::Ite
   zero.clear();
   mma((p.k + Tile::Threadblock::kK - 1) / Tile::Threadblock::kK, accum, a, b, zero);
   __syncthreads();
-  using IteratorC = typename K::Core::MmaTensorOp::IteratorC;
-  IteratorC c({storage.result, qd::RowMajor(BN)}, lane);
+  typename K::IteratorC c({storage.result, qd::RowMajor(BN)}, lane);
   c.add_tile_offset({warp % (BM / Tile::Warp::kM), warp / (BM / Tile::Warp::kM)});
   c.store(accum);
   __syncthreads();
-  const float* result = storage.result;
-  constexpr int kOutN = E == Epilogue::kSitu ? BN / 2 : BN;
-  for (int i = tid; i < BM * kOutN; i += kThreads) {
-    const int row = i / kOutN, c = i % kOutN;
-    const int r = m0 + row, col = (E == Epilogue::kSitu ? n0 / 2 : n0) + c;
-    if (r >= p.m || col >= (E == Epilogue::kSitu ? p.n / 2 : p.n)) continue;
-    const float xs = p.x_scale[r];
-    float value;
-    if constexpr (E == Epilogue::kSitu) {
-      constexpr int g = fused::detail::kUpGateGroup;
-      const int hc = (c / g) * (2 * g) + c % g;
-      const float h = rbf(dequant(result[row * BN + hc], xs, p.w_scale[col], 0.f));
-      const float gt = rbf(dequant(result[row * BN + hc + g], xs, p.w_scale[col + p.n / 2], 0.f));
-      value = qd::mul(qd::bf16_entry(tables.hidden, qd::bf16_index(h)),
-                      qd::bf16_entry(tables.gate, qd::bf16_index(gt)));
-    } else {
-      value = dequant(result[row * BN + c], xs, p.w_scale[col], bias ? __bfloat162float(bias[col]) : 0.f);
-      if constexpr (E == Epilogue::kResidual) {
-        value = add(__bfloat162float(out[r * ldo + col]), rbf(mul(rbf(value), __bfloat162float(gate[col]))));
-      }
-    }
-    out[r * ldo + col] = __float2bfloat16_rn(value);
-  }
+  run_epilogue<E, false, BM, BN>(storage.result, p, bias, gate, out, ldo, tables, m0, n0, tid, kThreads);
 }
+
+#if MOSSINFER_SM70_WIDE
+// The optional 16-warp kernel (MI_SM70_INT8_WARPS=16): a 128x128 tile of 4x4 warps of 32x32, 512 threads, one CTA per
+// SM. Its 64 KiB of int32 sums are a second allocation next to the 32 KiB mainloop, so the kernel asks for exactly
+// Volta's 96 KiB. Built unless -DMOSSINFER_SM70_WIDE=OFF; it is an unvalidated shape until it has been measured.
+using Sm70WideTile = qd::TileCfg<128, 128, 32, 32, 32, 2>;
+
+template <Epilogue E>
+__global__ __launch_bounds__(512) void int8_kernel_wide(
+    quant::Int8Operands p, typename Kernel<E, Sm70WideTile, Mainloop::kShared>::IteratorA::Params pa,
+    typename Kernel<E, Sm70WideTile, Mainloop::kShared>::IteratorB::Params pb, const __nv_bfloat16* bias,
+    const __nv_bfloat16* gate, __nv_bfloat16* out, std::int64_t ldo, qd::SituFactorTables tables, int band) {
+  using K = Kernel<E, Sm70WideTile, Mainloop::kShared>;
+  constexpr int BM = Sm70WideTile::Threadblock::kM, BN = Sm70WideTile::Threadblock::kN;
+  static_assert(K::kThreads == 512, "the wide kernel is sized for 16 warps");
+  static_assert(sizeof(typename K::SharedStorage) <= 96 * 1024, "the 16-warp INT8 kernel exceeds Volta's 96 KiB");
+  extern __shared__ __align__(16) char buffer[];
+  auto& storage = *reinterpret_cast<typename K::SharedStorage*>(buffer);
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  int m0 = 0, n0 = 0;
+  tile_origin(band, BM, BN, m0, n0);
+  typename K::IteratorA a(pa, const_cast<std::int8_t*>(p.x_q), {int(p.m), int(p.k)}, tid, {m0, 0});
+  typename K::IteratorB b(pb, const_cast<std::int8_t*>(p.w), {int(p.k), int(p.n)}, tid, {0, n0});
+  typename K::IteratorC sums({storage.sums, qd::RowMajor(BN)}, lane);
+  sums.add_tile_offset({warp % (BM / Sm70WideTile::Warp::kM), warp / (BM / Sm70WideTile::Warp::kM)});
+  typename K::Mma mma(storage.mainloop, tid, warp, lane, sums);
+  mma.run((p.k + Sm70WideTile::Threadblock::kK - 1) / Sm70WideTile::Threadblock::kK, a, b);
+  __syncthreads();
+  run_epilogue<E, true, BM, BN>(storage.sums, p, bias, gate, out, ldo, tables, m0, n0, tid, K::kThreads);
+}
+#endif
 
 template <Epilogue E, typename Tile>
 void launch_tile(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
-             __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream) {
+                 __nv_bfloat16* out, std::int64_t ldo, int band, cudaStream_t stream) {
+  using K = Kernel<E, Tile>;
   constexpr int kBM = Tile::Threadblock::kM, kBN = Tile::Threadblock::kN;
-  constexpr int kThreads = (kBM / Tile::Warp::kM) * (kBN / Tile::Warp::kN) * 32;
   const dim3 grid(static_cast<unsigned>((p.m + kBM - 1) / kBM), static_cast<unsigned>((p.n + kBN - 1) / kBN));
-  const typename Kernel<E, Tile>::IteratorA::Params pa{qd::RowMajor(p.ldx)};
-  const typename Kernel<E, Tile>::IteratorB::Params pb{qd::ColumnMajor(p.k)};
+  const typename K::IteratorA::Params pa{qd::RowMajor(p.ldx)};
+  const typename K::IteratorB::Params pb{qd::ColumnMajor(p.k)};
   qd::SituFactorTables tables{};
   if constexpr (E == Epilogue::kSitu) tables = situ_tables(stream);
-  constexpr int bytes = sizeof(typename Kernel<E, Tile>::SharedStorage);
+  constexpr int bytes = sizeof(typename K::SharedStorage);
   auto kernel = &int8_kernel<E, Tile>;
-  if constexpr (bytes > 48 * 1024) MI_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-  kernel<<<grid, kThreads, bytes, stream>>>(p, pa, pb, bias, gate, out, ldo, tables);
+  set_max_dynamic_smem<bytes>(kernel);
+  kernel<<<grid, K::kThreads, bytes, stream>>>(p, pa, pb, bias, gate, out, ldo, tables, band);
   MI_CUDA_CHECK_LAUNCH();
 }
 
+#if MOSSINFER_SM70_WIDE
+template <Epilogue E>
+void launch_wide(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
+                 __nv_bfloat16* out, std::int64_t ldo, int band, cudaStream_t stream) {
+  using K = Kernel<E, Sm70WideTile, Mainloop::kShared>;
+  constexpr int kBM = Sm70WideTile::Threadblock::kM, kBN = Sm70WideTile::Threadblock::kN;
+  const dim3 grid(static_cast<unsigned>((p.m + kBM - 1) / kBM), static_cast<unsigned>((p.n + kBN - 1) / kBN));
+  const typename K::IteratorA::Params pa{qd::RowMajor(p.ldx)};
+  const typename K::IteratorB::Params pb{qd::ColumnMajor(p.k)};
+  qd::SituFactorTables tables{};
+  if constexpr (E == Epilogue::kSitu) tables = situ_tables(stream);
+  constexpr int bytes = sizeof(typename K::SharedStorage);
+  // The 16-warp variant needs all of Volta's shared memory (a 128x128 tile's int32 sums next to the mainloop's two
+  // stages). Where the driver keeps part of it for itself, say so instead of failing the launch with an opaque error.
+  int device = 0, optin = 0, reserved = 0;
+  MI_CUDA_CHECK(cudaGetDevice(&device));
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, device));
+  if (bytes + reserved > optin) {
+    throw std::runtime_error("sm70::int8_gemm: the 16-warp kernel needs " + std::to_string(bytes) +
+                             " bytes of shared memory per block, this device offers " + std::to_string(optin) + " (" +
+                             std::to_string(reserved) + " reserved); unset MI_SM70_INT8_WARPS for the shipped kernel");
+  }
+  auto kernel = &int8_kernel_wide<E>;
+  set_max_dynamic_smem<bytes>(kernel);
+  kernel<<<grid, K::kThreads, bytes, stream>>>(p, pa, pb, bias, gate, out, ldo, tables, band);
+  MI_CUDA_CHECK_LAUNCH();
+}
+#endif
+
 template <Epilogue E>
 void launch(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
-             __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream) {
+            __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream) {
+  const Knobs& k = knobs();
+  int band_tiles = 1;
+  if (k.band == Knobs::Band::kAuto) {
+    band_tiles = qd::int8_band(qd::Problem{int(p.m), int(p.n), int(p.k), p.ldx}, kBandN);
+  } else if (k.band == Knobs::Band::kFixed) {
+    band_tiles = k.band_tiles;
+  }
+  const int n_tiles = static_cast<int>((p.n + kBandN - 1) / kBandN);
+  const int band = std::max(1, std::min(band_tiles, n_tiles));  // band 1 is the shipped order
   // More rows reuse each weight tile during DiT prefill; short text/boundary shapes retain the smaller tile.
-  if (p.m >= 1024) launch_tile<E, Sm70LargeTile>(p, bias, gate, out, ldo, stream);
-  else launch_tile<E, Sm70SmallTile>(p, bias, gate, out, ldo, stream);
+  const bool large = k.tile == Knobs::Tile::kLarge || (k.tile == Knobs::Tile::kAuto && p.m >= 1024);
+  if (!large) {
+    launch_tile<E, Sm70SmallTile>(p, bias, gate, out, ldo, band, stream);
+    return;
+  }
+#if MOSSINFER_SM70_WIDE
+  if (k.wide_warps) {
+    launch_wide<E>(p, bias, gate, out, ldo, band, stream);
+    return;
+  }
+#endif
+  launch_tile<E, Sm70LargeTile>(p, bias, gate, out, ldo, band, stream);
 }
 
 }  // namespace
