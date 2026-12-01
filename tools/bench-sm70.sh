@@ -132,6 +132,7 @@ check_only() {
       *,*) name=${rest%%,*}; rest=${rest#*,} ;;
       *) name=$rest; rest= ;;
     esac
+    [ -n "$name" ] || continue
     known=1
     for list in "$gemm_names" "$attn_names"; do
       printf '%s\n' "$list" | tr ' ' '\n' | awk -v n="$name" '$0 == n { found = 1 } END { exit !found }' && known=0
@@ -139,6 +140,13 @@ check_only() {
     [ "$known" -eq 0 ] ||
       die "--only: no setting named '$name'. GEMM: $gemm_names attention: $attn_names"
   done
+}
+
+# A phase whose every setting --only filtered out is not a failure: say so and carry on, since a filter that names GEMM
+# settings is a legitimate way to ask for one phase. Without --only, no rows means the harness printed nothing.
+skip_phase() {
+  if [ -z "$only" ]; then die "the $1 phase produced no rows: $2"; fi
+  printf '%s  no setting matched --only %s, skipping\n' "$1" "$only" >&2
 }
 
 # " 2/3  " for a repeated run, nothing when there is only one.
@@ -261,13 +269,16 @@ if [ "$tests" = gemm ] || [ "$tests" = both ]; then
     done
     [ -s "$tmp/gemm.raw" ] || die "$bin printed no [quant perf] rows: is it a MOSSINFER_SM70 build (MI_RUN_PERF=1 set here)?"
   done <"$tmp/gemm.settings"
-  [ -s "$tmp/gemm.raw" ] || die "no GEMM setting ran${only:+ (--only $only selects none of them)}"
-  printf '\n'
-  report "$tmp/gemm.raw" "INT8 ConvRot GEMM, M 8484 (ms per site, lower is better)" step
-  printf '%s\n' "step ms projects these GEMM times into a ${bf16_step:-1380} ms bf16 step (MI_QUANT_BF16_STEP_MS): a" \
-                "model, so compare it across rows, not with a measured step."
-  printf '\n%s\n' "The same run also prints the bf16 columns and the rotate sites; for those, run the harness directly:"
-  printf '  %s\n' "MI_RUN_PERF=1 MI_QUANT_PERF_WINDOW_MS=$window $bin --gtest_filter=GpuQuantKernels.Throughput"
+  if [ ! -s "$tmp/gemm.raw" ]; then
+    skip_phase gemm "is it a MOSSINFER_SM70 build, and did MI_RUN_PERF=1 reach it?"
+  else
+    printf '\n'
+    report "$tmp/gemm.raw" "INT8 ConvRot GEMM, M 8484 (ms per site, lower is better)" step
+    printf '%s\n' "step ms projects these GEMM times into a ${bf16_step:-1380} ms bf16 step (MI_QUANT_BF16_STEP_MS): a" \
+                  "model, so compare it across rows, not with a measured step."
+    printf '\n%s\n' "The same run also prints the bf16 columns and the rotate sites; for those, run the harness directly:"
+    printf '  %s\n' "MI_RUN_PERF=1 MI_QUANT_PERF_WINDOW_MS=$window $bin --gtest_filter=GpuQuantKernels.Throughput"
+  fi
 fi
 
 # ---- attn ----
@@ -290,7 +301,10 @@ if [ "$tests" = attn ] || [ "$tests" = both ]; then
     done
     [ -s "$tmp/attn.raw" ] || die "$bin printed no te L_ rows: does it carry tests/unit/test_attention.cu?"
   done <"$tmp/attn.settings"
-  [ -s "$tmp/attn.raw" ] || die "no attention setting ran${only:+ (--only $only selects none of them; the GEMM names are not attention settings)}"
-  printf '\n'
-  report "$tmp/attn.raw" "Text encoder attention, causal head_dim 256 (ms per prompt shape, lower is better)"
+  if [ ! -s "$tmp/attn.raw" ]; then
+    skip_phase attn "does it carry tests/unit/test_attention.cu?"
+  else
+    printf '\n'
+    report "$tmp/attn.raw" "Text encoder attention, causal head_dim 256 (ms per prompt shape, lower is better)"
+  fi
 fi
