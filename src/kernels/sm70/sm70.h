@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 
 #include "core/cuda_check.h"
 #include "core/tensor.h"
@@ -11,27 +12,41 @@
 
 namespace mi::kernels::sm70 {
 
-// Raises a kernel's dynamic shared-memory limit once per device: cudaFuncSetAttribute is a driver call under a lock, so
-// doing it on every launch is waste. `kBytes` is a template parameter on purpose: every epilogue/tile instantiation
-// shares one function-pointer type, so a flag keyed on that type alone would skip all but the first. Call it from the
-// host launcher, where `kBytes` is that launch's constexpr shared-memory size.
+// Raises a kernel's dynamic shared-memory limit once per device and per kernel: cudaFuncSetAttribute is a driver call
+// under a lock, so doing it on every launch is waste. Call it from the host launcher, where `kBytes` is that launch's
+// constexpr shared-memory size; the early return covers the sizes the default limit already allows. The mark is the
+// kernel pointer, not the instantiation: the epilogue is not in a kernel's signature, so a tile's plain and
+// gated-residual kernels are one function-pointer type and one kBytes, and a flag keyed on those two is what left the
+// 128x128 tile's residual kernel at 48 KiB, where its 64 KiB launch fails with cudaErrorInvalidValue. Same key as
+// src/kernels/gdn/chunk_rule.cu, but lock-free after a kernel's first launch.
 template <std::size_t kBytes, class Kernel>
 inline void set_max_dynamic_smem(Kernel kernel) {
   if constexpr (kBytes <= 48 * 1024) return;  // the default limit already covers it
   constexpr int kMaxDevices = 64;
-  static std::atomic<bool> done[kMaxDevices];
-  const auto set = [kernel] {
-    MI_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kBytes)));
+  constexpr int kMaxKernels = 8;  // the kernels one instantiation can stand for: a tile's epilogues, say
+  struct Raised {
+    std::atomic<const void*> kernel[kMaxKernels];  // nullptr until that kernel's limit is raised
+  };
+  static Raised done[kMaxDevices] = {};  // static storage: zero-initialised, so every slot starts empty
+  static std::mutex raise_mutex;
+  const void* self = reinterpret_cast<const void*>(kernel);
+  const auto raised = [self](const Raised& r) {
+    for (const auto& slot : r.kernel) if (slot.load(std::memory_order_acquire) == self) return true;
+    return false;
   };
   int device = 0;
   MI_CUDA_CHECK(cudaGetDevice(&device));
-  if (device < 0 || device >= kMaxDevices) {  // no slot to cache it: set it every time
-    set();
-    return;
+  const bool cached = device >= 0 && device < kMaxDevices;
+  if (cached && raised(done[device])) return;
+  const std::lock_guard<std::mutex> lock(raise_mutex);  // only a kernel's first launch gets here
+  if (cached && raised(done[device])) return;
+  MI_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kBytes)));
+  if (!cached) return;  // no slot to remember it: set it every time
+  for (auto& slot : done[device].kernel) {
+    const void* empty = nullptr;
+    if (slot.compare_exchange_strong(empty, self, std::memory_order_release)) return;
   }
-  if (done[device].load(std::memory_order_acquire)) return;
-  set();  // a benign race may set the same value twice
-  done[device].store(true, std::memory_order_release);
+  // The table is full: this kernel is not remembered, so its next launch sets the attribute again.
 }
 
 bool available();
