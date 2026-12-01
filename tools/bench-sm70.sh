@@ -135,6 +135,7 @@ check_only() {
   if [ -z "$only" ]; then return 0; fi
   gemm_names=$(gemm_settings | cut -d'|' -f1 | tr '\n' ' ')
   attn_names=$(attn_settings | cut -d'|' -f1 | tr '\n' ' ')
+  dit_names=$(dit_settings | cut -d'|' -f1 | tr '\n' ' ')
   rest=$only
   while [ -n "$rest" ]; do
     case $rest in
@@ -143,11 +144,11 @@ check_only() {
     esac
     [ -n "$name" ] || continue
     known=1
-    for list in "$gemm_names" "$attn_names"; do
+    for list in "$gemm_names" "$attn_names" "$dit_names"; do
       printf '%s\n' "$list" | tr ' ' '\n' | awk -v n="$name" '$0 == n { found = 1 } END { exit !found }' && known=0
     done
     [ "$known" -eq 0 ] ||
-      die "--only: no setting named '$name'. GEMM: $gemm_names attention: $attn_names"
+      die "--only: no setting named '$name'. GEMM: $gemm_names attention: $attn_names DiT: $dit_names"
   done
 }
 
@@ -223,6 +224,7 @@ dit_settings() {
 shipped|
 prefetch=0|MI_SM70_ATTN_L2_PREFETCH=0
 rows=64|MI_SM70_ATTN_DIT_ROWS=64
+rows=96|MI_SM70_ATTN_DIT_ROWS=96
 rows=96x16|MI_SM70_ATTN_DIT_ROWS=96x16
 rows=64+prefetch=0|MI_SM70_ATTN_DIT_ROWS=64 MI_SM70_ATTN_L2_PREFETCH=0
 EOF
