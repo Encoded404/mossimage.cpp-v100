@@ -251,5 +251,10 @@ tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the 
 2. **A shorter lead for the GEMM hint.** One fold group is 32 stages too early (see above); one or two stages is what
    the pipeline could use, and reaching that means hooking the iteration rather than the fold boundary. Cheap to try once
    there is a hook: the instruction and its addressing are already worth 0 registers.
-3. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
+3. **Split-D at 128 rows** (`MI_SM70_ATTN_DIT_SPLITD=1`), implemented and unmeasured: a warp pair per 16 query rows,
+   one half of the 128 output channels each, which is 16 warps at 128 registers with no spill and exactly the register file
+   at one block. It buys warps without spending rows by duplicating the QK instead — 50 % more MMA work, affordable at 22 %
+   of peak — and pays 1.5× the K/V re-read for running at 128 rows. The per-warp trend above puts it at roughly 1.2× the
+   shipped tile at best, which is 2 % of the step.
+4. The ceiling is far above where `head_dim 256` sits: 1Cat-vLLM's split-D, GQA-packed operator reaches 47–71 TFLOP/s on
    a V100 against the 10.7–19.4 here, i.e. 38–57 % of peak versus 8.6–15.5 %.
