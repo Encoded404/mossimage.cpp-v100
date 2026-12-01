@@ -13,9 +13,13 @@
 // Math: TF32 m16n8k8 mma.sync; kTf32x3 splits each operand into big + small TF32 parts and accumulates
 // small*big + big*small + big*big (the 3xTF32 scheme behind CUTLASS OpMultiplyAddFastF32, which the
 // reference SDPA uses for fp32). Tensor-core accumulation truncates, so S and O are accumulated per stage in
-// fresh registers and folded into the running sums with round-to-nearest adds.
+// fresh registers and folded into the running sums with round-to-nearest adds. The device code needs sm_80 (TF32
+// mma.sync and cp.async); compute capability 7.x dispatches to kernels::sm75::vae_attention_fp32 or
+// kernels::sm70::vae_attention_fp32 instead and never reaches this kernel.
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -67,6 +71,10 @@ struct Cfg {
 };
 static_assert(Cfg<384>::kBufFloats == 6656 && Cfg<384>::kSmemBytes == 99072, "384 must keep the shared kernel's layout");
 
+// TF32 mma.sync and cp.async need sm_80. A build for 7.x alone (e.g. CMAKE_CUDA_ARCHITECTURES=70-real) compiles the
+// device code below as an empty body; the host dispatcher sends those devices to the sm_75/sm_70 fallbacks and never
+// launches it. The __global__ definition and AttnArgs stay outside the guard so the host launch stub still exists.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 __device__ __forceinline__ std::uint32_t to_tf32(float x) {
   std::uint32_t r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
@@ -103,6 +111,7 @@ __device__ __forceinline__ void cp_async16(float* dst, const float* src, bool va
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+#endif  // __CUDA_ARCH__ >= 800: TF32 / cp.async helpers
 
 struct AttnArgs {
   const float* q;
@@ -115,6 +124,7 @@ struct AttnArgs {
   float scale_log2;  // scale * log2(e)
 };
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 template <class C>
 __device__ __forceinline__ void load_stage(const AttnArgs& a, float* buf, int stage, int q0, const float* qb,
                                            const float* kb_, const float* vb) {
@@ -144,9 +154,11 @@ __device__ __forceinline__ void load_stage(const AttnArgs& a, float* buf, int st
     }
   }
 }
+#endif  // __CUDA_ARCH__ >= 800: load_stage
 
 template <class C, bool kSplit>
 __global__ void __launch_bounds__(kThreads, 1) attention_kernel(AttnArgs a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   constexpr int kD = C::kD, kDk = C::kDk, kSStages = C::kSStages, kVKeys = C::kVKeys, kQkStride = C::kQkStride,
                 kVStride = C::kVStride, kStagesPerBlock = C::kStagesPerBlock, kBufFloats = C::kBufFloats,
                 kONj = C::kONj;
@@ -360,6 +372,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(AttnArgs a) {
       for (int nj = 0; nj < kONj; ++nj)
         *reinterpret_cast<float2*>(orow + 8 * nj) = make_float2(o_acc[mi][nj][2 * h] * inv, o_acc[mi][nj][2 * h + 1] * inv);
     }
+#endif  // __CUDA_ARCH__ >= 800: empty body, never launched on 7.x
 }
 
 void require(bool ok, const std::string& msg) {
@@ -367,6 +380,24 @@ void require(bool ok, const std::string& msg) {
 }
 
 bool aligned16(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; }
+
+// The TF32/cp.async kernel is only compiled for sm_80+ (empty below that), and attention_fp32() dispatches every
+// compute capability 7.x device to the sm_75/sm_70 fallbacks before reaching it. Reaching the launch on an older
+// device is therefore a dispatch bug: fail here instead of silently leaving `o` unwritten. Checked once per device.
+void require_sm80() {
+  static std::array<std::atomic<bool>, 64> ok{};
+  int device = 0;
+  MI_CUDA_CHECK(cudaGetDevice(&device));
+  if (device >= 0 && device < static_cast<int>(ok.size()) && ok[device].load()) return;
+  int major = 0, minor = 0;
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+  if (major < 8) {
+    throw std::runtime_error("vae::attention_fp32: requires compute capability >= 8.0, device " + std::to_string(device) +
+                             " is " + std::to_string(major) + "." + std::to_string(minor));
+  }
+  if (device >= 0 && device < static_cast<int>(ok.size())) ok[device].store(true);
+}
 
 // ---- cuBLASLt fp32 linear: Y[M, N] (row stride ldy) = X[M, K] (row stride ldx) W[N, K]^T + bias (+ R) ----
 
@@ -491,6 +522,7 @@ void attention_fp32(const Tensor& q, const Tensor& k, const Tensor& v, const Ten
     kernels::sm75::vae_attention_fp32(q, k, v, o, scale, stream);
     return;
   }
+  require_sm80();  // 7.x returned above; a missed dispatch must not reach the empty sm_80 kernel body
   AttnArgs a{q.ptr<float>(), k.ptr<float>(), v.ptr<float>(), o.ptr<float>(), q.stride[0], k.stride[0], v.stride[0],
              o.stride[0], q.stride[1], k.stride[1], v.stride[1], len, scale * 1.4426950408889634f};
   const dim3 grid(static_cast<unsigned>((len + kBr - 1) / kBr), static_cast<unsigned>(q.dim(0)));

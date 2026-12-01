@@ -241,6 +241,20 @@ jobs:
       - name: Build
         run: cmake --build --preset "$preset"
 
+      # A build whose only target is sm_70, i.e. the embedded/V100-only configuration documented in docs/sm70.md.
+      # Every sm_80-only device body then compiles as an empty stub, so this step is what keeps the hand-written
+      # sm_80 paths (currently src/kernels/vae/attention.cu's TF32/cp.async kernel) guarded. Build-only: the
+      # packaged artifact above remains the ordinary sm70 build with the full sm_80/89/120 list.
+      - name: Build for sm_70 only (device-code guard check)
+        if: matrix.sm70
+        run: |
+          cmake -S . -B build/sm70-only -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=70-real -DMOSSINFER_SM70=ON -DMOSSINFER_TESTS=ON \
+            -DMOSSINFER_FETCH_GTEST=ON \
+            -DFETCHCONTENT_SOURCE_DIR_GTEST="$PWD/build/${{ env.preset }}/_deps/gtest-src" \
+            -DMOSSINFER_WERROR=OFF
+          cmake --build build/sm70-only --parallel 3 --target mossinfer_core mossinfer_tests
+
       - name: CPU tests
         # The cu12 test presets exclude the bitexact_cu13 label themselves. With every device hidden, a GPU test
         # mislabelled cpu fails here; on GPU machines tests/unit/test_cpu_guard.cpp catches it.

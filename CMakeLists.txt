@@ -35,10 +35,11 @@ option(MOSSINFER_SM70 "Build the sm_70 (Volta) kernels and accept compute capabi
 if(MOSSINFER_SM70 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
   message(FATAL_ERROR "MOSSINFER_SM70 needs CUDA 12.x: CUDA 13 removed Volta compilation and library support")
 endif()
-# Volta INT8 GEMM with 16 warps per CTA (a second mainloop of src/kernels/sm70/int8_gemm_sm70.cu). Built by default so
-# that MI_SM70_INT8_WARPS=16 can select it without a rebuild; the kernel that runs is still the shipped 8-warp one
-# unless that variable is set. OFF drops the second shape (e.g. if a future CUTLASS no longer lets it fit Volta's 96 KiB).
-option(MOSSINFER_SM70_WIDE "Also build the 16-warp Volta INT8 GEMM variant (needs MOSSINFER_SM70)" ON)
+# Volta INT8 GEMM with 16 warps per CTA (a second mainloop of src/kernels/sm70/int8_gemm_sm70.cu). Built by default with
+# MOSSINFER_SM70 so MI_SM70_INT8_WARPS=16 can select it without a rebuild; the kernel that runs is still the shipped
+# 8-warp one unless that variable is set. OFF drops the second shape (e.g. if a future CUTLASS no longer lets it fit
+# Volta's 96 KiB). An explicit ON without MOSSINFER_SM70 is an error below.
+option(MOSSINFER_SM70_WIDE "Also build the 16-warp Volta INT8 GEMM variant (needs MOSSINFER_SM70)" ${MOSSINFER_SM70})
 if(MOSSINFER_SM70_WIDE AND NOT MOSSINFER_SM70)
   message(FATAL_ERROR "MOSSINFER_SM70_WIDE is a Volta variant: it needs MOSSINFER_SM70=ON")
 endif()
@@ -54,6 +55,25 @@ if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
   endif()
   unset(_mi_archs)
 endif()
+
+# A device-code list with no sm_80+ target is a 7.x-only build: every hand-written sm_80 kernel compiles its device
+# body to an empty stub (the __CUDA_ARCH__ guards), and only the sm_70/sm_75 families can run it. That is a supported
+# configuration (src/kernels/vae/attention.cu, docs/sm70.md), but only together with the option that builds those
+# families and lets the probe accept 7.x; a bare -DCMAKE_CUDA_ARCHITECTURES=70 would otherwise produce a binary no
+# supported device can load. "native", "all" and "all-major" are left alone: they resolve to the local/toolkit list.
+set(_mi_archs_no_sm80 ${CMAKE_CUDA_ARCHITECTURES})
+list(FILTER _mi_archs_no_sm80 EXCLUDE REGEX "^7[0-9]")
+if(CMAKE_CUDA_ARCHITECTURES AND NOT _mi_archs_no_sm80)
+  if(NOT MOSSINFER_SM70 AND NOT MOSSINFER_SM75)
+    message(FATAL_ERROR
+      "CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} has no sm_80+ target and neither MOSSINFER_SM70 nor "
+      "MOSSINFER_SM75 is ON: the sm_80 kernels would compile as empty device bodies, and no device this build "
+      "supports could run them. Add an sm_80+ target, or configure for a 7.x device with -DMOSSINFER_SM70=ON "
+      "(Volta, CUDA 12) or -DMOSSINFER_SM75=ON (Turing).")
+  endif()
+  message(STATUS "CUDA: no sm_80+ target; sm_80-only kernels compile as empty stubs (7.x dispatch only)")
+endif()
+unset(_mi_archs_no_sm80)
 
 # Device code in the fatbinary is compressed, every entry including SASS (-Xfatbin=-compress-all, which any driver
 # reads). CUDA 13 also uses --compress-mode=size (smaller, slower to decompress), which needs a driver >= 580, the
