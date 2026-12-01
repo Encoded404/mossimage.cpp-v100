@@ -1240,6 +1240,68 @@ TEST(QuantConvert, MetadataAndNonBlockLinears) {
   EXPECT_EQ(m.find_linear("text_embedder.proj")->spec, QuantSpec::int8_convrot(256));
 }
 
+// A DoRA file baked into a DiT: each output row is decomposed (e = W + (alpha / rank) B A, its magnitude over the
+// decomposed row's norm), a fused qkv adapter's magnitude splits with its up rows, a strength of 0.75 moves each row
+// linearly toward its base, and the metadata marks the adapter as DoRA.
+TEST(QuantConvert, SyntheticDitWithDora) {
+  const mi::testing::AnyModelShapes any_shapes;  // a small synthetic model
+  mi::testing::TempDir dir("quant_convert_dora");
+  TinyDit d = tiny_dit();
+  write_st(dir.path() / "transformer" / "diffusion_pytorch_model.safetensors", d.ts);
+  constexpr std::int64_t kR = 4;
+  const auto down0 = rand_f32(kR * kD, 0.1f, 1), up0 = rand_f32(kD * kR, 0.1f, 2);
+  auto mag0 = rand_f32(kD, 0.3f, 3);
+  for (auto& v : mag0) v = std::fabs(v) + 1.0f;
+  const auto down1 = rand_f32(kR * kD, 0.1f, 4), up1 = rand_f32(3 * kD * kR, 0.1f, 5);
+  auto mag1 = rand_f32(3 * kD, 0.3f, 6);
+  for (auto& v : mag1) v = std::fabs(v) + 1.0f;
+  write_st(dir.path() / "dora.safetensors",
+           {make("diffusion_model.layers.0.proj.q.lora_down.weight", DType::kF32, {kR, kD}, down0),
+            make("diffusion_model.layers.0.proj.q.lora_up.weight", DType::kF32, {kD, kR}, up0),
+            make("diffusion_model.layers.0.proj.q.dora_scale", DType::kF32, {kD, 1}, mag0),
+            make("diffusion_model.layers.1.proj.qkv.lora_A.weight", DType::kF32, {kR, kD}, down1),
+            make("diffusion_model.layers.1.proj.qkv.lora_B.weight", DType::kF32, {3 * kD, kR}, up1),
+            make("diffusion_model.layers.1.proj.qkv.dora_scale", DType::kF32, {3 * kD, 1}, mag1)});
+
+  mi::quant::ConvertOptions opt;
+  opt.keep_bf16 = {"layers.0.proj.q", "layers.1.proj.q", "layers.1.proj.k", "layers.1.proj.v"};
+  opt.loras = {{dir.path() / "dora.safetensors", 0.75f}};
+  opt.threads = 2;
+  const fs::path out = dir.path() / "out.safetensors";
+  const auto st = mi::quant::convert(dir.path(), out, opt);
+  EXPECT_EQ(st.lora_modules, 4);  // layers.0.proj.q and the fused qkv (split into q, k and v)
+  const mi::weights::SafetensorsFile f(out);
+  EXPECT_NE(f.metadata().at("mossinfer_lora").find("\"dora\": true"), std::string::npos);
+  EXPECT_NE(f.metadata().at("mossinfer_lora").find("\"strength\": 0.75"), std::string::npos);
+
+  const auto m = mi::quant::open_quant_model(out);
+  std::vector<double> acc(static_cast<std::size_t>(kD));
+  // A kept-bf16 module: the decomposed fp32 row, rounded once.
+  const auto check = [&](const std::string& mod, const std::vector<std::uint16_t>& base, const std::vector<float>& down,
+                         const std::vector<float>& up, std::int64_t row0, const std::vector<float>& mag) {
+    const auto* l = m.find_linear(mod);
+    ASSERT_NE(l, nullptr) << mod;
+    EXPECT_EQ(l->spec, QuantSpec::bf16()) << mod;
+    const auto got = mi::quant::read_tensor(m, l->weight);
+    ASSERT_EQ(got.size(), base.size() * 2) << mod;
+    const auto* g = reinterpret_cast<const std::uint16_t*>(got.data());
+    const std::vector<float> base_f32 = widen(base);
+    std::size_t bad = 0;
+    for (std::int64_t r = 0; r < l->n; ++r) {
+      std::vector<float> want(base_f32.begin() + r * kD, base_f32.begin() + (r + 1) * kD);
+      mi::quant::lora_dora_row(want.data(), kD, up.data() + (row0 + r) * kR, down.data(), kR, 1.0f, 0.75f,
+                               mag[static_cast<std::size_t>(row0 + r)], acc.data());
+      for (std::int64_t c = 0; c < kD; ++c) bad += g[r * kD + c] != mi::quant::float_to_bf16(want[static_cast<std::size_t>(c)]);
+    }
+    EXPECT_EQ(bad, 0u) << mod;
+  };
+  check("layers.0.proj.q", d.w["layers.0.proj.q"], down0, up0, 0, mag0);
+  for (int i = 0; i < 3; ++i) {
+    const char* part[] = {"q", "k", "v"};
+    check(std::string("layers.1.proj.") + part[i], d.w[std::string("layers.1.proj.") + part[i]], down1, up1, i * kD, mag1);
+  }
+}
+
 // ---- Real community files (skipped when absent) --------------------------------------------------------------
 
 const std::vector<std::pair<std::string, std::vector<std::int64_t>>> kDitGemms = {

@@ -193,6 +193,24 @@ ConvertStats convert(const std::filesystem::path& input, const std::filesystem::
 // scratch.
 void lora_merge_row(float* w, std::int64_t k, const float* up_row, const float* down, std::int64_t rank, float coef, double* acc);
 
+// DoRA (weight-decomposed) low rank, the runtime stack's rule (models/lora lora.h): the row is decomposed, not merely
+// added to, so its whole width is needed:
+//   e = w + f32(alpha_scale * f32(sum_r up[n_row, r] * down[r, k]))
+//   s = f32(magnitude / f32(sqrt(||e||²)))
+//   w = strength == 1 ? f32(s * e) : w + f32(strength * f32(f32(s * e) - w))
+// (ComfyUI's weight_decompose, which the kohakumoss trainer's comfy exports follow; strength moves the decomposed row
+// linearly toward the base, so 0 leaves it untouched.) Throws QuantError for a zero or non-finite row norm.
+void lora_dora_row(float* w, std::int64_t k, const float* up_row, const float* down, std::int64_t rank, float alpha_scale,
+                   float strength, float magnitude, double* acc);
+
+// Threads per row of the DoRA norm, and so its summation order: the row's k columns are split into blocks of
+// ceil(k / kDoraNormThreads), each summed in double ascending over its columns, the block sums added in ascending
+// block order. The runtime stack (models/lora) and the kernels/lora DoRA merges use the same tiling, so a baked file
+// and a runtime merge give the same bits.
+inline constexpr int kDoraNormThreads = 256;
+// ||row||² with that tiling (k fp32 values).
+double dora_row_norm_sq(const float* row, std::int64_t k);
+
 // The LoRA alpha rule, shared with the runtime stack (models/lora): each file format's own definition.
 // - A module's `.alpha` tensor wins.
 // - Without one, diffusers / PEFT files declare it in the `lora_adapter_metadata` header (a PEFT LoraConfig as JSON):

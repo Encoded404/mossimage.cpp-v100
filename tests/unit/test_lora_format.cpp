@@ -214,14 +214,20 @@ TEST(LoraFormat, UnknownKeysAreReported) {
   t.push_back({"lora_unet_nonexistent_block.lora_up.weight", DType::kBF16, {8, 2}, randn(16, 4)});
   t.push_back({"video_embedder.weight", DType::kBF16, {kD, 3}, randn(kD * 3, 5)});  // a replacement weight
   for (auto& x : low_rank("diffusion_model.layers.1.proj.q", ".lora_down.weight", ".lora_up.weight", kD, kD, 2, 6)) t.push_back(x);
+  // A DoRA magnitude next to its factors is part of the adapter (LoraDora covers it): it applies, and the module is
+  // merged rather than branched.
   t.push_back({"diffusion_model.layers.1.proj.q.dora_scale", DType::kBF16, {kD, 1}, randn(kD, 7)});
-  t.push_back({"diffusion_model.layers.2.proj.q.alpha", DType::kF32, {}, {1.0f}});
+  t.push_back({"diffusion_model.layers.2.proj.q.lora_mid.weight", DType::kBF16, {2, 2, 1, 1}, randn(4, 8)});
+  t.push_back({"diffusion_model.layers.3.proj.q.alpha", DType::kF32, {}, {1.0f}});
   write_st(dir.path() / "u.safetensors", t);
   const LoraStack s = open1(dir.path() / "u.safetensors");
-  ASSERT_EQ(s.adapters().size(), 1u);
+  ASSERT_EQ(s.adapters().size(), 2u);
   EXPECT_EQ(s.adapters()[0].module, "layers.0.proj.q");
+  EXPECT_EQ(s.adapters()[1].module, "layers.1.proj.q");
+  EXPECT_TRUE(s.adapters()[1].dora.has_value());
+  EXPECT_FALSE(s.adapters()[1].side_branch);
   const auto& unknown = s.reports()[0].unknown;
-  EXPECT_EQ(unknown.size(), 8u);  // 1 + 1 + 1 + 1 + (DoRA module: 3 tensors) + orphan alpha
+  EXPECT_EQ(unknown.size(), 6u);  // 1 + 1 + 1 + 1 + (Tucker module: 1 tensor, not applied) + orphan alpha
   const auto has = [&](const std::string& needle) {
     for (const std::string& u : unknown) {
       if (u.find(needle) != std::string::npos) return true;
@@ -232,7 +238,7 @@ TEST(LoraFormat, UnknownKeysAreReported) {
   EXPECT_TRUE(has("text-encoder adapter"));
   EXPECT_TRUE(has("lora_unet_nonexistent_block.lora_up.weight: no module"));
   EXPECT_TRUE(has("video_embedder.weight: not an adapter tensor"));
-  EXPECT_TRUE(has("DoRA"));
+  EXPECT_TRUE(has("layers.2.proj.q.lora_mid.weight: Tucker"));
   EXPECT_TRUE(has("alpha without adapter weights"));
   // strict: every report is an error.
   EXPECT_THROW(open1(dir.path() / "u.safetensors", 1.0f, LoadOptions{true}), LoraError);

@@ -452,6 +452,9 @@ typedef struct mi_image {
  *                for a rank-64 adapter on every block linear; INT8: requantized on the host, tens of seconds, one
  *                MI_MESSAGE_LORA_WARNING per file, refused with lora_strict; an INT4 / NVFP4 module is MI_ERR_MODEL)
  *   SIDE_BRANCH  every low-rank block adapter on the side branch
+ * A DoRA (weight-decomposed) adapter is merged whatever the placement and whatever the mode: its magnitude scales the
+ * whole output row, the base weight included, which the side branch never reads (SIDE_BRANCH refuses it:
+ * MI_ERR_INVALID_ARGUMENT; so does a 4-bit linear, INT4 or NVFP4: MERGE, and generate, fail with MI_ERR_MODEL).
  * Merging costs nothing per step but a load-time merge; an edit adapter's merged blocks keep no pristine copy, so its
  * strength or placement changes reload the DiT. Merged blocks that stream need a pinned host copy: when the host
  * budget cannot hold it the plan fails (MI_ERR_OUT_OF_MEMORY) and names the alternatives. */
@@ -1111,7 +1114,8 @@ typedef enum mi_file_text_kind {
   MI_FILE_TEXT_QUANTIZATION = 1,
   /* LoRA, control adapter: the file's base_model metadata (informational); "" if absent */
   MI_FILE_TEXT_BASE_MODEL = 2,
-  /* LoRA, control adapter: its adapter types in file order, comma-separated: "lora", "loha", "lokr", "full". */
+  /* LoRA, control adapter: its adapter types in file order, comma-separated: "lora", "loha", "lokr", "full", "dora"
+   * (a low-rank adapter with a magnitude, merged rather than branched). */
   MI_FILE_TEXT_ADAPTER_TYPES = 3,
   MI_FILE_TEXT_MAX_ENUM = 0x7fffffff
 } mi_file_text_kind;

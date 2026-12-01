@@ -207,8 +207,11 @@ if(MOSSINFER_TESTS)
   target_compile_definitions(mossinfer_tests PRIVATE
     MOSSINFER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   # Host references that must round every fp32 operation separately (no mul+add contraction), as the strict-FP
-  # sources above; .cu files, so the options go to the host compiler.
+  # sources above; .cu files, so the options go to the host compiler. test_lora_dora's reference repeats the merges'
+  # own fp32 sequence (the DoRA row scale), which contraction would fuse.
   set(MOSSINFER_STRICT_FP_TEST_SOURCES ${CMAKE_SOURCE_DIR}/tests/unit/test_nvfp4_kernels.cu)
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/tests/unit/test_lora_dora.cpp PROPERTIES
+                              COMPILE_OPTIONS "${MOSSINFER_STRICT_FP_OPTIONS}")
   if(MSVC)
     set_source_files_properties(${MOSSINFER_STRICT_FP_TEST_SOURCES} PROPERTIES COMPILE_OPTIONS "-Xcompiler=/fp:precise")
   else()

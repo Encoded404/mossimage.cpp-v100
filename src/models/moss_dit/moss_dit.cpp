@@ -264,6 +264,13 @@ bool is_packed4(const quant::QuantIndex* quant, const std::string& module) {
 void check_lora_merges(const lora::LoraStack& stack, const quant::QuantIndex* quant) {
   for (const lora::Adapter& a : stack.adapters()) {
     if (!a.side_branch && is_packed4(quant, a.module)) {
+      // A DoRA adapter has no side branch to fall back on: its magnitude scales the base weight, which a 4-bit
+      // linear cannot take a merge into.
+      if (a.dora.has_value()) {
+        throw std::invalid_argument("mi::moss_dit: cannot apply the DoRA adapter of '" + a.module +
+                                    "' (its magnitude is merged into the base weight) to an INT4 or NVFP4 linear: use "
+                                    "a bf16 or INT8 ConvRot DiT");
+      }
       throw std::invalid_argument(packed4_merge_message(a.module));
     }
   }

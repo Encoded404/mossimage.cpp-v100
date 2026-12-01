@@ -57,7 +57,7 @@ The engine runs one architecture, MOSS-Image: the 5B DiT, the Qwen3.5-9B text en
 | DiT file | INT4 ConvRot (tier `turbo`), NVFP4 (tier `turbo`, RTX 50 only); GGUF Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, BF16 and F16, converted once on first load |
 | Text encoder file | INT8 ConvRot, W4A8 GPTQ |
 | VAE file | FLUX.2 VAE, full or small |
-| LoRAs and adapters | PEFT, kohya and LyCORIS LoHa LoRAs, distill LoRAs and bundles, the colour and depth control adapter. Control adapters need Ampere or newer |
+| LoRAs and adapters | PEFT, kohya and LyCORIS LoHa LoRAs, DoRA (weight-decomposed) adapters, distill LoRAs and bundles, the colour and depth control adapter. Control adapters need Ampere or newer |
 
 Not supported: other OpenMOSS models (MOSS-VL, MOVA, MOSS-TTS and others), text encoders of other sizes, torchao and FP8 weights, and MLX, SDNQ, DFloat11 and PyTorch `.bin` / `.pt` files. [docs/integration.md](docs/integration.md#supported-models) lists the files and revisions, how each one loads, and what the engine says when it refuses one.
 

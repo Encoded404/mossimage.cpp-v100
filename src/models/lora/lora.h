@@ -7,7 +7,10 @@
 //     `base_model.model.` / unprefixed `<module>.lora_{A,B}.weight`, plus diffusers' `.lora.{down,up}.weight` and
 //     `.lora_linear_layer.{down,up}.weight` spellings;
 //   - LyCORIS LoHa (`.hada_w{1,2}_{a,b}`, + `.alpha`) and LoKr (`.lokr_w{1,2}` or their `_a`/`_b` factors, + `.alpha`);
-//   - full deltas `.diff` (weights) and `.diff_b` (biases).
+//   - full deltas `.diff` (weights) and `.diff_b` (biases);
+//   - DoRA (weight-decomposed) low rank: a low-rank adapter plus its magnitude, `.dora_scale` (kohya / kohakumoss /
+//     ComfyUI) or `.lora_magnitude_vector` / `.lora_magnitude_vector.weight` (PEFT), [n] or [n, 1] over the target's
+//     output rows.
 // A fused DiT `layers.N.proj.qkv` target (the ComfyUI layout) is split by rows onto proj.q / proj.k / proj.v.
 //
 // Scaling follows each file format's own definition: Δ = strength · (alpha / rank) · B·A for low rank, alpha from the
@@ -17,13 +20,21 @@
 // LoHa: strength · (alpha / w1_b rows) · (w1a·w1b) ⊙ (w2a·w2b); LoKr: strength · (alpha / dim) · kron(w1, w2), dim the
 // rank of the last factored w (1 when neither is factored); full: strength · diff. coef = f32(strength · alpha / rank).
 //
+// DoRA: the magnitude scales the whole row, the base weight included, so it cannot be a side branch and is always
+// merged (lora_merge.cpp's apply() has the exact arithmetic):
+//   W' = W + strength · (s ⊙ (W + (alpha / rank) B A) − W),  s_i = magnitude_i / ||W_i + (alpha / rank)(BA)_i||
+// the strength moving the decomposed weight linearly toward the base (ComfyUI's weight_decompose, which the
+// kohakumoss trainer's comfy exports follow), so strength 0 is the base weight bit for bit. The norm is the
+// decomposed weight's, over the row (PEFT's and the paper's rule; ComfyUI's output-axis shortcut uses ||W|| alone,
+// which for the published MOSS adapters differs below bf16 resolution).
+//
 // Placement (where each adapter is applied):
 //   - low-rank adapters on the 6 GEMMs of a DiT block -> the bf16 side branch (side_branch.h): Δ = Σ coef_i B_i (A_i x)
 //     added before the GEMM's epilogue op, so strengths change instantly and the base weights stay untouched
 //     (INT8 included, no requantization);
 //   - everything else (LoHa / LoKr / full deltas anywhere; any adapter on text_embedder, the modulation and time
-//     linears, the embedders and the final layer) -> merged into the base weight at load (merge_bf16, or
-//     merge_requantize_int8 for an INT8 block GEMM, which adds the requantization error: with
+//     linears, the embedders and the final layer; every DoRA adapter) -> merged into the base weight at load
+//     (merge_bf16, or merge_requantize_int8 for an INT8 block GEMM, which adds the requantization error: with
 //     LoadOptions::int8_block_gemms each such adapter gets a FileReport warning; bf16 low-rank merges run on the GPU
 //     with the same bits, lora_merge_device.h). A strength change re-merges from the pristine base weights kept by
 //     PristineWeights.
@@ -119,6 +130,10 @@ struct Adapter {
   std::vector<TensorRef> parts;
   bool lokr_split[2] = {false, false};
   std::optional<TensorRef> bias_diff;  // diff_b [stored_rows]
+  // DoRA: the module's magnitude (`.dora_scale`), a float [stored_rows] or [stored_rows, 1] (one value per output
+  // row; a fused-qkv adapter's rows slice like `parts`, by row0). Its presence makes the adapter a DoRA one:
+  // always merged, never a side branch, and its merge needs the base weight (see the file comment).
+  std::optional<TensorRef> dora;
 };
 
 struct LoraSpec {
@@ -150,8 +165,9 @@ struct FileReport {
 //   kMerge       every low-rank block adapter merged (no per-step cost, a slower load; an edit adapter's strength or
 //                placement change reloads the DiT); one on a module that cannot take a merge (INT8 without ConvRot,
 //                INT4, NVFP4) is a LoraError naming the module and its format
-//   kSideBranch  every low-rank block adapter on the side branch
-// Other adapters (LoHa / LoKr / full deltas, non-block modules) are merged whatever the placement.
+//   kSideBranch  every low-rank block adapter on the side branch; a DoRA adapter (Adapter::dora) is a LoraError (its
+//                magnitude multiplies the base weight, which the side branch never reads)
+// Other adapters (LoHa / LoKr / full deltas, non-block modules, DoRA) are merged whatever the placement.
 enum class Placement : std::uint8_t { kDefault, kMerge, kSideBranch };
 const char* placement_name(Placement p);  // "default", "merge", "side_branch"
 Placement parse_placement(std::string_view name);  // one of those; std::invalid_argument otherwise
@@ -186,6 +202,8 @@ class LoraStack {
   float strength(int lora) const { return specs_.at(static_cast<std::size_t>(lora)).strength; }
   // A merged adapter only follows a strength change when its module is merged again from the base weights.
   void set_strength(int lora, float strength);
+  // strength * alpha_scale, the delta's coefficient of an additive adapter. A DoRA adapter's delta uses its
+  // alpha_scale alone (its strength moves the decomposed row instead: see the merge helpers below).
   float coef(const Adapter& a) const;
 
   // Modules with adapters to merge at load (sorted, unique), and whether `module` has any.
@@ -216,9 +234,22 @@ float lora_coef(float strength, double alpha_scale);
 // ---- Merges (host, fp32 math; lora_merge.cpp) ------------------------------------------------------------------
 // Per adapter in stack order: w = w + coef * delta, each delta element a sum of products in double rounded to fp32
 // (LoHa: f32(m1) * f32(m2); LoKr: f32(w1) * f32(w2)), one fp32 multiply and one fp32 add: the converter's (and
-// ComfyUI's fp32) order.
+// ComfyUI's fp32) order. A DoRA adapter instead decomposes the row it is on (Adapter::dora, the rule in the file
+// comment): the delta is added to a copy e of the row, the row's norm is taken, and w becomes the decomposed row moved
+// toward the base by the strength, always from the whole row, so it applies to a row's full width.
 // The helpers work in place on row blocks across threads: when one throws (a non-finite factor or result), the buffer
 // is left partially merged, and the caller must discard it (reload it, or restore it from PristineWeights).
+
+// Threads per row of the DoRA norm, and so the norm's summation order: the row's k columns are split into blocks of
+// ceil(k / kDoraNormThreads) (the leading dimension of the device merge's CTA, which must use this many threads), each
+// summed in double ascending over its columns, the block sums added in ascending block order. The host merge and
+// kernels::lora::merge_dora_bf16 (kernels/lora/lora_merge.h) agree bit for bit only by tiling alike.
+inline constexpr int kDoraNormThreads = 256;
+
+// The DoRA row scale of `row` (k fp32 values) and its magnitude: f32(magnitude / f32(sqrt(norm2))) with norm2 the row's
+// squared norm summed as above. Throws LoraError for a row whose norm is zero or not finite (a magnitude over such a
+// row has no meaning and would silently zero it). Exposed for tests and for kernels/lora's parity.
+float dora_row_scale(const float* row, std::int64_t k, float magnitude);
 
 // Adds the merged adapters of `module` (all of them with include_side_branch, for references) to rows
 // [row0, row0 + rows) of its fp32 weight w [rows, k]; bias (length rows, or null) gets the diff_b terms. Returns the

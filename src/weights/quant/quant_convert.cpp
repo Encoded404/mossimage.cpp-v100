@@ -170,19 +170,24 @@ std::vector<float> to_floats(const std::vector<std::byte>& raw, DType d) {
 struct LoraFactor {
   std::vector<float> down;  // [rank, k]
   std::vector<float> up;    // [n, rank]
+  std::vector<float> mag;   // DoRA: [n] (one magnitude per output row); empty for a plain LoRA
   std::int64_t rank = 0, n = 0, k = 0;
-  float coef = 0;
+  float coef = 0;            // plain LoRA: strength * alpha / rank
+  float strength = 1.0f;     // DoRA: the linear move's strength
+  float alpha_scale = 1.0f;  // DoRA: alpha / rank (the delta's coefficient, without the strength)
+  bool dora() const { return !mag.empty(); }
 };
 
 using LoraMap = std::map<std::string, std::vector<LoraFactor>>;
 
 struct LoraKey {
-  std::string module, part;  // part: down | up | alpha
+  std::string module, part;  // part: down | up | alpha | dora
   std::string written;       // the module's name as written (with its prefix)
 };
 
 // kohya `diffusion_model.<m>.lora_{down,up}.weight` + `<m>.alpha` (the distill repos' style) and PEFT
-// `<prefix><m>.lora_{A,B}.weight`, and moss-edit-lora's bare `<m>.lora_{A,B}`.
+// `<prefix><m>.lora_{A,B}.weight`, moss-edit-lora's bare `<m>.lora_{A,B}`, and DoRA's `<m>.dora_scale` /
+// `<m>.lora_magnitude_vector[.weight]`.
 std::optional<LoraKey> parse_lora_key(std::string_view name) {
   const std::string_view full = name;
   for (std::string_view p : {"model.diffusion_model.", "diffusion_model.", "base_model.model.", "transformer."}) {
@@ -194,7 +199,12 @@ std::optional<LoraKey> parse_lora_key(std::string_view name) {
   const std::pair<std::string_view, const char*> suffixes[] = {
       {".lora_down.weight", "down"}, {".lora_up.weight", "up"}, {".lora_A.weight", "down"}, {".lora_B.weight", "up"},
       {".lora_A", "down"},  // moss-edit-lora: bare PEFT names, alphas in adapter_config
-      {".lora_B", "up"},     {".alpha", "alpha"}};
+      {".lora_B", "up"},     {".alpha", "alpha"},
+      // DoRA (weight-decomposed): the module's magnitude (models/lora lora.h's spellings).
+      {".dora_scale", "dora"},
+      {".lora_magnitude_vector.default.weight", "dora"},
+      {".lora_magnitude_vector.weight", "dora"},
+      {".lora_magnitude_vector", "dora"}};
   for (const auto& [s, part] : suffixes) {
     if (name.ends_with(s) && name.size() > s.size()) {
       return LoraKey{std::string(name.substr(0, name.size() - s.size())), part, std::string(full.substr(0, full.size() - s.size()))};
@@ -211,22 +221,30 @@ struct LoraFileInfo {
   int config_alpha_missing = 0;  // moss-edit-lora modules without an alpha (tensor or adapter_config entry)
   std::string first_missing;
   bool edit = false;  // a moss-edit-lora file (its adapter_config): recorded as "format" in mossinfer_lora
+  bool dora = false;  // DoRA (weight-decomposed) adapters: recorded as "dora": true in mossinfer_lora
 };
 
 LoraFileInfo load_lora(const LoraInput& in, LoraMap& out) {
   weights::SafetensorsFile f(in.file);
   weights::FileReader reader(in.file);
   struct Parts {
-    const weights::TensorInfo *down = nullptr, *up = nullptr, *alpha = nullptr;
+    const weights::TensorInfo *down = nullptr, *up = nullptr, *alpha = nullptr, *dora = nullptr;
     std::string written;  // the module's name as written
   };
   std::map<std::string, Parts> mods;
   for (const auto& t : f.tensors()) {
     auto key = parse_lora_key(t.name);
-    if (!key) throw weights::FormatError(in.file, t.name, "not a LoRA tensor (expected <module>.lora_{down,up,A,B}.weight or <module>.alpha)");
+    if (!key) {
+      throw weights::FormatError(in.file, t.name,
+                                 "not a LoRA tensor (expected <module>.lora_{down,up,A,B}.weight, <module>.alpha, or a DoRA "
+                                 "magnitude: <module>.dora_scale / .lora_magnitude_vector[.weight])");
+    }
     Parts& p = mods[key->module];
     if (p.written.empty()) p.written = key->written;
-    const weights::TensorInfo*& slot = key->part == "down" ? p.down : key->part == "up" ? p.up : p.alpha;
+    const weights::TensorInfo*& slot = key->part == "down"   ? p.down
+                                       : key->part == "up"   ? p.up
+                                       : key->part == "dora" ? p.dora
+                                                             : p.alpha;
     if (slot != nullptr) throw weights::FormatError(in.file, t.name, "duplicate LoRA part");
     slot = &t;
   }
@@ -280,8 +298,28 @@ LoraFileInfo load_lora(const LoraInput& in, LoraMap& out) {
     for (float v : lf.up) {
       if (!std::isfinite(v)) throw weights::FormatError(in.file, m, "non-finite LoRA weight");
     }
+    // DoRA: the module's magnitude, one value per output row ([n] or [n, 1]).
+    if (p.dora != nullptr) {
+      if (p.dora->shape.size() == 1) {
+        if (p.dora->shape[0] != lf.n) throw weights::FormatError(in.file, p.dora->name, "DoRA magnitude rows do not match the up weight");
+      } else if (p.dora->shape.size() == 2) {
+        if (p.dora->shape[0] != lf.n || p.dora->shape[1] != 1) {
+          throw weights::FormatError(in.file, p.dora->name, "a DoRA magnitude must be [N] or [N, 1] (one value per output row)");
+        }
+      } else {
+        throw weights::FormatError(in.file, p.dora->name, "a DoRA magnitude must be [N] or [N, 1] (one value per output row)");
+      }
+      lf.mag = to_floats(read(*p.dora), p.dora->dtype);
+      for (float v : lf.mag) {
+        if (!std::isfinite(v)) throw weights::FormatError(in.file, p.dora->name, "non-finite DoRA magnitude");
+      }
+      lf.strength = in.strength;
+      lf.alpha_scale = static_cast<float>(lora_alpha_scale(alpha, lf.rank));
+      if (!std::isfinite(lf.alpha_scale)) throw weights::FormatError(in.file, m, "alpha / rank is not finite");
+    }
     lf.coef = lora_coef(in.strength, alpha, lf.rank);
     if (!std::isfinite(lf.coef)) throw weights::FormatError(in.file, m, "LoRA coefficient strength * alpha / rank is not finite");
+    info.dora |= lf.dora();
     out[m].push_back(std::move(lf));
   }
   info.xxh64 = hash.digest();
@@ -306,8 +344,11 @@ void split_fused_lora(LoraMap& loras) {
         p.k = f.k;
         p.n = rows;
         p.coef = f.coef;
+        p.strength = f.strength;
+        p.alpha_scale = f.alpha_scale;
         p.down = f.down;
         p.up.assign(f.up.begin() + i * rows * f.rank, f.up.begin() + (i + 1) * rows * f.rank);
+        if (f.dora()) p.mag.assign(f.mag.begin() + i * rows, f.mag.begin() + (i + 1) * rows);
         loras[base + parts[i]].push_back(std::move(p));
       }
     }
@@ -587,6 +628,17 @@ float lora_coef(float strength, std::optional<double> alpha, std::int64_t rank) 
   return std::fabs(v) <= std::numeric_limits<float>::max() ? static_cast<float>(v) : std::numeric_limits<float>::infinity();
 }
 
+namespace {
+// One adapter's contribution to row `row` of w [k]: the additive delta, or a DoRA adapter's decomposition of the row.
+void apply_factor(float* w, std::int64_t k, const LoraFactor& f, std::int64_t row, double* acc) {
+  const float* const up_row = f.up.data() + row * f.rank;
+  if (f.dora()) {
+    lora_dora_row(w, k, up_row, f.down.data(), f.rank, f.alpha_scale, f.strength, f.mag[static_cast<std::size_t>(row)], acc);
+  } else {
+    lora_merge_row(w, k, up_row, f.down.data(), f.rank, f.coef, acc);
+  }
+}
+}  // namespace
 void lora_merge_row(float* w, std::int64_t k, const float* up_row, const float* down, std::int64_t rank, float coef, double* acc) {
   std::fill(acc, acc + k, 0.0);
   for (std::int64_t r = 0; r < rank; ++r) {
@@ -595,6 +647,46 @@ void lora_merge_row(float* w, std::int64_t k, const float* up_row, const float* 
     for (std::int64_t c = 0; c < k; ++c) acc[c] += u * static_cast<double>(d[c]);
   }
   for (std::int64_t c = 0; c < k; ++c) w[c] = w[c] + coef * static_cast<float>(acc[c]);
+}
+
+double dora_row_norm_sq(const float* row, std::int64_t k) {
+  const std::int64_t block = (k + kDoraNormThreads - 1) / kDoraNormThreads;
+  double norm = 0.0;
+  for (std::int64_t c0 = 0; c0 < k; c0 += block) {
+    const std::int64_t end = std::min(k, c0 + block);
+    double part = 0.0;
+    for (std::int64_t c = c0; c < end; ++c) {
+      const double e = row[c];
+      part += e * e;
+    }
+    norm += part;
+  }
+  return norm;
+}
+
+void lora_dora_row(float* w, std::int64_t k, const float* up_row, const float* down, std::int64_t rank, float alpha_scale,
+                   float strength, float magnitude, double* acc) {
+  std::vector<float> e(static_cast<std::size_t>(k));
+  std::fill(acc, acc + k, 0.0);
+  for (std::int64_t r = 0; r < rank; ++r) {
+    const double u = up_row[r];
+    const float* d = down + r * k;
+    for (std::int64_t c = 0; c < k; ++c) acc[c] += u * static_cast<double>(d[c]);
+  }
+  for (std::int64_t c = 0; c < k; ++c) e[static_cast<std::size_t>(c)] = w[c] + alpha_scale * static_cast<float>(acc[c]);
+  const double norm2 = dora_row_norm_sq(e.data(), k);
+  if (!(norm2 > 0.0) || !std::isfinite(norm2) || !std::isfinite(magnitude)) {
+    throw QuantError("a DoRA row's norm (or magnitude) is zero or not finite");
+  }
+  const float s = magnitude / static_cast<float>(std::sqrt(norm2));
+  if (strength == 1.0f) {
+    for (std::int64_t c = 0; c < k; ++c) w[c] = s * e[static_cast<std::size_t>(c)];
+  } else {
+    for (std::int64_t c = 0; c < k; ++c) {
+      const float scaled = s * e[static_cast<std::size_t>(c)];
+      w[c] = w[c] + strength * (scaled - w[c]);
+    }
+  }
 }
 
 namespace {
@@ -963,7 +1055,7 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
           float* row = dst + r * k;
           for (std::int64_t c = 0; c < k; ++c) row[c] = bf16_to_float(w16[r * k + c]);
           if (lfs) {
-            for (const LoraFactor& f : *lfs) lora_merge_row(row, k, f.up.data() + r * f.rank, f.down.data(), f.rank, f.coef, acc.data());
+            for (const LoraFactor& f : *lfs) apply_factor(row, k, f, r, acc.data());
           }
           for (std::int64_t c = 0; c < k; ++c) {
             if (!std::isfinite(row[c])) bad = true;
@@ -1067,7 +1159,8 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
           std::snprintf(s, sizeof s, "%.9g", static_cast<double>(lora_info[i].strength));
           // A baked edit adapter is marked (the engine then takes the DiT as edit-capable); other entries as before.
           j += (i ? ", " : "") + std::string("{\"file\": ") + quote(lora_info[i].file) + ", \"strength\": " + s + ", \"xxh64\": \"" +
-               hex64(lora_info[i].xxh64) + "\"" + (lora_info[i].edit ? ", \"format\": \"moss-edit-lora\"" : "") + "}";
+               hex64(lora_info[i].xxh64) + "\"" + (lora_info[i].edit ? ", \"format\": \"moss-edit-lora\"" : "") +
+               (lora_info[i].dora ? ", \"dora\": true" : "") + "}";
         }
         md["mossinfer_lora"] = j + "]";
       }
@@ -1211,7 +1304,7 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
             }
             if (lfs) {
               for (std::int64_t r = 0; r < nb; ++r) {
-                for (const LoraFactor& f : *lfs) lora_merge_row(rows.data() + r * k, k, f.up.data() + (r0 + r) * f.rank, f.down.data(), f.rank, f.coef, acc.data());
+                for (const LoraFactor& f : *lfs) apply_factor(rows.data() + r * k, k, f, r0 + r, acc.data());
               }
             }
             if (!to_bf16_finite(rows.data(), static_cast<std::size_t>(nb * k), w16.data() + (row0 + r0) * k)) bad = true;
@@ -1302,7 +1395,7 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
               }
               if (lfs) {
                 for (std::int64_t r = 0; r < nb; ++r) {
-                  for (const LoraFactor& f : *lfs) lora_merge_row(rows.data() + r * k, k, f.up.data() + (r0 + r) * f.rank, f.down.data(), f.rank, f.coef, acc.data());
+                  for (const LoraFactor& f : *lfs) apply_factor(rows.data() + r * k, k, f, r0 + r, acc.data());
                 }
               }
               const std::int64_t o = row0 + r0;
@@ -1369,7 +1462,7 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
       std::vector<float> w = to_floats(b, t.dtype);
       std::vector<double> acc(static_cast<std::size_t>(k));
       for (std::int64_t r = 0; r < n; ++r) {
-        for (const LoraFactor& f : lf->second) lora_merge_row(w.data() + r * k, k, f.up.data() + r * f.rank, f.down.data(), f.rank, f.coef, acc.data());
+        for (const LoraFactor& f : lf->second) apply_factor(w.data() + r * k, k, f, r, acc.data());
       }
       bool ok = true;
       if (t.dtype == DType::kBF16) {

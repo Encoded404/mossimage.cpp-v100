@@ -32,13 +32,13 @@ constexpr int kLayers = 42;
 // The part of a module a tensor holds.
 enum class Part {
   kDown, kUp, kAlpha, kHadaW1A, kHadaW1B, kHadaW2A, kHadaW2B, kLokrW1, kLokrW1A, kLokrW1B, kLokrW2, kLokrW2A, kLokrW2B,
-  kDiff, kDiffB, kUnsupported, kDora
+  kDiff, kDiffB, kDora, kUnsupported
 };
 
 struct SuffixRule {
   std::string_view suffix;
   Part part;
-  const char* why = nullptr;  // kUnsupported / kDora: the reason reported
+  const char* why = nullptr;  // kUnsupported: the reason reported
 };
 
 // Longest suffixes first where one ends another (".lora_down.weight" before ".weight"-style ambiguity never arises:
@@ -71,9 +71,13 @@ constexpr SuffixRule kSuffixes[] = {
     {".hada_t1", Part::kUnsupported, "Tucker LoHa factors do not apply to linear layers"},
     {".hada_t2", Part::kUnsupported, "Tucker LoHa factors do not apply to linear layers"},
     {".lokr_t2", Part::kUnsupported, "Tucker LoKr factors do not apply to linear layers"},
-    {".dora_scale", Part::kDora, "DoRA (weight-decomposed) adapters are not supported"},
-    {".lora_magnitude_vector", Part::kDora, "DoRA (weight-decomposed) adapters are not supported"},
-    {".lora_magnitude_vector.weight", Part::kDora, "DoRA (weight-decomposed) adapters are not supported"},
+    // DoRA (weight-decomposed) low rank: the module's magnitude. kohya / kohakumoss / ComfyUI write `.dora_scale`;
+    // PEFT writes its `lora_magnitude_vector` parameter, saved with the adapter name removed (`.weight`) or, from a
+    // raw state dict, with it (`.default.weight`).
+    {".dora_scale", Part::kDora},
+    {".lora_magnitude_vector.default.weight", Part::kDora},
+    {".lora_magnitude_vector.weight", Part::kDora},
+    {".lora_magnitude_vector", Part::kDora},
 };
 
 constexpr std::string_view kDotPrefixes[] = {"model.diffusion_model.", "diffusion_model.", "base_model.model.",
@@ -260,6 +264,7 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
     std::string config_alpha_first_missing;
     const bool edit = rep.format == "moss-edit-lora";
     int int8_merges = 0;  // adapters merged into INT8 block GEMMs
+    int dora_modules = 0;  // modules with a DoRA magnitude (one per module before the fused-qkv split)
 
     // Group tensors by (resolved) module name.
     std::map<std::string, ModuleParts> mods;   // canonical module or alias name -> parts
@@ -304,7 +309,7 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
       }
       ModuleParts& mp = mods[module];
       source_of.emplace(module, std::string(raw));
-      if (rule->part == Part::kUnsupported || rule->part == Part::kDora) {
+      if (rule->part == Part::kUnsupported) {
         mp.reject_reason = rule->why;
         mp.rejected.push_back(t.name);
         continue;
@@ -333,6 +338,11 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
       const bool full = has(Part::kDiff) || has(Part::kDiffB);
       const int kinds = int(low) + int(loha) + int(lokr) + int(has(Part::kDiff));
       if (kinds > 1) throw FormatError(spec.path, source_of[module], "module mixes adapter types (lora / loha / lokr / diff)");
+      if (has(Part::kDora) && !low) {
+        throw FormatError(spec.path, mp.parts.at(Part::kDora)->name,
+                          "a DoRA magnitude (dora_scale / lora_magnitude_vector) needs a low-rank (lora_A / lora_B) adapter on '" +
+                              module + "'");
+      }
       if (kinds == 0 && !full) {
         for (const std::string& n : all_names()) rep.unknown.push_back(n + ": alpha without adapter weights");
         continue;
@@ -403,6 +413,29 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
         if (!alpha && meta_alpha) {
           alpha = *meta_alpha;
           ++meta_alpha_used;
+        }
+        // DoRA: the module's magnitude, one value per output row of the stored delta ([n] or [n, 1]: a [1, n] file
+        // would be a per-input-column scale, which no DiT adapter of the ecosystem writes and which the row merge
+        // does not implement).
+        if (has(Part::kDora)) {
+          const TensorRef m = ref(Part::kDora);
+          const auto bad_shape = [&] {
+            throw FormatError(spec.path, m.name, "a DoRA magnitude must be [" + std::to_string(stored_rows) +
+                                                     "] or [" + std::to_string(stored_rows) +
+                                                     ", 1] (one value per output row), got " + shape_str(m.shape));
+          };
+          if (m.shape.size() == 1) {
+            if (m.shape[0] != stored_rows) bad_shape();
+          } else if (m.shape.size() == 2) {
+            if (m.shape[0] != stored_rows || m.shape[1] != 1) bad_shape();
+          } else {
+            bad_shape();
+          }
+          // The values are read here (as the alpha's): a non-finite magnitude would otherwise fail a merge after the
+          // DiT loaded. n values per module, a few megabytes per file.
+          static_cast<void>(read(m));
+          a.dora = m;
+          ++dora_modules;
         }
       } else if (loha) {
         for (Part p : {Part::kHadaW1A, Part::kHadaW1B, Part::kHadaW2A, Part::kHadaW2B}) {
@@ -483,19 +516,33 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
         // Placement (LoadOptions::placement): a low-rank block adapter goes to the side branch unless the placement
         // merges it where its module's format allows; the default merges a moss-edit-lora file's adapters on bf16
         // modules (a GPU merge at load, no per-step cost) and keeps them on the side branch on every other format.
+        // A DoRA adapter is never a side branch: its magnitude scales the base weight, which the side branch does not
+        // read, so it is merged at load whatever the placement (and whatever the module's format: see below).
         const BaseFormat base = tm->block < 0             ? BaseFormat::kBf16
                                 : options.base_format     ? options.base_format(name)
                                 : options.int8_block_gemms ? BaseFormat::kInt8
                                                           : BaseFormat::kBf16;
-        const bool branchable = t.kind == AdapterKind::kLowRank && tm->block >= 0 && !t.bias_diff;
+        const bool dora = t.dora.has_value();
+        const bool branchable = t.kind == AdapterKind::kLowRank && tm->block >= 0 && !t.bias_diff && !dora;
         t.side_branch = branchable;
-        const bool merge = options.placement == Placement::kMerge ||
+        if (dora && options.placement == Placement::kSideBranch) {
+          fail(util::path_utf8(spec.path) + ": lora_placement side_branch: module " + name +
+               " has a DoRA (weight-decomposed) adapter, whose magnitude scales the base weight: it is merged at "
+               "load (use lora_placement default or merge)");
+        }
+        const bool merge = dora || options.placement == Placement::kMerge ||
                            (options.placement == Placement::kDefault && edit && base == BaseFormat::kBf16);
-        if (branchable && merge) {
+        // A DoRA adapter is merged too (never branchable): its base must still take a merge.
+        if ((branchable || dora) && merge) {
           if (base != BaseFormat::kBf16 && base != BaseFormat::kInt8) {
             const char* stored = base == BaseFormat::kInt8Plain ? "int8_plain (INT8 without ConvRot)"
                                  : base == BaseFormat::kInt4    ? "int4_convrot"
                                                                 : "nvfp4";
+            if (dora) {
+              fail(util::path_utf8(spec.path) + ": module " + name + " has a DoRA (weight-decomposed) adapter, which is " +
+                   "merged into the base weight, and is stored " + stored +
+                   " (merges need bf16 or INT8 ConvRot); use a bf16 or INT8 ConvRot DiT");
+            }
             fail(util::path_utf8(spec.path) + ": lora_placement merge: module " + name + " is stored " + stored +
                  ", which cannot take a merge (merges need bf16 or INT8 ConvRot; use lora_placement default or "
                  "side_branch)");
@@ -544,6 +591,10 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
     if (config_alpha_used > 0) {
       rep.notes.push_back("alphas from adapter_config (moss-edit-lora) applied to " + std::to_string(config_alpha_used) +
                           " modules");
+    }
+    if (dora_modules > 0) {
+      rep.notes.push_back("DoRA (weight-decomposed): " + std::to_string(dora_modules) + " module" +
+                          (dora_modules == 1 ? "" : "s") + " merged with their magnitude (dora_scale)");
     }
     rep.adapters = static_cast<int>(file_adapters.size());
     for (const Adapter& a : file_adapters) {

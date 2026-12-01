@@ -146,14 +146,18 @@ bool inspect_lora(const lora::LoraSpec& spec, FileInspection& r) {
     r.note = std::to_string(rep.unknown.size()) + " tensors not applied, first: " + rep.unknown.front();
   }
   std::vector<std::string> types;
+  bool dora = false;
   for (const lora::Adapter& a : stack->adapters()) {
     if (a.kind == lora::AdapterKind::kLowRank) {
       r.info.lora_rank = std::max(r.info.lora_rank, static_cast<std::int32_t>(a.rank));
     }
-    const std::string type = lora::kind_name(a.kind);
+    // DoRA is its own type (its magnitude decomposes each row, which a plain "lora" file does not).
+    const std::string type = a.dora.has_value() ? std::string("dora") : std::string(lora::kind_name(a.kind));
+    dora |= a.dora.has_value();
     if (std::find(types.begin(), types.end(), type) == types.end()) types.push_back(type);
   }
   for (const std::string& t : types) r.adapter_types += (r.adapter_types.empty() ? "" : ",") + t;
+  if (dora && r.note.empty()) r.note = "DoRA (weight-decomposed): merged into the DiT at load";
   return true;
 }
 

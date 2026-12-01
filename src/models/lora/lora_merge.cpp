@@ -21,12 +21,20 @@ constexpr std::int64_t kRowBlock = 128;
 // The row-independent factors of one adapter, read once.
 struct Prepared {
   const Adapter* a = nullptr;
-  float coef = 0;
+  float coef = 0;                     // additive: strength * alpha / rank; DoRA: alpha / rank (the delta only)
+  bool dora = false;                  // a DoRA adapter: the row is decomposed, not merely added to
+  float strength = 1.0f;              // DoRA: how far the decomposed row moves from the base (0: untouched)
   std::vector<float> down, w1b, w2b;  // kLowRank: down; kLoHa: w1b, w2b
   std::vector<float> kw1, kw2;        // kLoKr: w1 [a, b], w2 [c, d] (factored ones multiplied out)
   std::int64_t a1 = 0, b1 = 0, c2 = 0, d2 = 0;
   std::vector<float> bias;            // diff_b rows of the target
 };
+
+// The DoRA row norm's tiling, which three implementations share: quant::dora_row_norm_sq (this merge's rule, and a
+// file baked by the converter), the bf16 device merge's CTA and the INT8 one's threads sum the row's squares in
+// kDoraNormThreads blocks of ceil(k / kDoraNormThreads) columns, the blocks in ascending order, so all of them give
+// the same bits.
+static_assert(kDoraNormThreads == quant::kDoraNormThreads, "the DoRA norm tiling is shared with the converter");
 
 // f32(Σ_r x[i, r] * y[r, j]) with the sum in double (a [rows, inner] times [inner, cols] product).
 std::vector<float> matmul_f64(const std::vector<float>& x, const std::vector<float>& y, std::int64_t rows,
@@ -51,9 +59,17 @@ std::vector<Prepared> prepare(const LoraStack& stack, std::string_view module, b
     if (a->side_branch && !include_side_branch) continue;
     Prepared p;
     p.a = a;
-    p.coef = stack.coef(*a);
+    p.dora = a->dora.has_value();
+    p.coef = p.dora ? static_cast<float>(a->alpha_scale) : stack.coef(*a);
     if (!std::isfinite(p.coef)) fail("coefficient strength * alpha / rank of '" + a->source + "' is not finite");
-    if (p.coef == 0.0f) continue;  // strength 0: the weight stays bit-identical
+    if (p.dora) {
+      // A DoRA adapter moves the decomposed row toward the base by the strength: at 0 the row keeps its bits, whatever
+      // its alpha (the magnitude still scales nothing).
+      p.strength = stack.strength(a->lora);
+      if (p.strength == 0.0f) continue;
+    } else if (p.coef == 0.0f) {
+      continue;  // strength 0: the weight stays bit-identical
+    }
     switch (a->kind) {
       case AdapterKind::kLowRank: p.down = stack.read(a->parts[0]); break;
       case AdapterKind::kLoHa:
@@ -89,7 +105,8 @@ std::vector<Prepared> prepare(const LoraStack& stack, std::string_view module, b
   return out;
 }
 
-// w [rows, k] (target rows row0..row0+rows) += coef * delta for one prepared adapter.
+// w [rows, k] (target rows row0..row0+rows) += coef * delta for one prepared adapter; a DoRA adapter decomposes each
+// row instead (the kLowRank case below).
 void apply(const LoraStack& stack, const Prepared& p, std::int64_t row0, std::int64_t rows, float* w, float* bias) {
   const Adapter& a = *p.a;
   const std::int64_t k = a.k, sr0 = a.row0 + row0;  // rows of the stored delta
@@ -97,8 +114,37 @@ void apply(const LoraStack& stack, const Prepared& p, std::int64_t row0, std::in
     case AdapterKind::kLowRank: {
       const std::vector<float> up = stack.read(a.parts[1], sr0, rows);
       std::vector<double> acc(static_cast<std::size_t>(k));
+      if (!p.dora) {
+        for (std::int64_t i = 0; i < rows; ++i) {
+          quant::lora_merge_row(w + i * k, k, up.data() + i * a.rank, p.down.data(), a.rank, p.coef, acc.data());
+        }
+        break;
+      }
+      // DoRA: e = W + (alpha / rank) B A (the delta's arithmetic as above), then the row's magnitude over its norm
+      // scales e, and the base row moves toward it by the strength. Every operation is rounded on its own, and
+      // strength 1 writes the decomposed row as it is (ComfyUI's weight_decompose).
+      const std::vector<float> mag = stack.read(*a.dora, sr0, rows);
+      std::vector<float> e(static_cast<std::size_t>(k));
       for (std::int64_t i = 0; i < rows; ++i) {
-        quant::lora_merge_row(w + i * k, k, up.data() + i * a.rank, p.down.data(), a.rank, p.coef, acc.data());
+        float* const row = w + i * k;
+        std::fill(acc.begin(), acc.end(), 0.0);
+        for (std::int64_t r = 0; r < a.rank; ++r) {
+          const double u = up[static_cast<std::size_t>(i * a.rank + r)];
+          const float* d = p.down.data() + r * k;
+          for (std::int64_t c = 0; c < k; ++c) acc[static_cast<std::size_t>(c)] += u * static_cast<double>(d[c]);
+        }
+        for (std::int64_t c = 0; c < k; ++c) {
+          e[static_cast<std::size_t>(c)] = row[c] + p.coef * static_cast<float>(acc[static_cast<std::size_t>(c)]);
+        }
+        const float s = dora_row_scale(e.data(), k, mag[static_cast<std::size_t>(i)]);
+        if (p.strength == 1.0f) {
+          for (std::int64_t c = 0; c < k; ++c) row[c] = s * e[static_cast<std::size_t>(c)];
+        } else {
+          for (std::int64_t c = 0; c < k; ++c) {
+            const float scaled = s * e[static_cast<std::size_t>(c)];
+            row[c] = row[c] + p.strength * (scaled - row[c]);
+          }
+        }
       }
       break;
     }
@@ -148,6 +194,17 @@ const TargetModule& target(const LoraStack& stack, std::string_view module, std:
 }
 
 }  // namespace
+
+float dora_row_scale(const float* row, std::int64_t k, float magnitude) {
+  if (row == nullptr || k <= 0) fail("DoRA row scale: empty row");
+  if (!std::isfinite(magnitude)) fail("DoRA magnitude is not finite");
+  const double norm2 = quant::dora_row_norm_sq(row, k);
+  // An all-zero row (a broken adapter, or a module whose weights were dropped) has no direction to keep: its
+  // magnitude would be applied to a zero vector and the row would silently vanish.
+  if (!(norm2 > 0.0) || !std::isfinite(norm2)) fail("DoRA row norm is zero or not finite");
+  const float norm = static_cast<float>(std::sqrt(norm2));
+  return magnitude / norm;
+}
 
 int add_merged_rows(const LoraStack& stack, std::string_view module, std::int64_t row0, std::int64_t rows, float* w,
                     float* bias, bool include_side_branch) {

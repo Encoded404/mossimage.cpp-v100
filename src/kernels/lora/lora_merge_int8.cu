@@ -11,7 +11,10 @@
 namespace mi::kernels::lora {
 namespace {
 
+// Also the row norm's tiling (quant::kDoraNormThreads, models/lora kDoraNormThreads): a DoRA merge's partial sums are
+// one per thread, so this count is part of the arithmetic.
 constexpr int kThreads = 256;
+static_assert(kThreads == 256, "the DoRA row norm is tiled by quant::kDoraNormThreads (256)");
 constexpr int kGroup = kMergeConvRotGroup;
 constexpr int kGroupWords = kGroup / 32;
 constexpr float kInvSqrtGroup = 0.0625f;  // 1 / sqrt(256), exact
@@ -58,10 +61,15 @@ __device__ __forceinline__ float rotate_group(const float* __restrict__ in,
   return acc;
 }
 
+// kDora: the adapters may carry DoRA magnitudes (kernels/lora/lora_merge.h), whose scale needs the row's whole width and
+// norm: the row is already in shared memory in the original basis, so the decomposition is local. The plain variant
+// passes no DoRA arrays and reduces to the additive merge.
+template <bool kDora>
 __global__ __launch_bounds__(kThreads) void merge_requantize_int8_kernel(
-    std::int8_t* __restrict__ q, float* __restrict__ scale, int n, int k, const float* __restrict__ up,
+    std::int8_t* __restrict__ q, float* __restrict__ scale, int row0, int n, int k, const float* __restrict__ up,
     std::int64_t ldu, const float* __restrict__ down, std::int64_t ldd, const int* __restrict__ bounds,
-    const float* __restrict__ coef, int adapters, int* __restrict__ bad) {
+    const float* __restrict__ coef, const int* __restrict__ dora, const float* __restrict__ strength,
+    const float* __restrict__ mag, const int* __restrict__ mag_offset, int adapters, int* __restrict__ bad) {
   extern __shared__ float smem[];
   __shared__ float smax[kThreads];
   float* const w = smem;        // the row in the original basis [k]
@@ -85,20 +93,87 @@ __global__ __launch_bounds__(kThreads) void merge_requantize_int8_kernel(
   }
 
   // The adapters' rank sums in the original basis, per output column.
-  for (int c = j; c < k; c += kThreads) {
-    float v = w[c];
+  if constexpr (!kDora) {
+    for (int c = j; c < k; c += kThreads) {
+      float v = w[c];
+      for (int a = 0; a < adapters; ++a) {
+        const int begin = bounds[a], end = bounds[a + 1];
+        double acc = 0.0;
+        for (int r = begin; r < end; ++r) {
+          const double u = static_cast<double>(up[static_cast<std::int64_t>(row) * ldu + r]);
+          const double d = static_cast<double>(down[static_cast<std::int64_t>(r) * ldd + c]);
+          acc = __fma_rn(u, d, acc);  // the product of two fp32 values is exact in fp64
+        }
+        v = __fadd_rn(v, __fmul_rn(coef[a], __double2float_rn(acc)));
+      }
+      if (!isfinite(v)) atomicExch(bad, 1);
+      w[c] = v;
+    }
+  } else {
+    // The row norm's partial sums, one per thread (the host's kDoraNormThreads tiling). Declared here so the additive
+    // instantiation keeps the shared memory the plain kernel had (kMergeConvRotMaxK bounds k by it).
+    __shared__ double snorm[kThreads];
+    __shared__ double snorm_total;
+    const int chunk = (k + kThreads - 1) / kThreads;
     for (int a = 0; a < adapters; ++a) {
       const int begin = bounds[a], end = bounds[a + 1];
-      double acc = 0.0;
-      for (int r = begin; r < end; ++r) {
-        const double u = static_cast<double>(up[static_cast<std::int64_t>(row) * ldu + r]);
-        const double d = static_cast<double>(down[static_cast<std::int64_t>(r) * ldd + c]);
-        acc = __fma_rn(u, d, acc);  // the product of two fp32 values is exact in fp64
+      if (dora[a] == 0) {
+        for (int c = j; c < k; c += kThreads) {
+          double acc = 0.0;
+          for (int r = begin; r < end; ++r) {
+            const double u = static_cast<double>(up[static_cast<std::int64_t>(row) * ldu + r]);
+            const double d = static_cast<double>(down[static_cast<std::int64_t>(r) * ldd + c]);
+            acc = __fma_rn(u, d, acc);
+          }
+          w[c] = __fadd_rn(w[c], __fmul_rn(coef[a], __double2float_rn(acc)));
+        }
+        continue;
       }
-      v = __fadd_rn(v, __fmul_rn(coef[a], __double2float_rn(acc)));
+      // DoRA: e = W + (alpha / rank) B A, in the original basis, into the rotation scratch (free until the quantize
+      // phase); then the row's squared norm in the host merge's tiling and order, then the decomposed row moved toward
+      // the base by the strength (strength 1 writes the decomposed row as it is).
+      for (int c = j; c < k; c += kThreads) {
+        double acc = 0.0;
+        for (int r = begin; r < end; ++r) {
+          const double u = static_cast<double>(up[static_cast<std::int64_t>(row) * ldu + r]);
+          const double d = static_cast<double>(down[static_cast<std::int64_t>(r) * ldd + c]);
+          acc = __fma_rn(u, d, acc);
+        }
+        rot[c] = __fadd_rn(w[c], __fmul_rn(coef[a], __double2float_rn(acc)));
+      }
+      __syncthreads();
+      double part = 0.0;
+      for (int i = 0; i < chunk; ++i) {
+        const int c = j * chunk + i;
+        if (c < k) {
+          const double x = static_cast<double>(rot[c]);
+          part += x * x;
+        }
+      }
+      snorm[j] = part;
+      __syncthreads();
+      if (j == 0) {
+        double total = 0.0;
+        for (int t = 0; t < kThreads; ++t) total += snorm[t];
+        snorm_total = total;
+      }
+      __syncthreads();
+      const double norm2 = snorm_total;
+      // The verdict is the same in every thread (it reads the row's reduced norm): the loop leaves together, since no
+      // thread may exit while others still meet the barrier below. The host merge throws for such a row; the weight
+      // stays as it was and the caller discards it.
+      if (!(norm2 > 0.0) || !isfinite(norm2)) {
+        atomicExch(bad, 1);
+        break;
+      }
+      const float s = __fdiv_rn(mag[mag_offset[a] + row0 + row], __double2float_rn(sqrt(norm2)));
+      const float st = strength[a];
+      for (int c = j; c < k; c += kThreads) {
+        const float e = rot[c];
+        w[c] = st == 1.0f ? __fmul_rn(s, e) : __fadd_rn(w[c], __fmul_rn(st, __fsub_rn(__fmul_rn(s, e), w[c])));
+      }
+      __syncthreads();
     }
-    if (!isfinite(v)) atomicExch(bad, 1);
-    w[c] = v;
   }
   __syncthreads();  // every w[c] is written before the rotation reads across the row
 
@@ -148,12 +223,40 @@ void merge_requantize_int8_convrot256(std::int8_t* q, float* scale, std::int64_t
   }
   if (n == 0 || k == 0) return;
   if (smem > 48 * 1024) {
-    MI_CUDA_CHECK(cudaFuncSetAttribute(merge_requantize_int8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    MI_CUDA_CHECK(cudaFuncSetAttribute(merge_requantize_int8_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        static_cast<int>(smem)));
   }
   merge_requantize_int8_init(stream);
-  merge_requantize_int8_kernel<<<static_cast<unsigned>(n), kThreads, smem, stream>>>(
-      q, scale, static_cast<int>(n), static_cast<int>(k), up, ldu, down, ldd, bounds, coef, adapters, bad);
+  merge_requantize_int8_kernel<false><<<static_cast<unsigned>(n), kThreads, smem, stream>>>(
+      q, scale, 0, static_cast<int>(n), static_cast<int>(k), up, ldu, down, ldd, bounds, coef, nullptr, nullptr, nullptr,
+      nullptr, adapters, bad);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+void merge_requantize_int8_dora_convrot256(std::int8_t* q, float* scale, int row0, std::int64_t n, std::int64_t k,
+                                           const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
+                                           const int* bounds, const float* coef, const int* dora,
+                                           const float* strength, const float* mag, const int* mag_offset,
+                                           int adapters, int* bad, cudaStream_t stream) {
+  constexpr std::int64_t kMaxIndex = 0x7FFFFFFF;
+  const std::size_t smem = static_cast<std::size_t>(k) * 2 * sizeof(float);
+  if (q == nullptr || scale == nullptr || up == nullptr || down == nullptr || bounds == nullptr || coef == nullptr ||
+      dora == nullptr || strength == nullptr || mag == nullptr || mag_offset == nullptr || bad == nullptr || n < 0 ||
+      k <= 0 || k % kGroup != 0 || adapters < 0 || ldu <= 0 || ldd < k || row0 < 0 || n > kMaxIndex || k > kMaxIndex ||
+      k > kMergeConvRotMaxK || smem + sizeof(float) * kThreads + sizeof(double) * (kThreads + 1) > 96 * 1024) {
+    throw std::invalid_argument("mi::kernels::lora::merge_requantize_int8_dora_convrot256: bad arguments (n " +
+                                std::to_string(n) + ", k " + std::to_string(k) + ", ldu " + std::to_string(ldu) +
+                                ", ldd " + std::to_string(ldd) + ", adapters " + std::to_string(adapters) + ")");
+  }
+  if (n == 0 || k == 0) return;
+  if (smem > 48 * 1024) {
+    MI_CUDA_CHECK(cudaFuncSetAttribute(merge_requantize_int8_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(smem)));
+  }
+  merge_requantize_int8_init(stream);
+  merge_requantize_int8_kernel<true><<<static_cast<unsigned>(n), kThreads, smem, stream>>>(
+      q, scale, row0, static_cast<int>(n), static_cast<int>(k), up, ldu, down, ldd, bounds, coef, dora, strength, mag,
+      mag_offset, adapters, bad);
   MI_CUDA_CHECK_LAUNCH();
 }
 

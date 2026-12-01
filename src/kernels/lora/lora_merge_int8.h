@@ -12,7 +12,8 @@ namespace mi::kernels::lora {
 // The ConvRot group this kernel takes. Real MOSS files use 256; other valid groups stay on the host merge.
 inline constexpr int kMergeConvRotGroup = 256;
 // Largest k whose original-basis and rotated rows fit in shared memory (2 * k * 4 bytes plus the reduction tile,
-// within the 96 KiB opt-in limit every supported compute capability has).
+// within the 96 KiB opt-in limit every supported compute capability has; the DoRA variant adds its row norm's partial
+// sums, which the limit above leaves room for at this k).
 inline constexpr std::int64_t kMergeConvRotMaxK = 11800;
 
 // q [n, k] and scale [n] of `group == 256`, in place, per row (q and scale are the first rows of the chunk):
@@ -26,6 +27,19 @@ inline constexpr std::int64_t kMergeConvRotMaxK = 11800;
 void merge_requantize_int8_convrot256(std::int8_t* q, float* scale, std::int64_t n, std::int64_t k, const float* up,
                                       std::int64_t ldu, const float* down, std::int64_t ldd, const int* bounds,
                                       const float* coef, int adapters, int* bad, cudaStream_t stream);
+
+// The same, with DoRA adapters (kernels/lora/lora_merge.h's merge_dora_bf16 rule, on the dequantized row): the row is
+// already in shared memory in the original basis, so per row i and adapter a, in order,
+//   additive (dora[a] == 0): w = w + coef[a] * f32(acc);
+//   DoRA:                    e = w + coef[a] * f32(acc);  s = mag[mag_offset[a] + row0 + i] / f32(sqrt(||e||²));
+//                            w = strength[a] == 1 ? f32(s * e) : w + strength[a] * (f32(s * e) - w)
+// with the norm summed in the host merge's order (kThreads is its kDoraNormThreads). Then the row is rotated and
+// requantized as in the plain kernel. A zero or non-finite row norm sets *bad and leaves the row unwritten.
+void merge_requantize_int8_dora_convrot256(std::int8_t* q, float* scale, int row0, std::int64_t n, std::int64_t k,
+                                           const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
+                                           const int* bounds, const float* coef, const int* dora,
+                                           const float* strength, const float* mag, const int* mag_offset,
+                                           int adapters, int* bad, cudaStream_t stream);
 
 // Fills the process-wide sign table this kernel reads (one launch of 256 threads). The merge calls it itself; exposed
 // only so a caller can warm it outside a capture.

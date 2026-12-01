@@ -482,6 +482,23 @@ TEST(CApiInspect, Nvfp4Dit) {
   EXPECT_EQ(note.find("MiB"), std::string::npos) << note;
 }
 
+// A DoRA file: its own adapter type, a note saying how it applies, and the same rank/adapters as the plain one.
+TEST(CApiInspect, Dora) {
+  mi::testing::TempDir dir("inspect_dora");
+  std::vector<T> t = lora_tensors();
+  t.push_back({"transformer.layers.0.proj.q.dora_scale", DType::kBF16, {3072, 1}});
+  write_file(dir.path() / "dora.safetensors", t);
+  const Report rep(dir.path() / "dora.safetensors");
+  EXPECT_EQ(rep.info.kind, MI_FILE_KIND_LORA);
+  EXPECT_EQ(rep.info.loadable, 1);
+  EXPECT_EQ(rep.info.lora_rank, 4);
+  EXPECT_EQ(rep.info.lora_adapters, 1);
+  EXPECT_EQ(rep.info.lora_unknown_keys, 0);
+  EXPECT_EQ(rep.text(MI_FILE_TEXT_ADAPTER_TYPES), "dora");
+  EXPECT_NE(rep.text(MI_FILE_TEXT_NOTE).find("merged into the DiT at load"), std::string::npos)
+      << rep.text(MI_FILE_TEXT_NOTE);
+}
+
 TEST(CApiInspect, Lora) {
   mi::testing::TempDir dir("inspect_lora");
   std::vector<T> t = lora_tensors();
