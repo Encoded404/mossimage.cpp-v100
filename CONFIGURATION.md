@@ -1,0 +1,113 @@
+# Configuration (this fork)
+
+The engine's normal configuration is the C API, the CLI and the per-run options described in
+[docs/integration.md](docs/integration.md), [docs/c-api.md](docs/c-api.md) and
+[docs/server-protocol.md](docs/server-protocol.md). This page covers what this fork adds on top: the Volta and Turing
+builds, the INT8 ConvRot LoRA merge and the environment knobs around them.
+
+The order is API/CLI argument, then environment variable, then the compiled default. Every knob on this page is
+read once per process into a function-local static or a one-time parse, so an A/B comparison needs two processes;
+a bench that sweeps a value must launch one process per value. The two LoRA knobs are strict: a malformed or
+out-of-range value throws `mi::lora::LoraError` on first read. The kernel and benchmark knobs are
+lenient, the convention of `MI_QUANT_PERF_WINDOW_MS`: a malformed value is ignored and the shipped behaviour
+stays.
+
+## LoRA merge and re-merge
+
+These apply to INT8 ConvRot block GEMMs, host and device alike. bf16, non-ConvRot and DoRA modules take the
+requantizing merge and ignore the scheme's integer paths; the host and device
+paths both implement the integer schemes.
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `MI_LORA_MERGE_RANGE` | `(0, 127]` | `125` | The requantizing merge's `absmax/L`. 127 is the *file* grid and what the converter writes; the merge's default is 125, which coarsens the step by 127/125 = 1.6 % and moves the values already on the 127 grid off the new one, which dithers the rounded delta. Measured on a V100 (layer 20, amionstyle, six modules): mean realized strength 0.735 -> 0.995 and mean weight error 0.729 % -> 0.878 % of ‖W+Δ‖; 120 adds error without strength. |
+| `MI_LORA_REMERGE` | `pristine`, `total`, `delta`, `delta-dither` | `pristine` | How a re-merge writes the rows. `pristine`: restore the base and requantize at `MI_LORA_MERGE_RANGE` (the accurate path). `total`: restore the base and add the total delta's integer steps on the base scale (one rotation, no scale write). `delta`: add new-minus-old integer steps to the rows as they are, with no pristine read. `delta-dither`: the same with the fixed counter dither. |
+
+`total` is a 127 grid path. It needs the base to be exactly the file's `q*s`, which is true only at 127; at 125 the
+result comes from re-estimating the scale over `W+Δ`, so there is no 125 base to add to. It is taken only when
+`MI_LORA_MERGE_RANGE=127`; with the 125 default it falls back to `pristine`, and the bench prints
+`skipped=127-only`. At 127 it matches `pristine`'s quality (mean α 0.717 vs 0.735, mean err 0.00720 vs 0.00729)
+at 2.1 to 3.5 times the kernel speed (q 3.6 ms vs 7.5 ms, ffn_down 8.8 ms vs 30.2 ms on the V100).
+
+`delta` assumes the rows already hold the old delta. At 127 they do not: the merge's deadband means a row at
+strength 1.0 holds only 0.27 to 0.93 of its delta, so subtracting the requested old delta overshoots. A 1.0 -> 0.5
+change reads α 0.03 to 0.28 with `delta` and −0.23 on a small module with `delta-dither`; both are wrong. At 125
+the base holds 0.99, and `delta-dither` is linear (α 0.496 on every module measured), while plain `delta` is still
+biased (0.33 to 0.76) by the joint rounding. Use `delta-dither` with 125 when the pristine restore is the cost you
+are avoiding; it costs about +0.004 weight error and 1.5 times `total`'s kernel.
+
+With `MI_LORA_MERGE_RANGE=127` and `MI_LORA_REMERGE=pristine` the load and re-merge bits are the pre-change path
+exactly. With neither set, the default is 125 and `pristine`, which is deliberately not bit-identical to the old
+127 default.
+
+The bench is `LoraBlock.MergeSchemeBench` in `tests/unit/test_lora_block.cpp`: the real INT8 ConvRot block
+(layer 20) and the real adapter, through the engine's device merge, one `[lora-bench]` line per module with ms,
+GB/s of the q plane, error against the exact `W + strength*Δ`, realized strength and the fraction of changed int8
+values. `MI_LORA_BENCH=1` runs it; `MI_LORA_BENCH_MODEL` names the INT8 DiT (unset: the test fixture's
+`/workspace/Models/...`), and `MI_LORA_BENCH_LORA` names a real adapter (unset: the block's synthetic pair). The
+wrappers are [tools/bench-lora-merge-quant.sh](tools/bench-lora-merge-quant.sh) and
+[tools/bench-lora-remerge.sh](tools/bench-lora-remerge.sh).
+
+## Volta and Turing builds
+
+These are CMake options, not environment variables: passing them is the usual
+`cmake -DMOSSINFER_SM70=ON ...`. The `linux-cuda12-sm70` preset sets the Volta pair; the
+`windows-msvc-cuda13-sm75` preset sets the Turing one. Volta needs CUDA 12.x, because CUDA 13 removed Volta
+compilation and library support.
+
+| Option | Default | Effect |
+|---|---|---|
+| `MOSSINFER_SM70` | `OFF` | Build the sm_70 kernels and accept compute capability 7.0 (Tesla V100). |
+| `MOSSINFER_SM70_WIDE` | `ON` with `MOSSINFER_SM70` | Also build the 16-warp Volta INT8 GEMM variant; needs `MOSSINFER_SM70`. |
+| `MOSSINFER_SM75` | `OFF` | Build the sm_75 (Turing) kernels and accept compute capability 7.5. |
+| `MOSSINFER_WERROR` | `ON` | Warnings as errors. |
+| `MOSSINFER_ASAN` | `OFF` | AddressSanitizer on the host code. |
+| `MOSSINFER_TESTS` | `ON` | Build the unit tests. |
+| `MOSSINFER_BUILD_API` | `ON` | Build the C API, `libmossinfer` and `moss-server`. |
+
+See [docs/sm70.md](docs/sm70.md) and [docs/sm75.md](docs/sm75.md) for what runs on each and the measured
+performance.
+
+## Volta kernel selection
+
+Ten `MI_SM70_*` variables re-select what the Volta kernels launch without a rebuild:
+`MI_QUANT_EPILOGUE_ROUNDING`, `MI_SM70_INT8_BAND`, `MI_SM70_INT8_TILE`, `MI_SM70_INT8_WARPS`,
+`MI_SM70_INT8_L2_PREFETCH`, `MI_SM70_ATTN_TE_ROWS`, `MI_SM70_ATTN_DIT_ROWS`, `MI_SM70_ATTN_DIT_SPLITD`,
+`MI_SM70_ATTN_DIT_PIPE` and `MI_SM70_ATTN_L2_PREFETCH`. Unset keeps the shipped choice, a malformed value is
+ignored, and each is read once per process. The table of shipped values and measured alternatives is in
+[docs/sm70.md#benchmark-knobs](docs/sm70.md#benchmark-knobs); they reorder CTAs or pick a kernel variant and do not
+change a result.
+
+## Benchmark and test harness
+
+These are read by `tests/unit` and `tools/`, not by the product path. They are listed because the benches on this
+page use them; the remaining `MOSS_*` and `MOSSINFER_*` variables (vision inputs, VAE dumps, quant-runtime
+references, TE and DiT fixtures) are likewise test fixtures and live with the test that reads them.
+
+| Variable | Effect |
+|---|---|
+| `MI_RUN_PERF` | `1` runs the perf tests; unset skips them. |
+| `MI_QUANT_PERF_WINDOW_MS` | Measurement window of the quant bench. |
+| `MI_QUANT_SUSTAINED_SECONDS` | Sustained seconds per precision, default 2. |
+| `MI_QUANT_BF16_STEP_MS` | The bf16 step the projected step-ms column uses, default 1380 ms. |
+| `MI_QUANT4_BLOCKS` | Blocks the INT4 bench measures, default `1,21,41`. |
+| `MI_QUANT4_SITES` | Sites the INT4 bench measures, default all (for example `qkv,down`). |
+| `MI_QUANT4_GPTQ` | Unset: no GPTQ; `1`: GPTQ at K <= 4096; `all`: also the K = 8192 ffn_down. |
+| `MI_NVFP4_PERF_M` | M rows for the NVFP4 bench. |
+| `MI_NVFP4_PERF_SITES` | Sites for the NVFP4 bench, default all. |
+| `MI_NVFP4_PERF_WINDOW_MS` | Measurement window of the NVFP4 bench. |
+| `MI_LORA_BENCH` | `1` runs `LoraBlock.MergeSchemeBench`; unset skips it. |
+| `MI_LORA_BENCH_MODEL` | The INT8 ConvRot DiT the LoRA bench merges; unset uses the test fixture path. |
+| `MI_LORA_BENCH_LORA` | A real adapter for the LoRA bench; unset uses the block's synthetic pair. |
+| `MI_LORA_DORA_FILE` | The DoRA adapter the DoRA tests load. |
+
+[tools/bench-sm70.sh](tools/bench-sm70.sh) drives the Volta kernel and quant benches; the two LoRA benches are
+the scripts named in the LoRA section.
+
+## What is not environment configuration
+
+The quality tier, the stored format, the attention kernel, LoRA strength and placement, the steps and the rest of
+a run are API or CLI arguments, not environment variables; see [docs/integration.md](docs/integration.md) and
+[docs/c-api.md](docs/c-api.md). The two LoRA merge knobs are the exception: there is no API field for them, so they
+are set in the environment before the stack loads, and a strength change takes effect through the normal
+`remerge_lora` path with whatever they hold.

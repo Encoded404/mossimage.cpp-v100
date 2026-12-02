@@ -28,6 +28,7 @@ Lowest VRAM against normal use at 1024×1024. `min_memory` streams the DiT and c
 ![Step time against peak GPU memory at 1024×1024 in low-VRAM and normal modes for owoinfer and official PyTorch](assets/comparison_1024x1024_low_vram.png)
 
 - [docs/integration.md](docs/integration.md): building the engine into an application. Start here.
+- [CONFIGURATION.md](CONFIGURATION.md): this fork's runtime and build-time knobs: the LoRA merge range and re-merge schemes, the 7.x builds, and the benchmark hooks.
 - [docs/sm70.md](docs/sm70.md): Volta (Tesla V100) support: CUDA 12 build, exact INT8 accumulation, validation and performance.
 - [PERFORMANCE-V100.md](PERFORMANCE-V100.md): what each V100 speed change was worth, measured on one Tesla V100-PCIE-32GB, including what did not work and how large the measurement error is.
 - [docs/sm75.md](docs/sm75.md): Turing (compute capability 7.5) support: build and package, what runs, measured speed on an RTX 2080 Ti, limitations.
