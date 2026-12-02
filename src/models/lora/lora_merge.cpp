@@ -2,10 +2,12 @@
 // (cmake/modules/lora.cmake): every fp32 op is rounded on its own, as the converter's merge.
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "models/lora/lora.h"
+#include "models/lora/lora_dither.h"
 #include "weights/quant/quant_codec.h"
 #include "weights/quant/quant_convert.h"
 
@@ -17,6 +19,18 @@ namespace {
 
 // Rows per merge step of one thread (bounds the fp32 scratch: rows * k floats).
 constexpr std::int64_t kRowBlock = 128;
+constexpr std::int64_t kDeltaRowBlock = 32;
+
+float env_positive_float(const char* name, float fallback) {
+  const char* const v = std::getenv(name);
+  if (v == nullptr || *v == '\0') return fallback;
+  char* end = nullptr;
+  const double d = std::strtod(v, &end);
+  if (end == v || *end != '\0' || !std::isfinite(d) || !(d > 0.0)) {
+    throw LoraError("mi::lora: " + std::string(name) + " must be a positive number, got '" + v + "'");
+  }
+  return static_cast<float>(d);
+}
 
 // The row-independent factors of one adapter, read once.
 struct Prepared {
@@ -206,6 +220,70 @@ float dora_row_scale(const float* row, std::int64_t k, float magnitude) {
   return magnitude / norm;
 }
 
+const char* merge_scheme_name(MergeScheme s) {
+  switch (s) {
+    case MergeScheme::kPristine: return "pristine";
+    case MergeScheme::kTotal: return "total";
+    case MergeScheme::kDelta: return "delta";
+    case MergeScheme::kDeltaDither: return "delta-dither";
+  }
+  return "pristine";
+}
+
+MergeScheme merge_scheme() {
+  static const MergeScheme scheme = [] {
+    const char* const v = std::getenv("MI_LORA_REMERGE");
+    if (v == nullptr || *v == '\0' || std::string(v) == "pristine") return MergeScheme::kPristine;
+    if (std::string(v) == "total") return MergeScheme::kTotal;
+    if (std::string(v) == "delta") return MergeScheme::kDelta;
+    if (std::string(v) == "delta-dither") return MergeScheme::kDeltaDither;
+    throw LoraError("mi::lora: MI_LORA_REMERGE must be pristine, total, delta or delta-dither, got '" + std::string(v) + "'");
+  }();
+  return scheme;
+}
+
+float merge_quant_range() {
+  static const float range = [] {
+    const float r = env_positive_float("MI_LORA_MERGE_RANGE", 127.0f);
+    if (r > 127.0f) throw LoraError("mi::lora: MI_LORA_MERGE_RANGE must be at most 127 (the INT8 grid)");
+    return r;
+  }();
+  return range;
+}
+
+namespace {
+
+// Every adapter the integer-step re-merges can take: additive low rank without a bias delta (the same subset the
+// device merge takes; DoRA is non-linear in the strength and stays on the requantizing path).
+void check_integer_merge(const LoraStack& stack, std::string_view module) {
+  for (const Adapter* a : stack.adapters_of(module)) {
+    if (a->side_branch) continue;
+    if (a->dora.has_value() || a->bias_diff || a->kind != AdapterKind::kLowRank) {
+      fail("'" + std::string(module) + "' has an adapter the integer re-merge does not take (DoRA, a bias delta, or not low rank)");
+    }
+  }
+}
+
+// buf [rows, k] += sum over the additive low-rank adapters of strengths[a->lora] * (alpha / rank) * B A, in stack
+// order, each element with quant::lora_merge_row's fp64 sum (the host merge's arithmetic).
+void add_low_rank_delta(const LoraStack& stack, std::string_view module, std::int64_t row0, std::int64_t rows,
+                        const float* strengths, float* buf) {
+  std::vector<double> acc;
+  for (const Adapter* a : stack.adapters_of(module)) {
+    if (a->side_branch || a->dora.has_value() || a->kind != AdapterKind::kLowRank || a->bias_diff) continue;
+    const float coef = strengths[a->lora] * static_cast<float>(a->alpha_scale);
+    if (coef == 0.0f) continue;
+    const std::vector<float> up = stack.read(a->parts[1], a->row0 + row0, rows);
+    const std::vector<float> down = stack.read(a->parts[0]);
+    acc.assign(static_cast<std::size_t>(a->k), 0.0);
+    for (std::int64_t i = 0; i < rows; ++i) {
+      quant::lora_merge_row(buf + i * a->k, a->k, up.data() + i * a->rank, down.data(), a->rank, coef, acc.data());
+    }
+  }
+}
+
+}  // namespace
+
 int add_merged_rows(const LoraStack& stack, std::string_view module, std::int64_t row0, std::int64_t rows, float* w,
                     float* bias, bool include_side_branch) {
   const TargetModule* t = stack.model().find(module);
@@ -271,15 +349,126 @@ int merge_requantize_int8(const LoraStack& stack, std::string_view module, std::
       for (const Prepared& p : ps) apply(stack, p, r0, rows, buf.data(), nullptr);
       bool ok = true;
       if (group != 0) {
-        ok = quant::quantize_convrot_rows(buf.data(), rows, k, group, q + r0 * k, scale + r0);
+        ok = quant::quantize_convrot_rows(buf.data(), rows, k, group, q + r0 * k, scale + r0, merge_quant_range());
       } else {
         for (std::int64_t i = 0; i < rows * k && ok; ++i) ok = std::isfinite(buf[static_cast<std::size_t>(i)]);
-        if (ok) quant::quantize_rows_int8(buf.data(), rows, k, q + r0 * k, scale + r0);
+        if (ok) quant::quantize_rows_int8(buf.data(), rows, k, q + r0 * k, scale + r0, merge_quant_range());
       }
       if (!ok) fail("merged weight of '" + std::string(module) + "' is not finite");
     }
   });
   return static_cast<int>(ps.size());
+}
+
+bool integer_merge_supported(const LoraStack& stack, std::string_view module) {
+  for (const Adapter* a : stack.adapters_of(module)) {
+    if (a->side_branch) continue;
+    if (a->dora.has_value() || a->bias_diff || a->kind != AdapterKind::kLowRank) return false;
+  }
+  return true;
+}
+
+int merge_total_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
+                     std::int64_t n, std::int64_t k, int group, int threads) {
+  target(stack, module, n, k);
+  if (group != 0 && (!quant::valid_convrot_group(group) || k % group != 0)) {
+    fail("invalid ConvRot group " + std::to_string(group) + " for '" + std::string(module) + "'");
+  }
+  check_integer_merge(stack, module);
+  std::vector<float> strengths(static_cast<std::size_t>(stack.files()));
+  for (int i = 0; i < stack.files(); ++i) strengths[static_cast<std::size_t>(i)] = stack.strength(i);
+  int adapters = 0;
+  for (const Adapter* a : stack.adapters_of(module)) {
+    if (!a->side_branch && !a->dora.has_value() && a->kind == AdapterKind::kLowRank && !a->bias_diff &&
+        strengths[static_cast<std::size_t>(a->lora)] * static_cast<float>(a->alpha_scale) != 0.0f) {
+      ++adapters;
+    }
+  }
+  if (adapters == 0) return 0;
+  quant::parallel_for(n, threads, [&](std::int64_t begin, std::int64_t end) {
+    std::vector<float> buf(static_cast<std::size_t>(kDeltaRowBlock * k));
+    std::vector<float> rot(group != 0 ? static_cast<std::size_t>(kDeltaRowBlock * k) : 0);
+    for (std::int64_t r0 = begin; r0 < end; r0 += kDeltaRowBlock) {
+      const std::int64_t rows = std::min(kDeltaRowBlock, end - r0);
+      std::fill(buf.begin(), buf.begin() + rows * k, 0.0f);
+      add_low_rank_delta(stack, module, r0, rows, strengths.data(), buf.data());
+      const float* src = buf.data();
+      if (group != 0) {
+        quant::convrot_rows(buf.data(), rows, k, group, rot.data());
+        src = rot.data();
+      }
+      for (std::int64_t i = 0; i < rows; ++i) {
+        const float s = scale[r0 + i];
+        if (!(std::isfinite(s) && s > 0.0f)) fail("'" + std::string(module) + "' has an invalid scale");
+        for (std::int64_t c = 0; c < k; ++c) {
+          const std::int64_t at = (r0 + i) * k + c;
+          const int step = static_cast<int>(std::nearbyint(src[i * k + c] / s));
+          const int v = std::clamp(static_cast<int>(q[at]) + step, -128, 127);
+          q[at] = static_cast<std::int8_t>(v);
+        }
+      }
+    }
+  });
+  return adapters;
+}
+
+int merge_delta_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
+                     std::int64_t n, std::int64_t k, int group, std::span<const float> old_strengths, bool dither,
+                     int threads) {
+  target(stack, module, n, k);
+  if (group != 0 && (!quant::valid_convrot_group(group) || k % group != 0)) {
+    fail("invalid ConvRot group " + std::to_string(group) + " for '" + std::string(module) + "'");
+  }
+  if (old_strengths.size() != static_cast<std::size_t>(stack.files())) {
+    fail("merge_delta_int8: expected " + std::to_string(stack.files()) + " old strengths, got " +
+         std::to_string(old_strengths.size()));
+  }
+  check_integer_merge(stack, module);
+  std::vector<float> cur(static_cast<std::size_t>(stack.files()));
+  for (int i = 0; i < stack.files(); ++i) cur[static_cast<std::size_t>(i)] = stack.strength(i);
+  int adapters = 0;
+  for (const Adapter* a : stack.adapters_of(module)) {
+    if (a->side_branch || a->dora.has_value() || a->kind != AdapterKind::kLowRank || a->bias_diff) continue;
+    const float alpha = static_cast<float>(a->alpha_scale);
+    if (cur[static_cast<std::size_t>(a->lora)] * alpha != 0.0f ||
+        old_strengths[static_cast<std::size_t>(a->lora)] * alpha != 0.0f) {
+      ++adapters;
+    }
+  }
+  if (adapters == 0) return 0;
+  quant::parallel_for(n, threads, [&](std::int64_t begin, std::int64_t end) {
+    std::vector<float> bn(static_cast<std::size_t>(kDeltaRowBlock * k)), bo(static_cast<std::size_t>(kDeltaRowBlock * k));
+    std::vector<float> rn(group != 0 ? static_cast<std::size_t>(kDeltaRowBlock * k) : 0);
+    std::vector<float> ro(group != 0 ? static_cast<std::size_t>(kDeltaRowBlock * k) : 0);
+    for (std::int64_t r0 = begin; r0 < end; r0 += kDeltaRowBlock) {
+      const std::int64_t rows = std::min(kDeltaRowBlock, end - r0);
+      std::fill(bn.begin(), bn.begin() + rows * k, 0.0f);
+      std::fill(bo.begin(), bo.begin() + rows * k, 0.0f);
+      add_low_rank_delta(stack, module, r0, rows, cur.data(), bn.data());
+      add_low_rank_delta(stack, module, r0, rows, old_strengths.data(), bo.data());
+      const float* sn = bn.data();
+      const float* so = bo.data();
+      if (group != 0) {
+        quant::convrot_rows(bn.data(), rows, k, group, rn.data());
+        quant::convrot_rows(bo.data(), rows, k, group, ro.data());
+        sn = rn.data();
+        so = ro.data();
+      }
+      for (std::int64_t i = 0; i < rows; ++i) {
+        const float s = scale[r0 + i];
+        if (!(std::isfinite(s) && s > 0.0f)) fail("'" + std::string(module) + "' has an invalid scale");
+        for (std::int64_t c = 0; c < k; ++c) {
+          const float u = dither ? merge_dither(static_cast<int>(r0 + i), static_cast<int>(c)) : 0.0f;
+          const int step = static_cast<int>(std::nearbyint(sn[i * k + c] / s + u)) -
+                           static_cast<int>(std::nearbyint(so[i * k + c] / s + u));
+          const std::int64_t at = (r0 + i) * k + c;
+          const int v = std::clamp(static_cast<int>(q[at]) + step, -128, 127);
+          q[at] = static_cast<std::int8_t>(v);
+        }
+      }
+    }
+  });
+  return adapters;
 }
 
 void PristineWeights::keep_bf16(const std::string& module, const std::uint16_t* w, std::int64_t n, std::int64_t k,

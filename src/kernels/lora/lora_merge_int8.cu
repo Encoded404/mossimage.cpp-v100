@@ -7,6 +7,7 @@
 #include <string>
 
 #include "core/cuda_check.h"
+#include "models/lora/lora_dither.h"
 
 namespace mi::kernels::lora {
 namespace {
@@ -18,7 +19,6 @@ static_assert(kThreads == 256, "the DoRA row norm is tiled by quant::kDoraNormTh
 constexpr int kGroup = kMergeConvRotGroup;
 constexpr int kGroupWords = kGroup / 32;
 constexpr float kInvSqrtGroup = 0.0625f;  // 1 / sqrt(256), exact
-constexpr float kInv127 = 1.0f / 127.0f;
 constexpr float kMinScale = 1e-30f;
 
 // hadamard_sign(g, i, j) for g = 256: the product over the four base-4 digits of H4[i_d][j_d], negative exactly when
@@ -69,7 +69,8 @@ __global__ __launch_bounds__(kThreads) void merge_requantize_int8_kernel(
     std::int8_t* __restrict__ q, float* __restrict__ scale, int row0, int n, int k, const float* __restrict__ up,
     std::int64_t ldu, const float* __restrict__ down, std::int64_t ldd, const int* __restrict__ bounds,
     const float* __restrict__ coef, const int* __restrict__ dora, const float* __restrict__ strength,
-    const float* __restrict__ mag, const int* __restrict__ mag_offset, int adapters, int* __restrict__ bad) {
+    const float* __restrict__ mag, const int* __restrict__ mag_offset, int adapters, float inv_range,
+    int* __restrict__ bad) {
   extern __shared__ float smem[];
   __shared__ float smax[kThreads];
   float* const w = smem;        // the row in the original basis [k]
@@ -189,7 +190,7 @@ __global__ __launch_bounds__(kThreads) void merge_requantize_int8_kernel(
     if (j < stride) smax[j] = fmaxf(smax[j], smax[j + stride]);
     __syncthreads();
   }
-  const float qscale = fmaxf(__fmul_rn(smax[0], kInv127), kMinScale);
+  const float qscale = fmaxf(__fmul_rn(smax[0], inv_range), kMinScale);
   if (j == 0) scale[row] = qscale;
 
   std::int8_t* const qw = q + static_cast<std::int64_t>(row) * k;
@@ -198,6 +199,62 @@ __global__ __launch_bounds__(kThreads) void merge_requantize_int8_kernel(
     v = rintf(v);
     v = fminf(fmaxf(v, -128.0f), 127.0f);
     qw[c] = static_cast<std::int8_t>(v);
+  }
+}
+
+
+// The integer-step re-merges (MergeScheme kTotal / kDelta): 256 columns per pass through a 4 KiB shared window, so any
+// ConvRot-grouped k fits and only the row's int8 steps are written. The rank sums and the rotation use the same
+// arithmetic and order as merge_requantize_int8_kernel, so the host merge_total_int8 / merge_delta_int8 agree bit for
+// bit with these.
+template <bool kDelta>
+__global__ __launch_bounds__(kThreads) void merge_delta_int8_kernel(
+    std::int8_t* __restrict__ q, const float* __restrict__ scale, int row0, int n, int k,
+    const float* __restrict__ up,
+    std::int64_t ldu, const float* __restrict__ down, std::int64_t ldd, const int* __restrict__ bounds,
+    const float* __restrict__ coef, const float* __restrict__ coef_old, int adapters, int dither,
+    int* __restrict__ bad) {
+  __shared__ float snew[kGroup];
+  __shared__ float sold[kGroup];
+  __shared__ float rnew[kGroup];
+  __shared__ float rold[kGroup];
+  const int row = static_cast<int>(blockIdx.x);
+  const int j = static_cast<int>(threadIdx.x);
+  if (row >= n) return;
+  std::uint32_t signs[kGroupWords];
+#pragma unroll
+  for (int i = 0; i < kGroupWords; ++i) signs[i] = g_sign[j * kGroupWords + i];
+  const float s = scale[row];
+  const std::int64_t qrow = static_cast<std::int64_t>(row) * k;
+  for (int gb = 0; gb < k; gb += kGroup) {
+    const int c = gb + j;
+    float dn = 0.0f, dold = 0.0f;
+    for (int a = 0; a < adapters; ++a) {
+      const int begin = bounds[a], end = bounds[a + 1];
+      double acc = 0.0;
+      for (int r = begin; r < end; ++r) {
+        const double u = static_cast<double>(up[static_cast<std::int64_t>(row) * ldu + r]);
+        const double d = static_cast<double>(down[static_cast<std::int64_t>(r) * ldd + c]);
+        acc = __fma_rn(u, d, acc);
+      }
+      dn = __fadd_rn(dn, __fmul_rn(coef[a], __double2float_rn(acc)));
+      if constexpr (kDelta) dold = __fadd_rn(dold, __fmul_rn(coef_old[a], __double2float_rn(acc)));
+    }
+    snew[j] = dn;
+    if constexpr (kDelta) sold[j] = dold;
+    __syncthreads();
+    rnew[j] = rotate_group(snew, signs);
+    if constexpr (kDelta) rold[j] = rotate_group(sold, signs);
+    __syncthreads();
+    const float u = dither != 0 ? merge_dither(row0 + row, c) : 0.0f;
+    const float zn = __fdiv_rn(rnew[j], s) + u;
+    float zo = u;
+    if constexpr (kDelta) zo += __fdiv_rn(rold[j], s);
+    if (!isfinite(zn) || !isfinite(zo)) atomicExch(bad, 1);
+    int v = static_cast<int>(q[qrow + c]) + static_cast<int>(rintf(zn)) - static_cast<int>(rintf(zo));
+    v = max(-128, min(127, v));
+    q[qrow + c] = static_cast<std::int8_t>(v);
+    __syncthreads();
   }
 }
 
@@ -210,7 +267,8 @@ void merge_requantize_int8_init(cudaStream_t stream) {
 
 void merge_requantize_int8_convrot256(std::int8_t* q, float* scale, std::int64_t n, std::int64_t k, const float* up,
                                       std::int64_t ldu, const float* down, std::int64_t ldd, const int* bounds,
-                                      const float* coef, int adapters, int* bad, cudaStream_t stream) {
+                                      const float* coef, int adapters, int* bad, cudaStream_t stream,
+                                      float inv_range) {
   constexpr std::int64_t kMaxIndex = 0x7FFFFFFF;
   const std::size_t smem = static_cast<std::size_t>(k) * 2 * sizeof(float);
   if (q == nullptr || scale == nullptr || up == nullptr || down == nullptr || bounds == nullptr || coef == nullptr ||
@@ -229,7 +287,7 @@ void merge_requantize_int8_convrot256(std::int8_t* q, float* scale, std::int64_t
   merge_requantize_int8_init(stream);
   merge_requantize_int8_kernel<false><<<static_cast<unsigned>(n), kThreads, smem, stream>>>(
       q, scale, 0, static_cast<int>(n), static_cast<int>(k), up, ldu, down, ldd, bounds, coef, nullptr, nullptr, nullptr,
-      nullptr, adapters, bad);
+      nullptr, adapters, inv_range, bad);
   MI_CUDA_CHECK_LAUNCH();
 }
 
@@ -237,13 +295,14 @@ void merge_requantize_int8_dora_convrot256(std::int8_t* q, float* scale, int row
                                            const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
                                            const int* bounds, const float* coef, const int* dora,
                                            const float* strength, const float* mag, const int* mag_offset,
-                                           int adapters, int* bad, cudaStream_t stream) {
+                                           int adapters, int* bad, cudaStream_t stream, float inv_range) {
   constexpr std::int64_t kMaxIndex = 0x7FFFFFFF;
   const std::size_t smem = static_cast<std::size_t>(k) * 2 * sizeof(float);
   if (q == nullptr || scale == nullptr || up == nullptr || down == nullptr || bounds == nullptr || coef == nullptr ||
       dora == nullptr || strength == nullptr || mag == nullptr || mag_offset == nullptr || bad == nullptr || n < 0 ||
       k <= 0 || k % kGroup != 0 || adapters < 0 || ldu <= 0 || ldd < k || row0 < 0 || n > kMaxIndex || k > kMaxIndex ||
-      k > kMergeConvRotMaxK || smem + sizeof(float) * kThreads + sizeof(double) * (kThreads + 1) > 96 * 1024) {
+      k > kMergeConvRotMaxK || !(std::isfinite(inv_range) && inv_range > 0.0f) ||
+      smem + sizeof(float) * kThreads + sizeof(double) * (kThreads + 1) > 96 * 1024) {
     throw std::invalid_argument("mi::kernels::lora::merge_requantize_int8_dora_convrot256: bad arguments (n " +
                                 std::to_string(n) + ", k " + std::to_string(k) + ", ldu " + std::to_string(ldu) +
                                 ", ldd " + std::to_string(ldd) + ", adapters " + std::to_string(adapters) + ")");
@@ -256,7 +315,43 @@ void merge_requantize_int8_dora_convrot256(std::int8_t* q, float* scale, int row
   merge_requantize_int8_init(stream);
   merge_requantize_int8_kernel<true><<<static_cast<unsigned>(n), kThreads, smem, stream>>>(
       q, scale, row0, static_cast<int>(n), static_cast<int>(k), up, ldu, down, ldd, bounds, coef, dora, strength, mag,
-      mag_offset, adapters, bad);
+      mag_offset, adapters, inv_range, bad);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+
+void merge_total_int8_convrot256(std::int8_t* q, const float* scale, int row0, std::int64_t n, std::int64_t k,
+                                 const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
+                                 const int* bounds, const float* coef, int adapters, int* bad, cudaStream_t stream) {
+  constexpr std::int64_t kMaxIndex = 0x7FFFFFFF;
+  if (q == nullptr || scale == nullptr || up == nullptr || down == nullptr || bounds == nullptr || coef == nullptr ||
+      bad == nullptr || row0 < 0 || n < 0 || k <= 0 || k % kGroup != 0 || adapters < 0 || ldu <= 0 || ldd < k ||
+      n > kMaxIndex || k > kMaxIndex) {
+    throw std::invalid_argument("mi::kernels::lora::merge_total_int8_convrot256: bad arguments");
+  }
+  if (n == 0 || k == 0) return;
+  merge_requantize_int8_init(stream);
+  merge_delta_int8_kernel<false><<<static_cast<unsigned>(n), kThreads, 0, stream>>>(
+      q, scale, row0, static_cast<int>(n), static_cast<int>(k), up, ldu, down, ldd, bounds, coef, nullptr, adapters, 0,
+      bad);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+void merge_delta_int8_convrot256(std::int8_t* q, const float* scale, int row0, std::int64_t n, std::int64_t k,
+                                 const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
+                                 const int* bounds, const float* coef, const float* coef_old, int adapters, bool dither,
+                                 int* bad, cudaStream_t stream) {
+  constexpr std::int64_t kMaxIndex = 0x7FFFFFFF;
+  if (q == nullptr || scale == nullptr || up == nullptr || down == nullptr || bounds == nullptr || coef == nullptr ||
+      coef_old == nullptr || bad == nullptr || row0 < 0 || n < 0 || k <= 0 || k % kGroup != 0 || adapters < 0 ||
+      ldu <= 0 || ldd < k || n > kMaxIndex || k > kMaxIndex) {
+    throw std::invalid_argument("mi::kernels::lora::merge_delta_int8_convrot256: bad arguments");
+  }
+  if (n == 0 || k == 0) return;
+  merge_requantize_int8_init(stream);
+  merge_delta_int8_kernel<true><<<static_cast<unsigned>(n), kThreads, 0, stream>>>(
+      q, scale, row0, static_cast<int>(n), static_cast<int>(k), up, ldu, down, ldd, bounds, coef, coef_old, adapters,
+      dither ? 1 : 0, bad);
   MI_CUDA_CHECK_LAUNCH();
 }
 

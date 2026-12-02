@@ -67,10 +67,12 @@ void rotate_group(const float* w, const float* h, int g, float* out) {
   }
 }
 
-void quantize_row(const float* x, std::int64_t k, std::int8_t* q, float* scale) {
+void quantize_row(const float* x, std::int64_t k, std::int8_t* q, float* scale, float range) {
   float amax = 0.0f;
   for (std::int64_t c = 0; c < k; ++c) amax = std::max(amax, std::fabs(x[c]));
-  const float s = std::max(amax * kInv127, kMinScale);
+  // The merge's range knob (MI_LORA_MERGE_RANGE): 127 is the file format's grid; a smaller L coarsens the step by
+  // 127/L and shifts every value already on the 127-grid off this one, which dithers a re-quantized delta.
+  const float s = std::max(amax * (1.0f / range), kMinScale);
   for (std::int64_t c = 0; c < k; ++c) {
     const float v = std::nearbyint(x[c] / s);
     q[c] = static_cast<std::int8_t>(std::clamp(v, -128.0f, 127.0f));
@@ -86,10 +88,11 @@ bool finite_row(const float* x, std::int64_t k) {
 }
 
 // One finite-checked row: rotate into `rot` (k floats of scratch), then quantize.
-bool quantize_convrot_row(const float* w, std::int64_t k, int g, const float* h, float* rot, std::int8_t* q, float* scale) {
+bool quantize_convrot_row(const float* w, std::int64_t k, int g, const float* h, float* rot, std::int8_t* q, float* scale,
+                          float range) {
   if (!finite_row(w, k)) return false;
   for (std::int64_t c = 0; c < k; c += g) rotate_group(w + c, h, g, rot + c);
-  quantize_row(rot, k, q, scale);
+  quantize_row(rot, k, q, scale, range);
   return true;
 }
 
@@ -132,28 +135,30 @@ void convrot_rows(const float* w, std::int64_t rows, std::int64_t k, int g, floa
   }
 }
 
-void quantize_rows_int8(const float* w_rot, std::int64_t rows, std::int64_t k, std::int8_t* q, float* scale) {
-  for (std::int64_t r = 0; r < rows; ++r) quantize_row(w_rot + r * k, k, q + r * k, scale + r);
+void quantize_rows_int8(const float* w_rot, std::int64_t rows, std::int64_t k, std::int8_t* q, float* scale,
+                        float range) {
+  for (std::int64_t r = 0; r < rows; ++r) quantize_row(w_rot + r * k, k, q + r * k, scale + r, range);
 }
 
-bool quantize_convrot_rows(const float* w, std::int64_t rows, std::int64_t k, int g, std::int8_t* q, float* scale) {
+bool quantize_convrot_rows(const float* w, std::int64_t rows, std::int64_t k, int g, std::int8_t* q, float* scale,
+                           float range) {
   check_group(k, g);
   const float* h = hadamard_table(g);
   std::vector<float> rot(static_cast<std::size_t>(k));
   bool ok = true;
-  for (std::int64_t r = 0; r < rows; ++r) ok = quantize_convrot_row(w + r * k, k, g, h, rot.data(), q + r * k, scale + r) && ok;
+  for (std::int64_t r = 0; r < rows; ++r) ok = quantize_convrot_row(w + r * k, k, g, h, rot.data(), q + r * k, scale + r, range) && ok;
   return ok;
 }
 
 bool quantize_convrot_rows_bf16(const std::uint16_t* w, std::int64_t rows, std::int64_t k, int g, std::int8_t* q,
-                                float* scale) {
+                                float* scale, float range) {
   check_group(k, g);
   const float* h = hadamard_table(g);
   std::vector<float> row(static_cast<std::size_t>(k)), rot(static_cast<std::size_t>(k));
   bool ok = true;
   for (std::int64_t r = 0; r < rows; ++r) {
     for (std::int64_t c = 0; c < k; ++c) row[static_cast<std::size_t>(c)] = bf16_to_float(w[r * k + c]);
-    ok = quantize_convrot_row(row.data(), k, g, h, rot.data(), q + r * k, scale + r) && ok;
+    ok = quantize_convrot_row(row.data(), k, g, h, rot.data(), q + r * k, scale + r, range) && ok;
   }
   return ok;
 }

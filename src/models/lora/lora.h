@@ -173,6 +173,24 @@ enum class Placement : std::uint8_t { kDefault, kMerge, kSideBranch };
 const char* placement_name(Placement p);  // "default", "merge", "side_branch"
 Placement parse_placement(std::string_view name);  // one of those; std::invalid_argument otherwise
 
+// How a re-merge writes the merged rows of a merged module (env MI_LORA_REMERGE, read once per process):
+//   kPristine     restore the pristine base and requantize the whole merged row (the default; the original path).
+//   kTotal        restore the pristine base and add the total delta's rounded integer steps on the base grid: one
+//                 rotation instead of two and no scale change.
+//   kDelta        add (new - old) integer steps to the rows as they are, without reading the pristine: the cheapest
+//                 path, exact from the state the last merge left, and it needs the coefficients that state used.
+//   kDeltaDither  kDelta with a fixed per-element dither, which makes the strength response linear instead of a
+//                 deadband (the same total delta, rounded stochastically).
+// kTotal and kDelta write only integer steps on the row's existing scale; kPristine re-estimates the scale (and is
+// the only one that takes merge_quant_range(). bf16, non-ConvRot, DoRA and non-device modules fall back to kPristine.
+enum class MergeScheme : std::uint8_t { kPristine, kTotal, kDelta, kDeltaDither };
+const char* merge_scheme_name(MergeScheme s);  // "pristine", "total", "delta", "delta-dither"
+MergeScheme merge_scheme();                    // MI_LORA_REMERGE; throws LoraError for an unknown value
+// MI_LORA_MERGE_RANGE (default 127): the re-quantizing merge's absmax/L. L < 127 coarsens the step by 127/L and moves
+// the values already on the 127 grid off the new one, which dithers the rounded delta (125 measured enough to recover
+// the full strength of a merged LoRA, at ~0.1 pp more noise). Only the requantizing merges use it.
+float merge_quant_range();
+
 // How the base stores a block linear, one value per quant::QuantFormat (merges need kBf16 or kInt8, INT8 ConvRot).
 enum class BaseFormat : std::uint8_t { kBf16, kInt8, kInt8Plain, kInt4, kNvfp4 };
 
@@ -274,6 +292,20 @@ int merge_bf16(const LoraStack& stack, std::string_view module, std::uint16_t* w
 // on a GPU takes the device merge instead (lora_merge_device.h), which gives these bits.
 int merge_requantize_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, float* scale,
                           std::int64_t n, std::int64_t k, int group, int threads = 0);
+
+// The integer-step re-merges (MergeScheme kTotal / kDelta), on the row's existing scale (ConvRot `group`, or 0 for a
+// plain per-row INT8 grid):
+//   kTotal: q = clamp(q + rne(rot(coef * B A) / s)), the pristine grid and scale unchanged.
+//   kDelta: q = clamp(q + rne(rot(new) / s + u) - rne(rot(old) / s + u)), `old_strengths` per file (the strengths the
+//           current rows were merged with), u the fixed dither or 0.
+// Only low-rank additive adapters are taken (DoRA / LoHa / LoKr / full deltas throw a LoraError; callers fall back to
+// merge_requantize_int8). The scale is not written. Returns the number of adapters merged (0: untouched).
+int merge_total_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale, std::int64_t n,
+                     std::int64_t k, int group, int threads = 0);
+int merge_delta_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale, std::int64_t n,
+                     std::int64_t k, int group, std::span<const float> old_strengths, bool dither, int threads = 0);
+// True when every merged adapter on `module` is additive low rank (the integer re-merges' subset).
+bool integer_merge_supported(const LoraStack& stack, std::string_view module);
 
 // Pristine base weights of the merged modules (LoraStack::merge_modules()), kept on the host so that a strength
 // change can merge again from them: a merge is not invertible (bf16 rounding, INT8 requantization). Usage: keep_*()

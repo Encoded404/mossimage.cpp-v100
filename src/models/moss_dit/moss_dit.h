@@ -559,8 +559,12 @@ class MossDit {
   // same bits), with scratch from the arena's free stack (a pinned host target's row chunks staged through it). False,
   // with the target untouched, when the module has adapters the device merge does not take or the arena lacks the
   // scratch: the caller then runs the host merge.
-  bool merge_on_device(const lora::LoraStack& stack, const std::string& module, const MergeTarget& t);
+  bool merge_on_device(const lora::LoraStack& stack, const std::string& module, const MergeTarget& t,
+                       bool remerge = false);
   std::unique_ptr<lora::PristineWeights> pristine_;
+  // The per-file strengths merge_targets_' rows were last written with (MergeScheme kDelta's old coefficients).
+  std::vector<float> merge_strengths_;
+  void commit_merge_strengths(const lora::LoraStack& stack);
   bool no_pristine_ = false;  // some module merged at load without a pristine copy (can_remerge)
   std::vector<std::pair<std::string, MergeTarget>> merge_targets_;
   // rebase_merges' memo: the merged bits of the stack named memo_key_, by module.

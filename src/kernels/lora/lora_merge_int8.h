@@ -26,7 +26,8 @@ inline constexpr std::int64_t kMergeConvRotMaxK = 11800;
 // Throws std::invalid_argument on bad arguments or a k the shared-memory row cannot hold.
 void merge_requantize_int8_convrot256(std::int8_t* q, float* scale, std::int64_t n, std::int64_t k, const float* up,
                                       std::int64_t ldu, const float* down, std::int64_t ldd, const int* bounds,
-                                      const float* coef, int adapters, int* bad, cudaStream_t stream);
+                                      const float* coef, int adapters, int* bad, cudaStream_t stream,
+                                      float inv_range = 1.0f / 127.0f);
 
 // The same, with DoRA adapters (kernels/lora/lora_merge.h's merge_dora_bf16 rule, on the dequantized row): the row is
 // already in shared memory in the original basis, so per row i and adapter a, in order,
@@ -39,7 +40,22 @@ void merge_requantize_int8_dora_convrot256(std::int8_t* q, float* scale, int row
                                            const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
                                            const int* bounds, const float* coef, const int* dora,
                                            const float* strength, const float* mag, const int* mag_offset,
-                                           int adapters, int* bad, cudaStream_t stream);
+                                           int adapters, int* bad, cudaStream_t stream,
+                                           float inv_range = 1.0f / 127.0f);
+
+// The integer-step re-merges (models/lora MergeScheme kTotal / kDelta) on the row's existing scale: no dequantizing or
+// quantizing rotation and no scale write. One CTA per row, the row processed 256 columns at a time (4 KiB of shared
+// memory, so no k limit beyond the ConvRot group). kTotal adds rne(rot(coef B A) / s); kDelta adds that for the new
+// coefficients minus the same for `coef_old` (the strength the row was last merged with), which is the integer
+// identity q_new = q_old + d(new) - d(old) exactly. `dither` adds the fixed per-element dither of merge_dither() to
+// both roundings, making the strength response linear. A non-finite value sets *bad; the row is written all the same.
+void merge_total_int8_convrot256(std::int8_t* q, const float* scale, int row0, std::int64_t n, std::int64_t k, const float* up,
+                                 std::int64_t ldu, const float* down, std::int64_t ldd, const int* bounds,
+                                 const float* coef, int adapters, int* bad, cudaStream_t stream);
+void merge_delta_int8_convrot256(std::int8_t* q, const float* scale, int row0, std::int64_t n, std::int64_t k, const float* up,
+                                 std::int64_t ldu, const float* down, std::int64_t ldd, const int* bounds,
+                                 const float* coef, const float* coef_old, int adapters, bool dither, int* bad,
+                                 cudaStream_t stream);
 
 // Fills the process-wide sign table this kernel reads (one launch of 256 threads). The merge calls it itself; exposed
 // only so a caller can warm it outside a capture.

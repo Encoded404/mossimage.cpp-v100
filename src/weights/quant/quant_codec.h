@@ -37,13 +37,15 @@ float e4m3_to_float(std::uint8_t v);
 void convrot_rows(const float* w, std::int64_t rows, std::int64_t k, int g, float* out);
 
 // Per-row INT8 quantization of already-rotated rows: scale[r] = max(absmax * (1/127), 1e-30), q = rne(x / scale).
-void quantize_rows_int8(const float* w_rot, std::int64_t rows, std::int64_t k, std::int8_t* q, float* scale);
+void quantize_rows_int8(const float* w_rot, std::int64_t rows, std::int64_t k, std::int8_t* q, float* scale,
+                        float range = 127.0f);
 
 // convrot_rows + quantize_rows_int8 on one row at a time (no [rows, k] fp32 temporary). Inputs must be finite;
 // returns false (leaving the row's outputs unspecified) for a row holding a NaN or infinity.
-bool quantize_convrot_rows(const float* w, std::int64_t rows, std::int64_t k, int g, std::int8_t* q, float* scale);
+bool quantize_convrot_rows(const float* w, std::int64_t rows, std::int64_t k, int g, std::int8_t* q, float* scale,
+                           float range = 127.0f);
 bool quantize_convrot_rows_bf16(const std::uint16_t* w, std::int64_t rows, std::int64_t k, int g, std::int8_t* q,
-                                float* scale);
+                                float* scale, float range = 127.0f);
 
 // Original-basis weights of quantized ConvRot rows: (q * scale) . H_G per group (H_G is its own inverse), with
 // convrot_rows' summation order, which reproduces comfy-kitchen's dequantize_int8_convrot_weight on CUDA bit for bit.

@@ -51,6 +51,12 @@ bool device_mergeable_int8(const LoraStack& stack, std::string_view module, int 
 // are staged in the scratch too).
 std::size_t device_merge_int8_min_scratch(const LoraStack& stack, std::string_view module, bool host_weight);
 std::size_t device_merge_int8_full_scratch(const LoraStack& stack, std::string_view module, bool host_weight);
+// The same sizing for a delta re-merge, whose plan also carries an adapter whose current coefficient is 0 (the row
+// still holds the old one): the plain device_merge_int8_* sizes would be too small for that case.
+std::size_t device_merge_int8_delta_min_scratch(const LoraStack& stack, std::string_view module, bool host_weight,
+                                                std::span<const float> old_strengths);
+std::size_t device_merge_int8_delta_full_scratch(const LoraStack& stack, std::string_view module, bool host_weight,
+                                                 std::span<const float> old_strengths);
 std::int64_t device_merge_int8_chunk_rows(const LoraStack& stack, std::string_view module, bool host_weight,
                                           std::size_t scratch_bytes);
 
@@ -64,5 +70,18 @@ std::int64_t device_merge_int8_chunk_rows(const LoraStack& stack, std::string_vi
 int merge_requantize_int8_device(const LoraStack& stack, std::string_view module, std::int8_t* q, float* scale,
                                  std::int64_t n, std::int64_t k, int group, bool host_weight, void* scratch,
                                  std::size_t scratch_bytes, cudaStream_t stream);
+
+// The integer-step re-merges (models/lora MergeScheme kTotal / kDelta) on the device: same scratch sizing and chunking
+// as merge_requantize_int8_device (device_merge_int8_*), only integer steps and no scale write. kTotal adds the total
+// delta to the row as it is (the caller restores the pristine first); kDelta adds new minus old to the rows as they
+// are (old_strengths per file, the strengths those rows were last merged with), without a pristine read. Both throw
+// LoraError for DoRA / non-low-rank / bias-delta adapters; the caller falls back to the requantizing merge.
+int merge_int8_total_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
+                            std::int64_t n, std::int64_t k, int group, bool host_weight, void* scratch,
+                            std::size_t scratch_bytes, cudaStream_t stream);
+int merge_int8_delta_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
+                            std::int64_t n, std::int64_t k, int group, std::span<const float> old_strengths,
+                            bool dither, bool host_weight, void* scratch, std::size_t scratch_bytes,
+                            cudaStream_t stream);
 
 }  // namespace mi::lora

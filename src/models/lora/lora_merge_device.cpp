@@ -30,6 +30,7 @@ struct Plan {
   std::vector<const Adapter*> adapters;
   std::vector<int> bounds{0};
   std::vector<float> coef;      // additive: strength * alpha / rank; DoRA: alpha / rank
+  std::vector<float> coef_old;  // the coefficients the current rows were merged with (the delta re-merge)
   std::vector<int> dora;        // 1 for a DoRA adapter
   std::vector<float> strength; // DoRA: the linear move's strength
   std::vector<int> mag_offset;  // DoRA: its magnitude's first element in the scratch's magnitude slab
@@ -39,17 +40,22 @@ struct Plan {
   bool ok = true;
 };
 
-Plan plan_of(const LoraStack& stack, std::string_view module) {
+Plan plan_of(const LoraStack& stack, std::string_view module, std::span<const float> old_strengths = {}) {
   Plan p;
   for (const Adapter* a : stack.adapters_of(module)) {
     if (a->side_branch) continue;
     const bool dora = a->dora.has_value();
     const float c = dora ? static_cast<float>(a->alpha_scale) : stack.coef(*a);
     if (!std::isfinite(c)) fail("coefficient strength * alpha / rank of '" + a->source + "' is not finite");
-    if (dora ? stack.strength(a->lora) == 0.0f : c == 0.0f) continue;  // strength 0: the weight stays bit-identical
+    const float c_old = old_strengths.empty()
+                            ? c
+                            : old_strengths[static_cast<std::size_t>(a->lora)] * static_cast<float>(a->alpha_scale);
+    if (dora ? stack.strength(a->lora) == 0.0f : (c == 0.0f && c_old == 0.0f)) continue;  // nothing to add or remove
     if (a->kind != AdapterKind::kLowRank || a->bias_diff) p.ok = false;
+    if (dora && !old_strengths.empty()) p.ok = false;  // the integer re-merge does not take DoRA
     p.adapters.push_back(a);
     p.coef.push_back(c);
+    p.coef_old.push_back(c_old);
     p.dora.push_back(dora ? 1 : 0);
     p.strength.push_back(dora ? stack.strength(a->lora) : 1.0f);
     p.mag_offset.push_back(static_cast<int>(p.mag_floats));
@@ -69,7 +75,8 @@ Plan plan_of(const LoraStack& stack, std::string_view module) {
 // Scratch layout: [bad flag | bounds, coef, dora, strength, mag_offset | magnitude rows | down [R, k] | up [chunk, R] |
 // (host weight) w [chunk, k]].
 std::size_t fixed_bytes(const Plan& p) {
-  const std::size_t head = p.bounds.size() * sizeof(int) + p.coef.size() * sizeof(float) + p.dora.size() * sizeof(int) +
+  const std::size_t head = p.bounds.size() * sizeof(int) + (p.coef.size() + p.coef_old.size()) * sizeof(float) +
+                           p.dora.size() * sizeof(int) +
                            p.strength.size() * sizeof(float) + p.mag_offset.size() * sizeof(int);
   return align_up(sizeof(int)) + align_up(head) + align_up(static_cast<std::size_t>(p.mag_floats) * sizeof(float)) +
          align_up(static_cast<std::size_t>(p.rank * p.k) * sizeof(float));
@@ -128,6 +135,7 @@ std::int64_t rows_of(const LoraStack& stack, std::string_view module) {
 struct Params {
   int* bounds = nullptr;
   float* coef = nullptr;
+  float* coef_old = nullptr;
   int* dora = nullptr;
   float* strength = nullptr;
   int* mag_offset = nullptr;
@@ -138,6 +146,7 @@ struct Params {
 Params params_at(std::byte* base, const Plan& p) {
   const std::size_t bounds_bytes = p.bounds.size() * sizeof(int);
   const std::size_t coef_bytes = p.coef.size() * sizeof(float);
+  const std::size_t coef_old_bytes = p.coef_old.size() * sizeof(float);
   const std::size_t dora_bytes = p.dora.size() * sizeof(int);
   const std::size_t strength_bytes = p.strength.size() * sizeof(float);
   const std::size_t mag_offset_bytes = p.mag_offset.size() * sizeof(int);
@@ -145,11 +154,14 @@ Params params_at(std::byte* base, const Plan& p) {
   auto* const params = base + align_up(sizeof(int));
   pr.bounds = reinterpret_cast<int*>(params);
   pr.coef = reinterpret_cast<float*>(params + bounds_bytes);
-  pr.dora = reinterpret_cast<int*>(params + bounds_bytes + coef_bytes);
-  pr.strength = reinterpret_cast<float*>(params + bounds_bytes + coef_bytes + dora_bytes);
-  pr.mag_offset = reinterpret_cast<int*>(params + bounds_bytes + coef_bytes + dora_bytes + strength_bytes);
-  std::byte* const tail = base + align_up(sizeof(int)) +
-                          align_up(bounds_bytes + coef_bytes + dora_bytes + strength_bytes + mag_offset_bytes);
+  pr.coef_old = reinterpret_cast<float*>(params + bounds_bytes + coef_bytes);
+  pr.dora = reinterpret_cast<int*>(params + bounds_bytes + coef_bytes + coef_old_bytes);
+  pr.strength = reinterpret_cast<float*>(params + bounds_bytes + coef_bytes + coef_old_bytes + dora_bytes);
+  pr.mag_offset =
+      reinterpret_cast<int*>(params + bounds_bytes + coef_bytes + coef_old_bytes + dora_bytes + strength_bytes);
+  std::byte* const tail =
+      base + align_up(sizeof(int)) + align_up(bounds_bytes + coef_bytes + coef_old_bytes + dora_bytes + strength_bytes +
+                                               mag_offset_bytes);
   pr.mag = reinterpret_cast<float*>(tail);
   pr.down = reinterpret_cast<float*>(tail + align_up(static_cast<std::size_t>(p.mag_floats) * sizeof(float)));
   return pr;
@@ -158,8 +170,9 @@ Params params_at(std::byte* base, const Plan& p) {
 // Uploads the plan's arrays (bounds, coef, dora, strength, mag_offset) and the DoRA adapters' magnitude rows (as the
 // target's rows: a fused-qkv adapter's slice is its own). The factors follow (upload_down).
 void upload_params(const LoraStack& stack, const Plan& p, const Params& pr, cudaStream_t stream) {
-  std::vector<std::byte> head(p.bounds.size() * sizeof(int) + p.coef.size() * sizeof(float) + p.dora.size() * sizeof(int) +
-                              p.strength.size() * sizeof(float) + p.mag_offset.size() * sizeof(int));
+  std::vector<std::byte> head(p.bounds.size() * sizeof(int) + (p.coef.size() + p.coef_old.size()) * sizeof(float) +
+                              p.dora.size() * sizeof(int) + p.strength.size() * sizeof(float) +
+                              p.mag_offset.size() * sizeof(int));
   std::byte* at = head.data();
   const auto put = [&at](const auto& v) {
     std::memcpy(at, v.data(), v.size() * sizeof(v[0]));
@@ -167,6 +180,7 @@ void upload_params(const LoraStack& stack, const Plan& p, const Params& pr, cuda
   };
   put(p.bounds);
   put(p.coef);
+  put(p.coef_old);
   put(p.dora);
   put(p.strength);
   put(p.mag_offset);
@@ -301,6 +315,18 @@ std::size_t device_merge_int8_full_scratch(const LoraStack& stack, std::string_v
   return fixed_bytes(p) + chunk_bytes_int8(p, rows_of(stack, module), host_weight);
 }
 
+std::size_t device_merge_int8_delta_min_scratch(const LoraStack& stack, std::string_view module, bool host_weight,
+                                                std::span<const float> old_strengths) {
+  const Plan p = plan_of(stack, module, old_strengths);
+  return fixed_bytes(p) + chunk_bytes_int8(p, std::min(kRowTile, rows_of(stack, module)), host_weight);
+}
+
+std::size_t device_merge_int8_delta_full_scratch(const LoraStack& stack, std::string_view module, bool host_weight,
+                                                 std::span<const float> old_strengths) {
+  const Plan p = plan_of(stack, module, old_strengths);
+  return fixed_bytes(p) + chunk_bytes_int8(p, rows_of(stack, module), host_weight);
+}
+
 std::int64_t device_merge_int8_chunk_rows(const LoraStack& stack, std::string_view module, bool host_weight,
                                           std::size_t scratch_bytes) {
   return chunk_rows_int8(plan_of(stack, module), rows_of(stack, module), host_weight, scratch_bytes);
@@ -388,10 +414,12 @@ int merge_requantize_int8_device(const LoraStack& stack, std::string_view module
       // there (its CTA is kThreads threads, the host merge's kDoraNormThreads).
       kernels::lora::merge_requantize_int8_dora_convrot256(target_q, target_scale, static_cast<int>(r0), rows, k, up,
                                                            p.rank, pr.down, p.k, pr.bounds, pr.coef, pr.dora,
-                                                           pr.strength, pr.mag, pr.mag_offset, adapters, bad, stream);
+                                                           pr.strength, pr.mag, pr.mag_offset, adapters, bad, stream,
+                                                           1.0f / merge_quant_range());
     } else {
       kernels::lora::merge_requantize_int8_convrot256(target_q, target_scale, rows, k, up, p.rank, pr.down, p.k,
-                                                      pr.bounds, pr.coef, adapters, bad, stream);
+                                                      pr.bounds, pr.coef, adapters, bad, stream,
+                                                      1.0f / merge_quant_range());
     }
     if (host_weight) {
       MI_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -405,6 +433,123 @@ int merge_requantize_int8_device(const LoraStack& stack, std::string_view module
   MI_CUDA_CHECK(cudaStreamSynchronize(stream));
   if (flag != 0) fail("merged weight of '" + std::string(module) + "' is not finite");
   return adapters;
+}
+
+
+// Shared body of the two integer-step device re-merges: same scratch layout and chunking as the requantizing one, but
+// the kernel only adds integer steps on the existing scale (no dequantize/quantize rotation, no scale write).
+namespace {
+
+int merge_int8_steps_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
+                            std::int64_t n, std::int64_t k, int group, bool delta, std::span<const float> old_strengths,
+                            bool dither, bool host_weight, void* scratch, std::size_t scratch_bytes,
+                            cudaStream_t stream) {
+  const TargetModule* t = stack.model().find(module);
+  if (t == nullptr) fail("no module '" + std::string(module) + "' in the model");
+  if (t->n != n || t->k != k) {
+    fail("module '" + std::string(module) + "' is [" + std::to_string(t->n) + ", " + std::to_string(t->k) + "], got [" +
+         std::to_string(n) + ", " + std::to_string(k) + "]");
+  }
+  if (group != kernels::lora::kMergeConvRotGroup) {
+    fail("module '" + std::string(module) + "' has ConvRot group " + std::to_string(group) +
+         "; the integer device re-merge takes " + std::to_string(kernels::lora::kMergeConvRotGroup));
+  }
+  const Plan p = plan_of(stack, module, delta ? old_strengths : std::span<const float>{});
+  if (!p.ok) fail("'" + std::string(module) + "' has adapters the integer re-merge does not take (DoRA, not low rank, or a bias delta)");
+  if (p.adapters.empty()) return 0;
+  if (q == nullptr || scale == nullptr || scratch == nullptr || reinterpret_cast<std::uintptr_t>(scratch) % kAlign != 0) {
+    fail("integer device re-merge: null weight or unaligned scratch for '" + std::string(module) + "'");
+  }
+  const std::size_t fixed = fixed_bytes(p);
+  const std::int64_t chunk = chunk_rows_int8(p, n, host_weight, scratch_bytes);
+  if (chunk <= 0) {
+    fail("integer device re-merge: " + std::to_string(scratch_bytes) + " bytes of scratch are too few for '" +
+         std::string(module) + "' (" +
+         std::to_string(delta ? device_merge_int8_delta_min_scratch(stack, module, host_weight, old_strengths)
+                              : device_merge_int8_min_scratch(stack, module, host_weight)) +
+         " needed)");
+  }
+  auto* const base = static_cast<std::byte*>(scratch);
+  int* const bad = reinterpret_cast<int*>(base);
+  const Params pr = params_at(base, p);
+  float* const up = reinterpret_cast<float*>(base + fixed);
+  const std::size_t up_bytes = align_up(static_cast<std::size_t>(chunk * p.rank) * sizeof(float));
+  auto* const dq = host_weight ? reinterpret_cast<std::int8_t*>(base + fixed + up_bytes) : nullptr;
+  float* const ds = host_weight
+                        ? reinterpret_cast<float*>(base + fixed + up_bytes + align_up(static_cast<std::size_t>(chunk * k)))
+                        : nullptr;
+  struct SyncOnThrow {
+    cudaStream_t stream;
+    int pending = std::uncaught_exceptions();
+    ~SyncOnThrow() {
+      if (std::uncaught_exceptions() > pending) static_cast<void>(cudaStreamSynchronize(stream));
+    }
+  } sync_on_throw{stream};
+  MI_CUDA_CHECK(cudaMemsetAsync(bad, 0, sizeof(int), stream));
+  upload_params(stack, p, pr, stream);
+  upload_down(stack, p, pr, stream);
+  std::vector<float> u(static_cast<std::size_t>(chunk * p.rank));
+  const int adapters = static_cast<int>(p.adapters.size());
+  for (std::int64_t r0 = 0; r0 < n; r0 += chunk) {
+    const std::int64_t rows = std::min(chunk, n - r0);
+    for (std::size_t i = 0; i < p.adapters.size(); ++i) {
+      const Adapter& a = *p.adapters[i];
+      const std::vector<float> f = stack.read(a.parts[1], a.row0 + r0, rows);
+      for (std::int64_t r = 0; r < rows; ++r) {
+        std::copy_n(f.begin() + r * a.rank, a.rank, u.begin() + r * p.rank + p.bounds[i]);
+      }
+    }
+    MI_CUDA_CHECK(cudaMemcpyAsync(up, u.data(), static_cast<std::size_t>(rows * p.rank) * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+    std::int8_t* target_q = q + r0 * k;
+    const float* target_scale = scale + r0;
+    const std::size_t qbytes = static_cast<std::size_t>(rows) * k;
+    const std::size_t sbytes = static_cast<std::size_t>(rows) * sizeof(float);
+    if (host_weight) {
+      MI_CUDA_CHECK(cudaMemcpyAsync(dq, target_q, qbytes, cudaMemcpyHostToDevice, stream));
+      MI_CUDA_CHECK(cudaMemcpyAsync(ds, target_scale, sbytes, cudaMemcpyHostToDevice, stream));
+      target_q = dq;
+      target_scale = ds;
+    }
+    if (delta) {
+      kernels::lora::merge_delta_int8_convrot256(target_q, target_scale, static_cast<int>(r0), rows, k, up, p.rank,
+                                                 pr.down, p.k, pr.bounds, pr.coef, pr.coef_old, adapters, dither, bad,
+                                                 stream);
+    } else {
+      kernels::lora::merge_total_int8_convrot256(target_q, target_scale, static_cast<int>(r0), rows, k, up, p.rank,
+                                                 pr.down, p.k, pr.bounds, pr.coef, adapters, bad, stream);
+    }
+    if (host_weight) {
+      MI_CUDA_CHECK(cudaStreamSynchronize(stream));
+      MI_CUDA_CHECK(cudaMemcpyAsync(q + r0 * k, dq, qbytes, cudaMemcpyDeviceToHost, stream));
+    }
+  }
+  int flag = 0;
+  MI_CUDA_CHECK(cudaMemcpyAsync(&flag, bad, sizeof(int), cudaMemcpyDeviceToHost, stream));
+  MI_CUDA_CHECK(cudaStreamSynchronize(stream));
+  if (flag != 0) fail("merged weight of '" + std::string(module) + "' is not finite");
+  return adapters;
+}
+
+}  // namespace
+
+int merge_int8_total_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
+                            std::int64_t n, std::int64_t k, int group, bool host_weight, void* scratch,
+                            std::size_t scratch_bytes, cudaStream_t stream) {
+  return merge_int8_steps_device(stack, module, q, scale, n, k, group, false, {}, false, host_weight, scratch,
+                                 scratch_bytes, stream);
+}
+
+int merge_int8_delta_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
+                            std::int64_t n, std::int64_t k, int group, std::span<const float> old_strengths,
+                            bool dither, bool host_weight, void* scratch, std::size_t scratch_bytes,
+                            cudaStream_t stream) {
+  if (old_strengths.size() != static_cast<std::size_t>(stack.files())) {
+    fail("merge_int8_delta_device: expected " + std::to_string(stack.files()) + " old strengths, got " +
+         std::to_string(old_strengths.size()));
+  }
+  return merge_int8_steps_device(stack, module, q, scale, n, k, group, true, old_strengths, dither, host_weight,
+                                 scratch, scratch_bytes, stream);
 }
 
 }  // namespace mi::lora

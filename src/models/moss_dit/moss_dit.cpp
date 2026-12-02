@@ -510,6 +510,9 @@ void MossDit::remerge_into(const lora::PristineWeights& pristine, const lora::Lo
                            const MergeTarget& t, MergeStaging& staging) {
   if (t.group == 0) {
     pristine.remerge_bf16(stack, module, staging.w<std::uint16_t>(), staging.bias());
+  } else if (lora::merge_scheme() == lora::MergeScheme::kTotal && lora::integer_merge_supported(stack, module)) {
+    // The total delta's integer steps on the base grid, one rotation and no scale change (the staging holds the base).
+    lora::merge_total_int8(stack, module, staging.w<std::int8_t>(), staging.scale(), t.w.dim(0), t.w.dim(1), t.group);
   } else {
     pristine.remerge_int8(stack, module, staging.w<std::int8_t>(), staging.scale());
   }
@@ -531,11 +534,39 @@ void refresh_fp16(const Tensor& w) {
 
 void MossDit::set_host_merges_for_tests(bool host) { g_host_merges.store(host); }
 
-bool MossDit::merge_on_device(const lora::LoraStack& stack, const std::string& module, const MergeTarget& t) {
+bool MossDit::merge_on_device(const lora::LoraStack& stack, const std::string& module, const MergeTarget& t,
+                              bool remerge) {
   if (g_host_merges.load()) return false;
   const bool host = t.w.device != Device::kCUDA;
   runtime::StackScope scope(arena_);
   const std::size_t avail = arena_.available() / runtime::kArenaAlign * runtime::kArenaAlign;
+  if (t.group == kernels::lora::kMergeConvRotGroup && t.w.dtype == DType::kI8 &&
+      lora::integer_merge_supported(stack, module)) {
+    const lora::MergeScheme scheme = lora::merge_scheme();
+    const bool delta = (scheme == lora::MergeScheme::kDelta || scheme == lora::MergeScheme::kDeltaDither) && remerge &&
+                       merge_strengths_.size() == static_cast<std::size_t>(stack.files());
+    if (scheme == lora::MergeScheme::kTotal || delta) {
+      const std::size_t min_scratch =
+          delta ? lora::device_merge_int8_delta_min_scratch(stack, module, host, merge_strengths_)
+                : lora::device_merge_int8_min_scratch(stack, module, host);
+      if (avail < min_scratch) return false;
+      const std::size_t bytes =
+          std::min(avail, delta ? lora::device_merge_int8_delta_full_scratch(stack, module, host, merge_strengths_)
+                                : lora::device_merge_int8_full_scratch(stack, module, host));
+      void* const scratch = arena_.alloc_stack(bytes);
+      if (scheme == lora::MergeScheme::kTotal) {
+        lora::merge_int8_total_device(stack, module, static_cast<std::int8_t*>(t.w.data),
+                                      static_cast<const float*>(t.scale.data), t.w.dim(0), t.w.dim(1), t.group, host,
+                                      scratch, bytes, nullptr);
+      } else {
+        lora::merge_int8_delta_device(stack, module, static_cast<std::int8_t*>(t.w.data),
+                                      static_cast<const float*>(t.scale.data), t.w.dim(0), t.w.dim(1), t.group,
+                                      merge_strengths_, scheme == lora::MergeScheme::kDeltaDither, host, scratch, bytes,
+                                      nullptr);
+      }
+      return true;
+    }
+  }
   if (t.group == 0 && t.w.dtype == DType::kBF16 && lora::device_mergeable(stack, module)) {
     if (avail < lora::device_merge_min_scratch(stack, module, host)) return false;
     const std::size_t bytes = std::min(avail, lora::device_merge_full_scratch(stack, module, host));
@@ -684,6 +715,7 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
   }
   merge_targets_ = std::move(kept);
   if (merge_targets_.empty() && memo_.empty()) pristine_.reset();
+  commit_merge_strengths(s);
   return true;
 }
 
@@ -730,13 +762,30 @@ void MossDit::remerge_lora_modules(const lora::LoraStack& stack, const std::vect
   MI_CUDA_CHECK(cudaDeviceSynchronize());  // no forward may read the weights while they change
   MergeScratch scratch;  // one pinned block for the whole pass; without it every module owns pageable memory
   // Module by module (a failure leaves earlier modules re-merged: the caller discards the model then).
+  const lora::MergeScheme scheme = lora::merge_scheme();
+  const bool delta_scheme = (scheme == lora::MergeScheme::kDelta || scheme == lora::MergeScheme::kDeltaDither) &&
+                            merge_strengths_.size() == static_cast<std::size_t>(stack.files());
   for (const auto& [module, t] : todo) {
+    if (delta_scheme && t.w.dtype == DType::kI8 && t.group == kernels::lora::kMergeConvRotGroup &&
+        lora::integer_merge_supported(stack, module)) {
+      // The rows as they are plus the new-minus-old integer steps: no pristine read, no upload of the base.
+      if (merge_on_device(stack, module, t, true)) {
+        refresh_fp16(t.w);
+        continue;
+      }
+      MergeStaging staging(t, true, &scratch);  // the current rows, for the host fallback
+      lora::merge_delta_int8(stack, module, staging.w<std::int8_t>(), staging.scale(), t.w.dim(0), t.w.dim(1), t.group,
+                             merge_strengths_, scheme == lora::MergeScheme::kDeltaDither);
+      staging.store();
+      refresh_fp16(t.w);
+      continue;
+    }
     MergeStaging staging(t, false, &scratch);
     if (t.group == 0 && lora::device_mergeable(stack, module)) {
       // The pristine bits back into the target, then the merge on the GPU.
       pristine_->restore_bf16(module, staging.w<std::uint16_t>(), staging.bias());
       staging.store();
-      if (merge_on_device(stack, module, t)) {
+      if (merge_on_device(stack, module, t, true)) {
         refresh_fp16(t.w);
         continue;
       }
@@ -745,7 +794,7 @@ void MossDit::remerge_lora_modules(const lora::LoraStack& stack, const std::vect
       // The pristine INT8 grid back into the target, then the ConvRot merge on the GPU.
       pristine_->restore_int8(module, staging.w<std::int8_t>(), staging.scale());
       staging.store();
-      if (merge_on_device(stack, module, t)) {
+      if (merge_on_device(stack, module, t, true)) {
         refresh_fp16(t.w);
         continue;
       }
@@ -755,6 +804,12 @@ void MossDit::remerge_lora_modules(const lora::LoraStack& stack, const std::vect
     refresh_fp16(t.w);
   }
   if (kernels::sm75::fp16_weights()) MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+  commit_merge_strengths(stack);
+}
+
+void MossDit::commit_merge_strengths(const lora::LoraStack& stack) {
+  merge_strengths_.resize(static_cast<std::size_t>(stack.files()));
+  for (int i = 0; i < stack.files(); ++i) merge_strengths_[static_cast<std::size_t>(i)] = stack.strength(i);
 }
 
 std::size_t MossDit::pristine_bytes(const lora::LoraStack& stack, const quant::QuantIndex* quant) {
@@ -954,6 +1009,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     if (!merge_on_device(*merges, module, t)) merge_on_host(module, t);
     merge_targets_.emplace_back(module, t);
   }
+  if (merges != nullptr) commit_merge_strengths(*merges);
   // sm_75: every bf16 linear weight becomes fp16 in place (the fp16 GEMM path in kernels/basic/gemm.cpp). Streamed
   // block buffers are converted by BlockWeights::Pass::acquire() after each copy. One-time cost at load, after the
   // pre-merged adapters above so they still run their bf16 kernels.

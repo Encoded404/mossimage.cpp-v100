@@ -35,6 +35,7 @@
 #include "kernels/lora/lora_gemm.h"
 #include "kernels/quant/quant.h"
 #include "models/lora/lora.h"
+#include "models/lora/lora_merge_device.h"
 #include "models/lora/side_branch.h"
 #include "test_lora_util.h"
 #include "test_util.h"
@@ -780,6 +781,131 @@ TEST(LoraBlock, OverheadAt1024) {
     if (int8) {
       EXPECT_LE(pct[1][1], 16.0) << "INT8, one rank-64 LoRA (accepted bound; AC24 target 10 %)";
     }
+  }
+}
+
+// MergeSchemeBench: wall time and quality of the INT8 load/re-merge paths on the real block, through the device
+// kernels (MI_LORA_BENCH=1). One [lora-bench] line per module and scheme; tools/bench-lora-remerge.sh and
+// tools/bench-lora-merge-quant.sh drive it with MI_LORA_REMERGE / MI_LORA_MERGE_RANGE. Quality is vs the exact
+// W + strength*Delta on the host (the fp32 merge of the same base), so it separates the merge's own loss from the
+// base's. `delta` is timed as a change from strength 1 to 0.5 with the rows the 1.0 merge left.
+TEST(LoraBlock, MergeSchemeBench) {
+  if (std::getenv("MI_LORA_BENCH") == nullptr) GTEST_SKIP() << "set MI_LORA_BENCH=1";
+  if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
+  if (!fs::exists(tl::kInt8File)) GTEST_SKIP() << "absent: " << tl::kInt8File;
+  const quant::QuantModel qm = quant::open_quant_model(tl::kInt8File);
+  const Int8Block w = load_int8_block(qm);
+  // A real adapter when MI_LORA_BENCH_LORA names one, else the block's synthetic rank-64 pair.
+  std::optional<LoraStack> real;
+  if (const char* lp = std::getenv("MI_LORA_BENCH_LORA"); lp != nullptr && *lp != '\0') {
+    const LoraSpec spec{lp, 1.0f};
+    real.emplace(std::span<const LoraSpec>(&spec, 1), moss_dit_targets());
+  }
+  LoraStack stack = real.has_value() ? std::move(*real) : real_stack(1.0f, 1.0f);
+  const MergeScheme scheme = merge_scheme();
+  const float range = merge_quant_range();
+  struct Mod { const char* name; const Int8Linear* lin; std::int64_t row, n; };
+  const Mod mods[] = {{"layers.20.proj.q", &w.qkv, 0, kD},
+                      {"layers.20.proj.k", &w.qkv, kD, kD},
+                      {"layers.20.proj.v", &w.qkv, 2 * kD, kD},
+                      {"layers.20.proj.o", &w.o, 0, w.o.n},
+                      {"layers.20.proj.ffn_up_gate", &w.ug, 0, w.ug.n},
+                      {"layers.20.proj.ffn_down", &w.down, 0, w.down.n}};
+  for (const Mod& m : mods) {
+    if ((scheme == MergeScheme::kTotal || scheme == MergeScheme::kDelta || scheme == MergeScheme::kDeltaDither) &&
+        !integer_merge_supported(stack, m.name)) {
+      std::printf("[lora-bench] scheme=%s range=%g module=%s skipped=non-low-rank\n", merge_scheme_name(scheme), range,
+                  m.name);
+      continue;
+    }
+    const std::int64_t n = m.n, k = m.lin->k;
+    stack.set_strength(0, 1.0f);
+    const std::vector<std::int8_t> hq = m.lin->w.get<std::int8_t>();
+    const std::vector<float> hs = m.lin->s.get<float>();
+    std::vector<float> base(static_cast<std::size_t>(n * k));
+    quant::dequantize_rows(hq.data() + m.row * k, hs.data() + m.row, n, k, 256, base.data());
+    std::vector<float> delta(static_cast<std::size_t>(n * k), 0.0f);
+    add_merged_rows(stack, m.name, 0, n, delta.data());
+    const bool dither = scheme == MergeScheme::kDeltaDither;
+    const bool delta_scheme = scheme == MergeScheme::kDelta || dither;
+    const float final_strength = delta_scheme ? 0.5f : 1.0f;
+    if (delta_scheme) stack.set_strength(0, final_strength);
+    std::vector<float> exact = base;
+    add_merged_rows(stack, m.name, 0, n, exact.data());
+    if (delta_scheme) stack.set_strength(0, 1.0f);  // the rows the delta update starts from
+    const std::vector<float> old(static_cast<std::size_t>(stack.files()), 1.0f);
+    const std::size_t scratch_bytes =
+        std::max<std::size_t>(delta_scheme ? lora::device_merge_int8_delta_full_scratch(stack, m.name, false, old)
+                                           : lora::device_merge_int8_full_scratch(stack, m.name, false),
+                              1u << 20);
+    DeviceBuffer scratch(scratch_bytes);
+    Dev dq(mi::DType::kI8, {n, k}, hq.data() + m.row * k);
+    Dev ds(mi::DType::kF32, {n}, hs.data() + m.row);
+    // `prepare` puts the rows back at strength 1.0 (the delta scheme's starting state); `step` is the update timed.
+    const auto prepare = [&] {
+      if (delta_scheme) {
+        stack.set_strength(0, 1.0f);
+        lora::merge_requantize_int8_device(stack, m.name, dq.p<std::int8_t>(), ds.p<float>(), n, k, 256, false,
+                                           scratch.get(), scratch_bytes, nullptr);
+        stack.set_strength(0, final_strength);
+      }
+    };
+    const auto step = [&] {
+      if (scheme == MergeScheme::kTotal) {
+        lora::merge_int8_total_device(stack, m.name, dq.p<std::int8_t>(), ds.p<float>(), n, k, 256, false, scratch.get(),
+                                      scratch_bytes, nullptr);
+      } else if (delta_scheme) {
+        lora::merge_int8_delta_device(stack, m.name, dq.p<std::int8_t>(), ds.p<float>(), n, k, 256, old, dither, false,
+                                      scratch.get(), scratch_bytes, nullptr);
+      } else {
+        lora::merge_requantize_int8_device(stack, m.name, dq.p<std::int8_t>(), ds.p<float>(), n, k, 256, false,
+                                           scratch.get(), scratch_bytes, nullptr);
+      }
+    };
+    prepare();
+    step();
+    MI_CUDA_CHECK(cudaDeviceSynchronize());
+    cudaEvent_t e0, e1;
+    MI_CUDA_CHECK(cudaEventCreate(&e0));
+    MI_CUDA_CHECK(cudaEventCreate(&e1));
+    constexpr int kIters = 10;
+    double total_ms = 0;
+    for (int i = 0; i < kIters + 2; ++i) {
+      prepare();
+      MI_CUDA_CHECK(cudaEventRecord(e0));
+      step();
+      MI_CUDA_CHECK(cudaEventRecord(e1));
+      MI_CUDA_CHECK(cudaEventSynchronize(e1));
+      float one = 0;
+      MI_CUDA_CHECK(cudaEventElapsedTime(&one, e0, e1));
+      if (i >= 2) total_ms += one;  // two warm-up iterations are not counted
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    const double ms = total_ms / kIters;
+    const std::vector<std::int8_t> gq = dq.get<std::int8_t>();
+    const std::vector<float> gs = ds.get<float>();
+    std::vector<float> got(static_cast<std::size_t>(n * k));
+    quant::dequantize_rows(gq.data(), gs.data(), n, k, 256, got.data());
+    const auto norm = [](const std::vector<float>& v) {
+      double s = 0;
+      for (float x : v) s += static_cast<double>(x) * x;
+      return std::sqrt(s);
+    };
+    double dot = 0, dd = 0, err2 = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      dot += static_cast<double>(got[i] - base[i]) * delta[i];
+      dd += static_cast<double>(delta[i]) * delta[i];
+      const double e = static_cast<double>(got[i]) - exact[i];
+      err2 += e * e;
+    }
+    std::size_t changed = 0;
+    for (std::size_t i = 0; i < gq.size(); ++i) changed += gq[i] != hq[static_cast<std::size_t>(m.row * k) + i];
+    std::printf("[lora-bench] scheme=%s range=%g module=%s ms=%.4f gbps=%.1f err=%.5f alpha=%.4f changed=%.4f\n",
+                merge_scheme_name(scheme), range, m.name, ms,
+                (2.0 * static_cast<double>(n * k) / (ms * 1e-3)) / 1e9, std::sqrt(err2) / norm(exact),
+                dd > 0 ? dot / dd : 0.0, static_cast<double>(changed) / static_cast<double>(gq.size()));
+    std::fflush(stdout);
   }
 }
 
