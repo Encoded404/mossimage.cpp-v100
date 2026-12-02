@@ -257,32 +257,51 @@ tools/bench-sm70.sh -n 3 -t attn -o shipped,rows=64,prefetch=0            # the 
 tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the DiT's, where the hint does least
 ```
 
-## The GEMM mainloop is at vendor parity; the fused epilogues are not
+## The GEMM mainloop is at vendor parity, and the fused epilogues are exactness, not slack
 
-The `[quant perf]` table the harness prints for each site separates the GEMM from its epilogue, and it reorders what is left
-to do on this card:
+The `[quant perf]` table separates each site's GEMM from its epilogue, and the separation inverts the reading of the `o`
+site:
 
 | site | cuBLASLt | INT8, plain epilogue | INT8, fused epilogue | the fusion costs |
 |---|---|---|---|---|
-| `qkv` (already plain) | 7.910 | 7.855 | — | — |
-| `o` (gated residual) | 2.661 | 2.682 | 3.050 | **0.368 ms** |
-| `up_gate` (SiTU-GLU) | 18.166 | 16.050 | 16.733 | **0.683 ms** |
-| `down` (gated residual) | 7.845 | 6.522 | 6.879 | **0.357 ms** |
+| `qkv` (already plain) | 7.940 | 7.831 | — | — |
+| `o` (gated residual) | 2.658 | 2.674 | 3.046 | **0.372 ms** |
+| `up_gate` (SiTU-GLU) | 19.252 | 15.672 | 15.947 | 0.275 ms |
+| `down` (gated residual) | 7.866 | 6.524 | 6.894 | **0.370 ms** |
 
-Against a plain epilogue the kernel is at or above cuBLASLt on every site — `o` included, at 2.682 against 2.661. So `o`'s
-13 % deficit was never the GEMM: it was the only site whose fusion could be measured separately. The three fusions
-together cost 1.408 ms of a 34.504 ms block, **4.1 % of the GEMM time and 3.1 % of the step**, which is more than the
-attention pipeline returned.
+Against a plain epilogue the kernel is at or above cuBLASLt on every site — `o` included, 2.674 against 2.658. `o`'s 13 %
+deficit was never the GEMM: it was the only site whose fusion could be measured apart from the kernel.
 
-What they cost is not bandwidth in principle. `o`'s residual is a 52 MB stream that at the 415 GB/s the rotate+quantize
-kernel reaches would take 0.125 ms rather than 0.368, i.e. 141 GB/s as measured. It is not the access width either:
-`kAlignC` is 8 bf16, 16 bytes per access, and eight such accesses per thread is far more in flight than a saturated stream
-needs. The two remaining explanations — the stream itself, or the visitor node's structure around it — are separated by
-timing the same kernel with the residual pointed at the output buffer, so the read lands on lines the store of the same
-fragment has just written.
+The three fusions cost 1.017 ms of a 34.408 ms block, 3.0 % of the GEMM time and 2.3 % of the step. Three probes say what
+that is, and each one eliminates a guess:
 
-That is the largest single item left on this backend, and unlike the last three attempts on attention it is one whose size
-is now known rather than projected.
+- **Not traffic.** Pointing the residual at the output buffer, so the read lands on lines the store of the same fragment
+  has just written, changes nothing: +0.372 → +0.367 on `o`, +0.370 → +0.383 on `down`. The 52 MB stream is free.
+- **Not access width.** `kAlignC` is 8 bf16 — 16 bytes per access, eight per thread — which is far more in flight than a
+  saturated stream needs.
+- **Not concurrency**, which the 64-row tile was supposed to fix: two CTAs of four warps put the same eight warps into the
+  epilogue phase as one CTA of eight, so nothing changed while the mainloop paid 5.3 %.
+
+What it is, is instruction throughput. The fused node adds six instructions per output element over the plain one — a
+multiply by the gate, the residual add, and two bf16 round-trips at two instructions each — and the sites write 26.1 M
+output elements against an SM instruction rate of 442 G/s:
+
+| what the fusion adds | instructions per element | time |
+|---|---|---|
+| the gate multiply | 1 | 0.059 ms |
+| the residual add | 1 | 0.059 ms |
+| `rbf` on the product | 2 | 0.118 ms |
+| `rbf` on the dequantized value | 2 | 0.118 ms |
+| **sum** | **6** | **0.354 ms against 0.372 measured** |
+
+The two round-trips are four of the six, and the bf16 linear's semantics need both: dropping the outer one changes 26.2 %
+of the outputs, the inner one 16.8 %. So the epilogue is not slack in the kernel — it is the cost of reproducing the bf16
+path's double rounding exactly, on 26 M elements per site, in a phase that has one CTA's eight warps and cannot have more
+because the register file is full of accumulators. The plain epilogue is already minimal for the same reason: `acc * xs`
+then `* ws` then `+ bias`, because the row scale and the column scale form an outer product that cannot be precomputed.
+
+That closes the GEMMs. All four sites are at or above the vendor kernel with the epilogue they need, and the remaining 3.0 %
+is the tier's exactness guarantee being paid for in instructions rather than bytes.
 
 ## What is still on the table
 
