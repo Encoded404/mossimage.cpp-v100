@@ -482,8 +482,13 @@ TEST(LoraBlock, StrengthZeroIsBitIdentical) {
 TEST(LoraBlock, Int8SideBranchEqualsReferenceMath) {
   if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
   if (const std::string m = missing_inputs(); !m.empty()) GTEST_SKIP() << m;
-  if (!fs::exists(tl::kInt8File)) GTEST_SKIP() << "absent: " << tl::kInt8File;
-  const quant::QuantModel qm = quant::open_quant_model(tl::kInt8File);
+  // The test fixtures' model path is the CI machine's; MI_LORA_BENCH_MODEL points a bench at the checkout's own.
+  const char* const model_env = std::getenv("MI_LORA_BENCH_MODEL");
+  const std::string model_path = model_env != nullptr && *model_env != '\0' ? model_env : tl::kInt8File;
+  if (!fs::exists(model_path)) {
+    GTEST_SKIP() << "absent: " << model_path << " (set MI_LORA_BENCH_MODEL to the INT8 ConvRot DiT)";
+  }
+  const quant::QuantModel qm = quant::open_quant_model(model_path);
   const Int8Block w = load_int8_block(qm);
   LoraStack stack = real_stack();
   SideBranches sb(stack);
@@ -792,8 +797,13 @@ TEST(LoraBlock, OverheadAt1024) {
 TEST(LoraBlock, MergeSchemeBench) {
   if (std::getenv("MI_LORA_BENCH") == nullptr) GTEST_SKIP() << "set MI_LORA_BENCH=1";
   if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
-  if (!fs::exists(tl::kInt8File)) GTEST_SKIP() << "absent: " << tl::kInt8File;
-  const quant::QuantModel qm = quant::open_quant_model(tl::kInt8File);
+  // The test fixtures' model path is the CI machine's; MI_LORA_BENCH_MODEL points a bench at the checkout's own.
+  const char* const model_env = std::getenv("MI_LORA_BENCH_MODEL");
+  const std::string model_path = model_env != nullptr && *model_env != '\0' ? model_env : tl::kInt8File;
+  if (!fs::exists(model_path)) {
+    GTEST_SKIP() << "absent: " << model_path << " (set MI_LORA_BENCH_MODEL to the INT8 ConvRot DiT)";
+  }
+  const quant::QuantModel qm = quant::open_quant_model(model_path);
   const Int8Block w = load_int8_block(qm);
   // A real adapter when MI_LORA_BENCH_LORA names one, else the block's synthetic rank-64 pair.
   std::optional<LoraStack> real;
