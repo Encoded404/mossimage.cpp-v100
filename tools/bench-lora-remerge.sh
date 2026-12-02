@@ -1,7 +1,8 @@
 #!/bin/sh
 # Measures the four re-merge schemes on the real MOSS INT8 ConvRot block through the engine's device path:
-#   pristine     restore the base and requantize the whole row (the original; takes MI_LORA_MERGE_RANGE)
-#   total        restore the base and add the integer total delta on its scale (one rotation, no scale write)
+#   pristine     restore the base and requantize the whole row (the accurate path; takes MI_LORA_MERGE_RANGE)
+#   total        restore the base and add the integer total delta on its scale (one rotation, no scale write);
+#                127 only: the microbench calls the kernel directly, but the product path falls back to pristine at 125
 #   delta        add new-minus-old integer steps to the rows as they are (no pristine read, no upload)
 #   delta-dither delta with the fixed dither (linear strength response)
 # One row per (scheme, module): ms, GB/s (of the q plane the scheme touches), err vs the exact W + strength*Delta,
@@ -11,7 +12,7 @@
 set -eu
 bin=${MOSSINFER_TESTS:-build/linux-cuda12-sm70/mossinfer_tests}
 schemes="pristine total delta delta-dither"
-range=${MI_LORA_MERGE_RANGE:-127}
+range=${MI_LORA_MERGE_RANGE:-125}
 docker=${MOSSINFER_DOCKER:-}
 out=
 while [ $# -gt 0 ]; do

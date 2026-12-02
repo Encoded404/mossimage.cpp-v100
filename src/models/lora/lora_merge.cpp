@@ -244,7 +244,7 @@ MergeScheme merge_scheme() {
 
 float merge_quant_range() {
   static const float range = [] {
-    const float r = env_positive_float("MI_LORA_MERGE_RANGE", 127.0f);
+    const float r = env_positive_float("MI_LORA_MERGE_RANGE", 125.0f);
     if (r > 127.0f) throw LoraError("mi::lora: MI_LORA_MERGE_RANGE must be at most 127 (the INT8 grid)");
     return r;
   }();

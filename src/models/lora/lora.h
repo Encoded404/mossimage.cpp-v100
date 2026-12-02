@@ -176,7 +176,9 @@ Placement parse_placement(std::string_view name);  // one of those; std::invalid
 // How a re-merge writes the merged rows of a merged module (env MI_LORA_REMERGE, read once per process):
 //   kPristine     restore the pristine base and requantize the whole merged row (the default; the original path).
 //   kTotal        restore the pristine base and add the total delta's rounded integer steps on the base grid: one
-//                 rotation instead of two and no scale change.
+//                 rotation instead of two and no scale change. The base has to be on the file's 127 grid, so this is
+//                 skipped when MI_LORA_MERGE_RANGE is not 127 (at 125 there is no such base: the 125 result comes from
+//                 re-estimating the scale, which is the pristine path).
 //   kDelta        add (new - old) integer steps to the rows as they are, without reading the pristine: the cheapest
 //                 path, exact from the state the last merge left, and it needs the coefficients that state used.
 //   kDeltaDither  kDelta with a fixed per-element dither, which makes the strength response linear instead of a
@@ -186,9 +188,10 @@ Placement parse_placement(std::string_view name);  // one of those; std::invalid
 enum class MergeScheme : std::uint8_t { kPristine, kTotal, kDelta, kDeltaDither };
 const char* merge_scheme_name(MergeScheme s);  // "pristine", "total", "delta", "delta-dither"
 MergeScheme merge_scheme();                    // MI_LORA_REMERGE; throws LoraError for an unknown value
-// MI_LORA_MERGE_RANGE (default 127): the re-quantizing merge's absmax/L. L < 127 coarsens the step by 127/L and moves
-// the values already on the 127 grid off the new one, which dithers the rounded delta (125 measured enough to recover
-// the full strength of a merged LoRA, at ~0.1 pp more noise). Only the requantizing merges use it.
+// MI_LORA_MERGE_RANGE (default 125; 127 is the file grid): the re-quantizing merge's absmax/L. L < 127 coarsens the
+// step by 127/L and moves the values already on the 127 grid off the new one, which dithers the rounded delta (125
+// measured enough to recover the full strength of a merged LoRA, at ~0.1 pp more noise). Only the requantizing merge
+// uses it to set the grid; kTotal only checks it (its base must be the file's 127 grid).
 float merge_quant_range();
 
 // How the base stores a block linear, one value per quant::QuantFormat (merges need kBf16 or kInt8, INT8 ConvRot).

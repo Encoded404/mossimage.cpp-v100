@@ -70,8 +70,8 @@ void rotate_group(const float* w, const float* h, int g, float* out) {
 void quantize_row(const float* x, std::int64_t k, std::int8_t* q, float* scale, float range) {
   float amax = 0.0f;
   for (std::int64_t c = 0; c < k; ++c) amax = std::max(amax, std::fabs(x[c]));
-  // The merge's range knob (MI_LORA_MERGE_RANGE): 127 is the file format's grid; a smaller L coarsens the step by
-  // 127/L and shifts every value already on the 127-grid off this one, which dithers a re-quantized delta.
+  // The merge's range knob (MI_LORA_MERGE_RANGE, default 125): 127 is the file format's grid; a smaller L coarsens
+  // the step by 127/L and shifts every value already on the 127-grid off this one, which dithers a re-quantized delta.
   const float s = std::max(amax * (1.0f / range), kMinScale);
   for (std::int64_t c = 0; c < k; ++c) {
     const float v = std::nearbyint(x[c] / s);

@@ -7,7 +7,7 @@
 #   err    ||stored - (W + strength*Delta)|| / ||W + strength*Delta|| on the host (the merge's own loss)
 #   alpha  <stored - W, Delta> / ||Delta||^2 (realized strength; 1 is the requested one)
 #   changed fraction of int8 values that moved
-# The range is MI_LORA_MERGE_RANGE; 127 is the original grid, 125 the measured dither.
+# The range is MI_LORA_MERGE_RANGE (default 125); 127 is the file grid, 125 the measured dither.
 #
 # usage: tools/bench-lora-merge-quant.sh [-b BIN] [-r "127 126 125 120"] [-d DOCKER] [-o OUT]
 set -eu

@@ -510,7 +510,8 @@ void MossDit::remerge_into(const lora::PristineWeights& pristine, const lora::Lo
                            const MergeTarget& t, MergeStaging& staging) {
   if (t.group == 0) {
     pristine.remerge_bf16(stack, module, staging.w<std::uint16_t>(), staging.bias());
-  } else if (lora::merge_scheme() == lora::MergeScheme::kTotal && lora::integer_merge_supported(stack, module)) {
+  } else if (lora::merge_scheme() == lora::MergeScheme::kTotal && lora::merge_quant_range() == 127.0f &&
+             lora::integer_merge_supported(stack, module)) {
     // The total delta's integer steps on the base grid, one rotation and no scale change (the staging holds the base).
     lora::merge_total_int8(stack, module, staging.w<std::int8_t>(), staging.scale(), t.w.dim(0), t.w.dim(1), t.group);
   } else {
@@ -545,7 +546,8 @@ bool MossDit::merge_on_device(const lora::LoraStack& stack, const std::string& m
     const lora::MergeScheme scheme = lora::merge_scheme();
     const bool delta = (scheme == lora::MergeScheme::kDelta || scheme == lora::MergeScheme::kDeltaDither) && remerge &&
                        merge_strengths_.size() == static_cast<std::size_t>(stack.files());
-    if (scheme == lora::MergeScheme::kTotal || delta) {
+    const bool total = scheme == lora::MergeScheme::kTotal && lora::merge_quant_range() == 127.0f;
+    if (total || delta) {
       const std::size_t min_scratch =
           delta ? lora::device_merge_int8_delta_min_scratch(stack, module, host, merge_strengths_)
                 : lora::device_merge_int8_min_scratch(stack, module, host);
@@ -554,7 +556,7 @@ bool MossDit::merge_on_device(const lora::LoraStack& stack, const std::string& m
           std::min(avail, delta ? lora::device_merge_int8_delta_full_scratch(stack, module, host, merge_strengths_)
                                 : lora::device_merge_int8_full_scratch(stack, module, host));
       void* const scratch = arena_.alloc_stack(bytes);
-      if (scheme == lora::MergeScheme::kTotal) {
+      if (total) {
         lora::merge_int8_total_device(stack, module, static_cast<std::int8_t*>(t.w.data),
                                       static_cast<const float*>(t.scale.data), t.w.dim(0), t.w.dim(1), t.group, host,
                                       scratch, bytes, nullptr);

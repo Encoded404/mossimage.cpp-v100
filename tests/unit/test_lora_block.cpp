@@ -827,6 +827,10 @@ TEST(LoraBlock, MergeSchemeBench) {
                       {"layers.20.proj.ffn_up_gate", &w.ug, 0, w.ug.n},
                       {"layers.20.proj.ffn_down", &w.down, 0, w.down.n}};
   for (const Mod& m : mods) {
+    if (scheme == MergeScheme::kTotal && range != 127.0f) {
+      std::printf("[lora-bench] scheme=total range=%g module=%s skipped=127-only\n", range, m.name);
+      continue;
+    }
     if ((scheme == MergeScheme::kTotal || scheme == MergeScheme::kDelta || scheme == MergeScheme::kDeltaDither) &&
         !integer_merge_supported(stack, m.name)) {
       std::printf("[lora-bench] scheme=%s range=%g module=%s skipped=non-low-rank\n", merge_scheme_name(scheme), range,
