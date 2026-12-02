@@ -17,6 +17,10 @@
 #         MI_SM70_ATTN_DIT_SPLITD (1 = the output split across a warp pair: 128 rows, 16 warps),
 #         MI_SM70_ATTN_TE_ROWS does not apply.
 #
+# Before a setting is timed its correctness suite runs with the same environment, and a failure stops the run: a staged
+# attention variant whose store was never called measured 2.09x faster than the shipped kernel by doing no work, and the
+# suite that would have caught it had been run with that knob unset. `-x` skips the check.
+#
 # Read the ms and the harness's TFLOPS, not its "% of peak" column: that one is a per-architecture constant. The
 # projected step replaces the measured bf16 step (MI_QUANT_BF16_STEP_MS, default 1380 ms) with these GEMM times, so it
 # moves with the knobs but is a model, not a measurement.
@@ -29,6 +33,7 @@
 #   -o, --only LIST     comma-separated settings to run, e.g. shipped,band=8,warps=16+band=8
 #   -t, --tests LIST    gemm, attn, dit or both (default both = all three)
 #   -d, --docker NAME   run inside that container (docker exec -e ... NAME), for a GPU passed through to it
+#   -x, --no-check       skip the correctness suite that each setting runs before being timed
 #   -q, --quiet         print the tables only
 #   -h, --help          this text
 #
@@ -55,6 +60,9 @@ cooldown=2
 only=
 tests=both
 quiet=0
+# Each setting's own correctness suite runs before it is timed, and a failure stops the run. -x turns that off for a run
+# that only re-measures a kernel whose suite was already green at this commit.
+skip_check=0
 # The measured bf16 step the harness projects these GEMM times into (its own default when unset). Set it to the bf16
 # step on this machine to make the step ms column mean something here.
 bf16_step=${MI_QUANT_BF16_STEP_MS:-}
@@ -68,6 +76,7 @@ while [ $# -gt 0 ]; do
     -t | --tests) [ $# -ge 2 ] || die "$1 needs gemm, attn or both"; tests=$2; shift 2 ;;
     -d | --docker) [ $# -ge 2 ] || die "$1 needs a container name"; docker=$2; shift 2 ;;
     -q | --quiet) quiet=1; shift ;;
+    -x | --no-check) skip_check=1; shift ;;
     -h | --help) usage; exit 0 ;;
     *) die "unknown option $1 (try --help)" ;;
   esac
@@ -100,6 +109,30 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
 # run <log> <gtest filter> [VAR=VAL ...]: one process with those knobs in its environment, output to <log>.
+# The correctness suite a setting's own kernels answer to. A number for a configuration whose suite has never run is not a
+# measurement: a staged attention variant whose store was never called measured 2.09x faster than the shipped kernel by
+# doing no work, and every test passed because the knob was unset when they ran.
+check_filter() {
+  case $1 in
+    gemm) printf 'GpuQuantKernels.*-GpuQuantKernels.Throughput:GpuQuantKernels.RejectsBadOperands' ;;
+    *) printf 'GpuAttention.*-GpuAttention.Hd128Tile*:GpuAttention.Hd256Tile*:GpuAttention.ForcedTileMustMatchHeadDim' ;;
+  esac
+}
+
+# check <setting> <phase> <log> [VAR=VAL ...]: aborts the run unless that setting's correctness suite passes. run()
+# assigns `log`, so the caller's timing path is restored by `put` before it returns.
+check() {
+  phase=$1
+  setting=$2
+  timing=$3
+  shift 3
+  check_log=$timing.check
+  run "$check_log" "$(check_filter "$phase")" "$@"
+  grep -q "\[  PASSED  \]" "$check_log" ||
+    die "$setting fails the correctness suite; not timing it (see $check_log)"
+  log=$timing  # run() assigns `log`, so the caller gets its path back
+}
+
 run() {
   log=$1
   filter=$2
@@ -221,7 +254,6 @@ shipped|
 rows=64|MI_SM70_ATTN_TE_ROWS=64
 prefetch=0|MI_SM70_ATTN_L2_PREFETCH=0
 rows=64+prefetch=0|MI_SM70_ATTN_TE_ROWS=64 MI_SM70_ATTN_L2_PREFETCH=0
-te_staged=1|MI_SM70_ATTN_TE_STAGED=1
 EOF
 }
 
@@ -343,6 +375,10 @@ if [ "$tests" = gemm ] || [ "$tests" = both ]; then
         n_run=$((n_run + 1))
         log=$tmp/gemm.$n_run.log
         start=$(date +%s)
+        if [ "$skip_check" -eq 0 ]; then
+          # shellcheck disable=SC2086
+          check gemm "$name" "$log" $envs
+        fi
         # shellcheck disable=SC2086
         run "$log" GpuQuantKernels.Throughput $envs
         before=$(wc -c <"$tmp/gemm.raw")
@@ -385,6 +421,10 @@ if [ "$tests" = attn ] || [ "$tests" = both ]; then
         n_run=$((n_run + 1))
         log=$tmp/attn.$n_run.log
         start=$(date +%s)
+        if [ "$skip_check" -eq 0 ]; then
+          # shellcheck disable=SC2086
+          check attn "$name" "$log" $envs
+        fi
         # shellcheck disable=SC2086
         run "$log" GpuAttentionPerf.TeShapes $envs
         before=$(wc -c <"$tmp/attn.raw")
@@ -423,6 +463,10 @@ if [ "$tests" = dit ] || [ "$tests" = both ]; then
         n_run=$((n_run + 1))
         log=$tmp/dit.$n_run.log
         start=$(date +%s)
+        if [ "$skip_check" -eq 0 ]; then
+          # shellcheck disable=SC2086
+          check dit "$name" "$log" $envs
+        fi
         # shellcheck disable=SC2086
         run "$log" GpuAttentionPerf.DitShapes $envs
         before=$(wc -c <"$tmp/dit.raw")

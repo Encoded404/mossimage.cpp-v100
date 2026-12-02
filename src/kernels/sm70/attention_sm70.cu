@@ -45,7 +45,7 @@ struct Params {
 // kPrefetch is a template parameter, not a runtime flag: as a branch, ptxas keeps the prefetch's addressing live on the
 // shipped path too (measured: 7 registers per thread more, and a 16-byte spill in the 192-row tile). Compiled
 // separately, the off instantiation is the kernel that was measured.
-template <int D, int BN, int kBM, bool kPrefetch, bool kStaged = false>
+template <int D, int BN, int kBM, bool kPrefetch>
 __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
   constexpr int kThreads = kBM * 2;
   constexpr int kQStride = D + 8, kVStride = BN + 8;
@@ -89,69 +89,12 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
   for (int d = 0; d < D / 16; ++d) wmma::fill_fragment(o[d], 0.f);
   float m[2] = {-1e30f, -1e30f}, l[2] = {0.f, 0.f};
   const int end = p.causal ? min(len_k, max(0, row_base + rows + shift)) : len_k;
-  // The staged fill (kStaged): a Volta fill is an LDG followed by an STS in the same threads, so a fill issued at the top
-  // of a tile makes those threads wait for the load before they reach the compute. Parking the loaded rows in registers
-  // and deferring the store until after qk, the softmax and pv leaves the load in flight for a whole tile, which is what
-  // the DiT's kernel gained 1.30x from. Each operand is BN * D / kThreads elements per thread -- 43 here, 21 packed bf16
-  // registers -- and the single K and V slots still hold the tile being computed, so no shared memory is added. The
-  // guards on the staging loops are `if constexpr`: a `break` there is a control-flow edge that stops ptxas hoisting the
-  // loads, which cost the DiT pipeline 14% when it was unconditional.
-  constexpr int kElements = BN * D;
-  constexpr int kPairs = (kElements / 2 + kThreads - 1) / kThreads;
-  constexpr bool kExactStage = kElements % (2 * kThreads) == 0;
-  __nv_bfloat162 rk[kPairs], rv[kPairs];
-  auto stage = [&](const __nv_bfloat16* base, std::int64_t row_stride, std::int64_t head_off, int j0, __nv_bfloat162* dst) {
-#pragma unroll
-    for (int i = 0; i < kPairs; ++i) {
-      const int e = 2 * (tid + i * kThreads);
-      if constexpr (!kExactStage) {
-        if (e >= kElements) break;
-      }
-      const int j = e / D, d = e % D;
-      const int token = k_start + j0 + j;
-      dst[i] = j0 + j < len_k
-          ? *reinterpret_cast<const __nv_bfloat162*>(base + static_cast<std::int64_t>(token) * row_stride + head_off + d)
-          : __nv_bfloat162{};
-    }
-  };
-  auto commit = [&] {
-#pragma unroll
-    for (int i = 0; i < kPairs; ++i) {
-      const int e = 2 * (tid + i * kThreads);
-      if constexpr (!kExactStage) {
-        if (e >= kElements) break;
-      }
-      const int j = e / D, d = e % D;
-      *reinterpret_cast<__half2*>(ks + j * kQStride + d) =
-          __floats2half2_rn(__bfloat162float(rk[i].x), __bfloat162float(rk[i].y));
-      vt[d * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].x));
-      vt[(d + 1) * kVStride + j] = __float2half_rn(__bfloat162float(rv[i].y));
-    }
-  };
-  if constexpr (kStaged) {
-    if (end > 0) {  // tile zero has nothing to hide behind
-      for (int i = tid; i < BN * D; i += kThreads) {
-        const int j = i / D, d = i % D, token = k_start + j;
-        const bool valid = j < len_k;
-        ks[j * kQStride + d] = __float2half_rn(valid ? __bfloat162float(p.k[token * p.k_row + kv_head * p.k_head + d]) : 0.f);
-        vt[d * kVStride + j] = __float2half_rn(valid ? __bfloat162float(p.v[token * p.v_row + kv_head * p.v_head + d]) : 0.f);
-      }
-      __syncthreads();
-    }
-  }
   for (int j0 = 0; j0 < end; j0 += BN) {
-    if constexpr (kStaged) {
-      if (j0 + BN < end) {
-        stage(p.k, p.k_row, kv_head * p.k_head, j0 + BN, rk);
-        stage(p.v, p.v_row, kv_head * p.v_head, j0 + BN, rv);
-      }
-    } else {
-      for (int i = tid; i < BN * D; i += kThreads) {
-        const int j = i / D, d = i % D, token = k_start + j0 + j;
-        const bool valid = j0 + j < len_k;
-        ks[j * kQStride + d] = __float2half_rn(valid ? __bfloat162float(p.k[token * p.k_row + kv_head * p.k_head + d]) : 0.f);
-        vt[d * kVStride + j] = __float2half_rn(valid ? __bfloat162float(p.v[token * p.v_row + kv_head * p.v_head + d]) : 0.f);
-      }
+    for (int i = tid; i < BN * D; i += kThreads) {
+      const int j = i / D, d = i % D, token = k_start + j0 + j;
+      const bool valid = j0 + j < len_k;
+      ks[j * kQStride + d] = __float2half_rn(valid ? __bfloat162float(p.k[token * p.k_row + kv_head * p.k_head + d]) : 0.f);
+      vt[d * kVStride + j] = __float2half_rn(valid ? __bfloat162float(p.v[token * p.v_row + kv_head * p.v_head + d]) : 0.f);
     }
     if constexpr (kPrefetch) {
       // Pull the next tile's K/V rows into L2 while the QK, softmax and PV phases of this one run: the tile is
@@ -694,20 +637,6 @@ constexpr int smem_bytes(int D, int BN, int kBM) {
   return ((kBM + BN) * (D + 8) + (D + kBM) * (BN + 8)) * static_cast<int>(sizeof(__half));
 }
 
-// The same tile as `launch` below, with the fill staged through registers instead of issued in front of the compute.
-template <int D, int BN, int kBM, bool kStaged>
-void launch_staged(const Params& p, int max_seqlen, int batch, cudaStream_t stream) {
-  constexpr int kThreads = kBM * 2;
-  constexpr int bytes = smem_bytes(D, BN, kBM);
-  static_assert(bytes <= 96 * 1024);
-  auto kernel = &attention_kernel<D, BN, kBM, false, kStaged>;
-  set_max_dynamic_smem<bytes>(kernel);
-  const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
-                  static_cast<unsigned>(p.heads));
-  kernel<<<grid, kThreads, bytes, stream>>>(p);
-  MI_CUDA_CHECK_LAUNCH();
-}
-
 template <int D, int BN, int kBM>
 void launch(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStream_t stream) {
   constexpr int kThreads = kBM * 2;
@@ -769,15 +698,6 @@ bool head_dim_supported(int d) { return d == 128 || d == 256; }
 // The head_dim-256 tile is six warps (96 query rows) unless MI_SM70_ATTN_TE_ROWS=64 asks for the four-warp tile it was
 // first shipped as; once per process, like the INT8 knobs (bench_env.h). 96 rows measured 1.43x on a V100 over the three
 // long-prompt shapes (docs/sm70.md).
-// MI_SM70_ATTN_TE_STAGED=1 stages the head_dim-256 fill through registers: the load is issued a tile early and the store
-// deferred past the compute, which is the change that returned 1.30x on the DiT's kernel. This one is fill-bound at 1.31:1
-// (32 KiB of K/V against 3,072 cycles of MMA in a 96-row tile), so it is the same problem; it is off by default until it
-// has been measured.
-bool te_staged() {
-  static const bool on = bench::is("MI_SM70_ATTN_TE_STAGED", "1");
-  return on;
-}
-
 bool te_rows_wide() {
   static const bool narrow = bench::is("MI_SM70_ATTN_TE_ROWS", "64");
   return !narrow;
@@ -868,11 +788,9 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   } else if (te_rows_wide()) {
     // Six warps instead of four at 95,744 of Volta's 98,304 bytes of shared memory, and a third less K/V re-read per
     // query row: 1.43x on the text encoder's long prompts, so this is the default and four warps is the fallback.
-    if (te_staged()) launch_staged<256, 32, 96, true>(p, max_seqlen, batch, stream);
-    else launch<256, 32, 96>(p, max_seqlen, batch, prefetch, stream);
+    launch<256, 32, 96>(p, max_seqlen, batch, prefetch, stream);
   } else {
-    if (te_staged()) launch_staged<256, 32, 64, true>(p, max_seqlen, batch, stream);
-    else launch<256, 32, 64>(p, max_seqlen, batch, prefetch, stream);
+    launch<256, 32, 64>(p, max_seqlen, batch, prefetch, stream);
   }
 }
 
@@ -912,10 +830,6 @@ void append_attention_facts(std::vector<KernelFacts>& out) {
       smem_bytes_pipe<2, 2>(128, 32, 160));
   add("attn D128 128x32 splitd", reinterpret_cast<const void*>(&attention_splitd_kernel<128, 32, 128>), 128 * 4,
       smem_bytes(128, 32, 128));
-  add("attn D256 96x32 staged", reinterpret_cast<const void*>(&attention_kernel<256, 32, 96, false, true>), 96 * 2,
-      smem_bytes(256, 32, 96));
-  add("attn D256 64x32 staged", reinterpret_cast<const void*>(&attention_kernel<256, 32, 64, false, true>), 64 * 2,
-      smem_bytes(256, 32, 64));
   add("attn D128 64x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 64, true>), 64 * 2,
       smem_bytes(128, 32, 64));
   add("attn D128 128x32 pf", reinterpret_cast<const void*>(&attention_kernel<128, 32, 128, true>), 128 * 2,
