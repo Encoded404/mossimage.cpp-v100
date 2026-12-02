@@ -54,6 +54,10 @@ bool available();
 // Cached per device; true only on compute capability 7.0/7.2 in a build carrying the Volta kernel family.
 bool volta();
 
+// The INT8 mainloop tile this build selects for a shape, as a name: `MI_SM70_INT8_TILE` overrides the rule, so a report
+// that names the sm_80 rule's tile (quant::int8_tile_for) names a kernel sm_70 cannot run.
+const char* int8_tile_name(std::int64_t m);
+
 void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& out, const Tensor& cu_seqlens_q,
                const Tensor& cu_seqlens_k, int max_seqlen, bool causal, float scale, void* workspace,
                std::size_t workspace_bytes, cudaStream_t stream);

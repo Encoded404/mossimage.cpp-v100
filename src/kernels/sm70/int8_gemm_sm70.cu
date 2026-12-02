@@ -467,6 +467,12 @@ void launch(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_
 
 }  // namespace
 
+const char* int8_tile_name(std::int64_t m) {
+  const Knobs k = knobs();
+  const bool large = k.tile == Knobs::Tile::kLarge || (k.tile == Knobs::Tile::kAuto && m >= 1024);
+  return large ? "128x128x32" : "64x128x32";
+}
+
 void int8_gemm(const quant::Int8Operands& op, const __nv_bfloat16* bias, __nv_bfloat16* out, std::int64_t ldo,
                cudaStream_t stream) {
   constexpr const char* name = "sm70::int8_gemm";

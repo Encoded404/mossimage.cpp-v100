@@ -30,6 +30,7 @@
 #include "kernels/basic/norm.h"
 #include "kernels/fused/fused_gemm.h"
 #include "kernels/quant/quant.h"
+#include "kernels/sm70/sm70.h"
 #include "kernels/sm75/sm75.h"
 #include "util/npy.h"
 
@@ -1113,7 +1114,7 @@ TEST(GpuQuantKernels, Throughput) {
     // one difference a tile or band sweep cannot show.
     {
       std::vector<std::function<void()>> ep = {[&] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr); }};
-      const char* ep_names[] = {"epilogue plain", "epilogue gated+residual", "epilogue gated, residual aliased"};
+      const char* ep_names[] = {"epilogue plain", "epilogue fused", "epilogue fused, residual in cache"};
       if (s.n <= 3072) {
         ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr); });
         // The same kernel with the residual pointed at the output buffer, so the read lands on lines the store of the
@@ -1122,11 +1123,15 @@ TEST(GpuQuantKernels, Throughput) {
         ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(out), 3072, nullptr); });
       }
       const std::vector<Rate> e = steady(timer, ep, 1);
-      // The tile is named because sm_7x takes it from MI_SM70_INT8_TILE rather than from an argument, so measuring the
-      // same shape at both tiles means running this test twice, once per setting, and comparing these rows.
-      for (std::size_t k = 0; k < e.size(); ++k)
-        std::printf("[quant perf]   %-20s %6.3f ms  (%+.3f against int8 auto at this shape, tile %s)\n", ep_names[k],
-                    e[k].ms, e[k].ms - ms[2].ms, quant::int8_tile_name(quant::int8_tile_for(m, s.n, s.k)));
+      // Milliseconds and a signed cost, never a bare delta: the first row is the kernel with no epilogue work, and every
+      // later row says what it costs *on top of that*, so a larger number is always worse. The tile is named because
+      // sm_7x takes it from MI_SM70_INT8_TILE rather than from an argument, so measuring one shape at both tiles means
+      // running this test twice, once per setting, and comparing the absolute milliseconds.
+      std::printf("[quant perf]   %-38s %6.3f ms   (tile %s)\n", ep_names[0], e[0].ms,
+                  mi::kernels::sm70::int8_tile_name(m));
+      for (std::size_t k = 1; k < e.size(); ++k)
+        std::printf("[quant perf]   %-38s %6.3f ms   costs %+.3f on top of the plain epilogue\n", ep_names[k], e[k].ms,
+                    e[k].ms - e[0].ms);
     }
     int8_sum += ms[2].ms;
     bf16_sum += ms[1].ms;
