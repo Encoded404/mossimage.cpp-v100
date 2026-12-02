@@ -23,6 +23,7 @@
 #include "kernels/lora/lora_gemm.h"
 #include "kernels/lora/lora_kernels.h"
 #include "kernels/quant/quant.h"
+#include "kernels/sm75/sm75.h"
 #include "models/lora/lora.h"
 #include "models/lora/lora_merge_device.h"
 #include "models/lora/side_branch.h"
@@ -48,6 +49,12 @@ bool has_gpu() {
 
 #define REQUIRE_GPU() \
   if (!has_gpu()) GTEST_SKIP() << "no CUDA device"
+
+// The fused LoRA GEMMs are CUTLASS sm_80 kernels built on ldsm/mma.sync; a 7.x card has no side branch at all (the
+// pipeline merges every adapter there), and CUTLASS's ldsm stub traps, which fails the launch and poisons the context
+// for every later test in the process.
+#define REQUIRE_SIDE_BRANCH() \
+  if (kernels::sm75::turing()) GTEST_SKIP() << "no LoRA side branch on 7.x (runtime LoRAs merge there)"
 
 // A device copy of a host vector with a Tensor view.
 struct Dev {
@@ -173,6 +180,7 @@ struct LoraData {
 
 TEST(LoraFusedGemm, Bf16ZeroTIsBitIdenticalAndMathExact) {
   REQUIRE_GPU();
+  REQUIRE_SIDE_BRANCH();
   using namespace fused_test;
   const std::vector<SliceDef> defs(std::begin(kSlices), std::end(kSlices)), situ_defs{kSituSlice};
   // Zero t: the plain variants' bits.
@@ -247,6 +255,7 @@ TEST(LoraFusedGemm, Bf16ZeroTIsBitIdenticalAndMathExact) {
 
 TEST(LoraFusedGemm, Int8ZeroTIsBitIdenticalAndMathExact) {
   REQUIRE_GPU();
+  REQUIRE_SIDE_BRANCH();
   using namespace fused_test;
   const std::vector<SliceDef> defs(std::begin(kSlices), std::end(kSlices)), situ_defs{kSituSlice};
   std::mt19937 rng(5);
@@ -375,6 +384,7 @@ float scale_ulp(const std::vector<float>& v) {
 // own ranges), a k-only qkv site, the permuted ffn_up_gate, ffn_down; then strengths and generations.
 TEST(LoraSideBranch, LayoutTermsStrengthsGenerations) {
   REQUIRE_GPU();
+  REQUIRE_SIDE_BRANCH();
   using namespace side_test;
   mi::testing::TempDir dir("lora_side");
   std::vector<StTensor> f1 = lr("diffusion_model.layers.0.proj.qkv", ".lora_down.weight", ".lora_up.weight", 3 * kD, kD, 4, 1);
@@ -522,6 +532,7 @@ TEST(LoraSideBranch, LayoutTermsStrengthsGenerations) {
 // adapter written as three separate q / k / v adapters with that A triples the rank. Both give the same output.
 TEST(LoraSideBranch, SharedFusedQkvEqualsSeparateAdapters) {
   REQUIRE_GPU();
+  REQUIRE_SIDE_BRANCH();
   using namespace side_test;
   mi::testing::TempDir dir("lora_shared");
   const std::int64_t r = 16;

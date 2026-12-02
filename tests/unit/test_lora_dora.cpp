@@ -479,7 +479,9 @@ TEST(LoraDora, DeviceMergeEqualsHostMerge) {
   write_st(dir.path() / "b.safetensors", {{"diffusion_model.layers.3.proj.k.lora_down.weight", DType::kBF16, {5, kD}, randn(5 * kD, 61, 0.02f)},
                                           {"diffusion_model.layers.3.proj.k.lora_up.weight", DType::kBF16, {kD, 5}, randn(kD * 5, 62, 0.02f)}});
   const LoraSpec specs[] = {{dir.path() / "a.safetensors", 0.6f}, {dir.path() / "b.safetensors", 0.9f}};
-  const LoraStack s(specs, model());
+  LoadOptions merge;  // the plain adapter would be a side branch under the default placement, and merge_bf16 skips those
+  merge.placement = Placement::kMerge;
+  const LoraStack s(specs, model(), merge);
   ASSERT_EQ(s.adapters_of(module).size(), 2u);
   ASSERT_TRUE(device_mergeable(s, module));
   ASSERT_TRUE(device_mergeable_int8(s, module, 256));
