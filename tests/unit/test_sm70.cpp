@@ -102,7 +102,11 @@ void check_gemm(int m, int n, int k, bool adversarial) {
   const auto ptr = [](std::uint16_t* b) { return reinterpret_cast<__nv_bfloat16*>(b); };
   mi::kernels::quant::int8_gemm(p, ptr(db.get()), ptr(out.get()), ldo, nullptr);
   ASSERT_EQ(out.host(), expected);
-  mi::kernels::quant::int8_gemm_gated_residual(p, ptr(db.get()), ptr(dg.get()), ptr(out.get()), ldo, nullptr);
+  // kExact: this test compares the epilogue's bits with the reference's arithmetic, which is the exact path's
+  // (quant.h's EpilogueRounding); the default is the fused rounding now.
+  mi::kernels::quant::int8_gemm_gated_residual(p, ptr(db.get()), ptr(dg.get()), ptr(out.get()), ldo, nullptr,
+                                               mi::kernels::quant::Int8Tile::kAuto,
+                                               mi::kernels::quant::EpilogueRounding::kExact);
   for (int r = 0; r < m; ++r) {
     for (int c = 0; c < n; ++c) {
       auto& e = expected[static_cast<std::size_t>(r) * ldo + c];

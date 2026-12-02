@@ -320,7 +320,9 @@ TEST(LoraFusedGemm, Int8ZeroTIsBitIdenticalAndMathExact) {
       } else {  // t = 0: the plain INT8 variants' bits
         Dev a0(U16{}, mi::DType::kBF16, {kM2, kN2}), r0(res, mi::DType::kBF16, {kM2, kN2}), s0(U16{}, mi::DType::kBF16, {kM2, kF2});
         kernels::quant::int8_gemm(op, db.bf(), a0.bf(), kN2, nullptr, tile);
-        kernels::quant::int8_gemm_gated_residual(op, db.bf(), dg.bf(), r0.bf(), kN2, nullptr, tile);
+        // kExact: the bits are compared against the LoRA variant's, so both must be the reference's rounding.
+        kernels::quant::int8_gemm_gated_residual(op, db.bf(), dg.bf(), r0.bf(), kN2, nullptr, tile,
+                                                 kernels::quant::EpilogueRounding::kExact);
         kernels::quant::int8_gemm_situ_glu(opug, s0.bf(), kF2, nullptr, tile);
         MI_CUDA_CHECK(cudaDeviceSynchronize());
         EXPECT_EQ(a.get<std::uint16_t>(), a0.get<std::uint16_t>()) << "int8_gemm, tile " << ti;
