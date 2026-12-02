@@ -673,9 +673,15 @@ void launch_splitd(const Params& p, int max_seqlen, int batch, cudaStream_t stre
 enum class PipeRows { kOff, k128, k160 };
 PipeRows dit_pipe_rows() {
   static const PipeRows rows = [] {
-    if (bench::is("MI_SM70_ATTN_DIT_PIPE", "1")) return PipeRows::k128;
+    // A row count names the single-tile kernel, so asking for one turns the pipeline off: otherwise every rows= setting
+    // in tools/bench-sm70.sh would measure the pipeline and report it as that tile.
+    if (bench::is("MI_SM70_ATTN_DIT_ROWS", "64") || bench::is("MI_SM70_ATTN_DIT_ROWS", "96") ||
+        bench::is("MI_SM70_ATTN_DIT_ROWS", "96x16") || bench::is("MI_SM70_ATTN_DIT_ROWS", "128") ||
+        bench::is("MI_SM70_ATTN_DIT_ROWS", "192"))
+      return PipeRows::kOff;
     if (bench::is("MI_SM70_ATTN_DIT_PIPE", "160")) return PipeRows::k160;
-    return PipeRows::kOff;
+    if (bench::is("MI_SM70_ATTN_DIT_PIPE", "0")) return PipeRows::kOff;
+    return PipeRows::k128;  // 1.027x on the DiT's three sequence sets, so this is the default
   }();
   return rows;
 }

@@ -15,7 +15,8 @@
 #   dit   the DiT's non-causal head_dim-128 attention at the 1024^2 and 2048^2 sequence lengths, which is the other half
 #         of what MI_SM70_ATTN_L2_PREFETCH reaches (that kernel runs 12 warps). Knobs: MI_SM70_ATTN_DIT_ROWS (64 = the
 #         four-warp tile that fits two blocks per SM, at three times the K/V re-read; 192, twelve warps, is the default);
-#         MI_SM70_ATTN_DIT_PIPE (1 = the two-tile pipeline, 128 rows),
+#         MI_SM70_ATTN_DIT_PIPE (0 = the single-tile kernel; the two-tile pipeline at 128 rows is the default, and any
+#         MI_SM70_ATTN_DIT_ROWS value also selects the single-tile kernel),
 #         MI_SM70_ATTN_DIT_SPLITD (1 = the output split across a warp pair: 128 rows, 16 warps),
 #         MI_SM70_ATTN_TE_ROWS does not apply.
 #
@@ -267,6 +268,7 @@ rows=64|MI_SM70_ATTN_DIT_ROWS=64
 rows=96|MI_SM70_ATTN_DIT_ROWS=96
 rows=128|MI_SM70_ATTN_DIT_ROWS=128
 pipe=1|MI_SM70_ATTN_DIT_PIPE=1
+pipe=0|MI_SM70_ATTN_DIT_PIPE=0
 pipe=160|MI_SM70_ATTN_DIT_PIPE=160
 splitd=1|MI_SM70_ATTN_DIT_SPLITD=1
 rows=96x16|MI_SM70_ATTN_DIT_ROWS=96x16

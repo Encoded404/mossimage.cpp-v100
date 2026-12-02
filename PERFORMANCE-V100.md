@@ -17,7 +17,7 @@ What the kernels are and how they work is in [docs/sm70.md](docs/sm70.md); this 
 | Banded INT8 GEMM tile order, for grids narrower than the device in N tiles | **−2.9 %** over the four DiT GEMMs at 8484 rows | on | `MI_SM70_INT8_BAND=1` |
 | 96 query rows per CTA in the text encoder's attention instead of 64 | **1.43×** on that kernel, 65.1 → 45.4 ms over three prompt shapes | on | `MI_SM70_ATTN_TE_ROWS=64` |
 | Skipping the output rescale when a tile does not raise the running max | **0.55 %** on the DiT's three sequence sets, and bit-exact | on | not a knob: `x * 1.0f` is the identity, so the multiply is simply not issued |
-| A two-tile attention pipeline with the fills staged through registers | **1.027×** on the DiT's three sequence sets: 196.647 → 191.429 ms, and faster on every shape — measured on `c063ad9` and **0.899× on the commit after it**, which added a tail guard to the staging loop (see below) | `MI_SM70_ATTN_DIT_PIPE=1` is off by default | unset |
+| A two-tile attention pipeline with the fills staged through registers | **1.027×** on the DiT's three sequence sets: 196.647 → 191.429 ms, and faster on every shape — measured on `c063ad9` and **0.899× on the commit after it**, which added a tail guard to the staging loop (see below) | on by default | `MI_SM70_ATTN_DIT_PIPE=0` |
 | `prefetch.global.L2` for the next K/V tile | **1.9 %** at 64 query rows, **0.8 %** on top of the 96-row tile | on | `MI_SM70_ATTN_L2_PREFETCH=0` |
 
 All three are on by default since they were measured, and each can be turned off with the knob in the last column. None of
