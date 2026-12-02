@@ -121,6 +121,7 @@ already, and a head's K/V at 4096 tokens is 6 MiB against 6 MiB of L2.
 | Band 16 on every grid | 6.6 % with one round, 1.5 % with three, −0.1 % with five interleaved |
 | "INT8 is about twice as slow as bf16 on Volta" | wrong: both tiers run fp16 tensor cores there |
 | Split-D across a warp pair, 16 warps at 128 registers | **0.651×**: it doubles the QK work, and the kernel was never short of warps |
+| The 64-row GEMM tile for shapes with a fused epilogue | **worse**: it costs the mainloop 5.3 % (36.324 against 34.504 ms) and leaves the epilogue where it was, because two CTAs of four warps put the same eight warps in the epilogue as one CTA of eight |
 | The same L2 hint one fold group ahead in the INT8 mainloop | **3–4 % slower**, in both orders it was tried in |
 | Two blocks per SM in the DiT's attention kernel | **0.795×**: occupancy is worth 1.35×, and giving up rows to get it costs more |
 
@@ -255,6 +256,33 @@ tools/bench-sm70.sh -n 5 -w 300 -o shipped,plain                          # the 
 tools/bench-sm70.sh -n 3 -t attn -o shipped,rows=64,prefetch=0            # the text encoder's tile, and the hint
 tools/bench-sm70.sh -n 3 -t dit -o shipped,prefetch=0                     # the DiT's, where the hint does least
 ```
+
+## The GEMM mainloop is at vendor parity; the fused epilogues are not
+
+The `[quant perf]` table the harness prints for each site separates the GEMM from its epilogue, and it reorders what is left
+to do on this card:
+
+| site | cuBLASLt | INT8, plain epilogue | INT8, fused epilogue | the fusion costs |
+|---|---|---|---|---|
+| `qkv` (already plain) | 7.910 | 7.855 | — | — |
+| `o` (gated residual) | 2.661 | 2.682 | 3.050 | **0.368 ms** |
+| `up_gate` (SiTU-GLU) | 18.166 | 16.050 | 16.733 | **0.683 ms** |
+| `down` (gated residual) | 7.845 | 6.522 | 6.879 | **0.357 ms** |
+
+Against a plain epilogue the kernel is at or above cuBLASLt on every site — `o` included, at 2.682 against 2.661. So `o`'s
+13 % deficit was never the GEMM: it was the only site whose fusion could be measured separately. The three fusions
+together cost 1.408 ms of a 34.504 ms block, **4.1 % of the GEMM time and 3.1 % of the step**, which is more than the
+attention pipeline returned.
+
+What they cost is not bandwidth in principle. `o`'s residual is a 52 MB stream that at the 415 GB/s the rotate+quantize
+kernel reaches would take 0.125 ms rather than 0.368, i.e. 141 GB/s as measured. It is not the access width either:
+`kAlignC` is 8 bf16, 16 bytes per access, and eight such accesses per thread is far more in flight than a saturated stream
+needs. The two remaining explanations — the stream itself, or the visitor node's structure around it — are separated by
+timing the same kernel with the residual pointed at the output buffer, so the read lands on lines the store of the same
+fragment has just written.
+
+That is the largest single item left on this backend, and unlike the last three attempts on attention it is one whose size
+is now known rather than projected.
 
 ## What is still on the table
 

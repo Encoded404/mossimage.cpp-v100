@@ -1113,9 +1113,14 @@ TEST(GpuQuantKernels, Throughput) {
     // one difference a tile or band sweep cannot show.
     {
       std::vector<std::function<void()>> ep = {[&] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr); }};
-      const char* ep_names[] = {"epilogue plain", "epilogue gated+residual"};
-      if (s.n <= 3072)
+      const char* ep_names[] = {"epilogue plain", "epilogue gated+residual", "epilogue gated, residual aliased"};
+      if (s.n <= 3072) {
         ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr); });
+        // The same kernel with the residual pointed at the output buffer, so the read lands on lines the store of the
+        // same fragment has just written: same instructions, same gates, almost no residual traffic. Whatever the row
+        // above costs beyond this one is the residual's stream; whatever it still costs beyond "plain" is the node.
+        ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(out), 3072, nullptr); });
+      }
       const std::vector<Rate> e = steady(timer, ep, 1);
       // The tile is named because sm_7x takes it from MI_SM70_INT8_TILE rather than from an argument, so measuring the
       // same shape at both tiles means running this test twice, once per setting, and comparing these rows.
