@@ -207,6 +207,7 @@ band=8|MI_SM70_INT8_BAND=8
 band=16|MI_SM70_INT8_BAND=16
 tile=large|MI_SM70_INT8_TILE=large
 tile=small|MI_SM70_INT8_TILE=small
+tile=large|MI_SM70_INT8_TILE=large
 tile=small+band=4|MI_SM70_INT8_TILE=small MI_SM70_INT8_BAND=4
 tile=small+band=8|MI_SM70_INT8_TILE=small MI_SM70_INT8_BAND=8
 warps=16|MI_SM70_INT8_WARPS=16

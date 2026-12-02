@@ -1116,19 +1116,12 @@ TEST(GpuQuantKernels, Throughput) {
       const char* ep_names[] = {"epilogue plain", "epilogue gated+residual"};
       if (s.n <= 3072)
         ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr); });
-      // The same pair at each tile shape: the 128-row tile runs one CTA per SM, so its epilogue has nothing to overlap
-      // with, while the 64-row tile fits two and one CTA's epilogue can hide behind the other's mainloop.
-      if (s.n <= 3072) {
-        for (Int8Tile t : {Int8Tile::k128x128x64, Int8Tile::k64x128x64}) {
-          ep.push_back([&, t] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr, t); });
-          ep.push_back([&, t] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr, t); });
-        }
-      }
       const std::vector<Rate> e = steady(timer, ep, 1);
-      const char* tile_names[] = {"plain", "gated+residual", "plain 128x128", "gated 128x128", "plain 64x128", "gated 64x128"};
+      // The tile is named because sm_7x takes it from MI_SM70_INT8_TILE rather than from an argument, so measuring the
+      // same shape at both tiles means running this test twice, once per setting, and comparing these rows.
       for (std::size_t k = 0; k < e.size(); ++k)
-        std::printf("[quant perf]   %-20s %6.3f ms  (%+.3f against int8 auto at this shape)\n",
-                    k < 2 ? ep_names[k] : tile_names[k], e[k].ms, e[k].ms - ms[2].ms);
+        std::printf("[quant perf]   %-20s %6.3f ms  (%+.3f against int8 auto at this shape, tile %s)\n", ep_names[k],
+                    e[k].ms, e[k].ms - ms[2].ms, quant::int8_tile_name(quant::int8_tile_for(m, s.n, s.k)));
     }
     int8_sum += ms[2].ms;
     bf16_sum += ms[1].ms;
