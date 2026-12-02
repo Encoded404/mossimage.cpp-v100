@@ -443,7 +443,7 @@ MossDit::MergeStaging::MergeStaging(const MergeTarget& t, bool download, MergeSc
     bs_n_ = sb;
   } else {
     if (wb != 0) {
-      hw_.resize(wb);  // a re-merge overwrites every byte, so the zero fill is only paid when the scratch is unavailable
+      hw_.resize(wb);  // a re-merge overwrites every byte: the zero fill is only paid without a scratch
       bw_ = hw_.data();
       bw_n_ = wb;
     }
@@ -501,8 +501,8 @@ void MossDit::MergeStaging::store() const {
   put(target->w, bw_, bw_n_);
   put(target->bias, bb_, bb_n_);
   put(target->scale, bs_, bs_n_);
-  // A pageable host-to-device cudaMemcpy may return before its DMA lands, and the engine's non-blocking streams do not
-  // order after the legacy stream: wait for the copies here.
+  // A host-to-device cudaMemcpy may return before its DMA lands, and the engine's non-blocking streams do not order
+  // after the legacy stream: wait for the copies here.
   if (device) MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
 }
 
@@ -816,9 +816,8 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
   };
   // LoRA merges (lossy for INT8 block GEMMs) into a group's views, on the device or in a pinned host copy. The pristine
   // weights are kept on the host first, so a strength change re-merges from them (remerge_lora) instead of reloading.
-  // One module on the host (its target's bytes have arrived): staging copy, merged, stored back. The load's staging is
-  // one pinned block for every module (each owns pageable memory if CUDA refuses it).
-  MergeScratch merge_scratch;
+  MergeScratch merge_scratch;  // one pinned block for every module of the load; each owns pageable memory without it
+  // One module on the host (its target's bytes have arrived): staging copy, merged, stored back.
   const auto merge_on_host = [&](const std::string& module, const MergeTarget& t) {
     if (!merges->keeps_pristine(module)) {
       // Merged in place from the loaded bits, without a pristine copy (a merged edit adapter's block modules): a

@@ -325,9 +325,9 @@ class MossDit {
   // pinned host copies of streamed blocks. Synchronizes the device; call between forwards.
   void remerge_lora(const lora::LoraStack& stack);
   // The same for a strength change of `changed_loras` alone (indices into the stack's files): only the modules whose
-  // merged bits depend on those files are merged again (LoraStack::remerge_modules). Exact, not an approximation:
-  // every other module's adapters kept their coefficients, so the bits it holds are the ones a re-merge would write,
-  // and it is left alone (its fp16 conversion included). Empty `changed_loras`: nothing to do.
+  // merged bits depend on those files are merged again (LoraStack::remerge_modules). Exact: every adapter on any other
+  // module kept its coefficient, so the bits that module holds are the ones a merge from its pristine copy writes, and
+  // it is left alone (its fp16 conversion too). Empty `changed_loras`: nothing to do.
   void remerge_lora(const lora::LoraStack& stack, std::span<const int> changed_loras);
   // Whether remerge_lora / rebase_merges can change the merged adapters in place: false once a module was merged at load
   // without a pristine copy (lora::Adapter::keep_pristine: a merged edit adapter's block modules); remerge_lora then
@@ -503,10 +503,10 @@ class MossDit {
     Tensor w, bias, scale;  // bias / scale empty when absent / bf16
     int group = 0;          // INT8 ConvRot group; 0: bf16
   };
-  // One pass's pinned host staging, shared by the modules it merges: grown to the largest module and freed when the
-  // pass ends. It saves a per-module pageable allocation, the zero fill a fresh vector does, and a pinned source
-  // uploads about twice as fast as a pageable one. ensure() returns nullptr when CUDA refuses the allocation (or for 0
-  // bytes): the staging then owns pageable memory, so a merge never depends on it.
+  // One pass's pinned host staging, shared by the modules it merges: sized to the largest one and freed when the pass
+  // ends. It saves a per-module pageable allocation, the zero fill of a fresh vector, and a pinned source uploads about
+  // twice as fast as a pageable one. ensure() returns nullptr when cudaHostAlloc fails (or for 0 bytes): the staging
+  // then owns pageable memory, so a merge never depends on it.
   class MergeScratch {
    public:
     MergeScratch() = default;
@@ -521,9 +521,9 @@ class MossDit {
     std::byte* p_ = nullptr;
     std::size_t bytes_ = 0;
   };
-  // A host copy of a merge target's weights, owned (also for a pinned host target, so nothing changes until store()):
-  // read from the target (download) or only allocated (a re-merge overwrites every byte from the pristine copy).
-  // `scratch` (optional): borrow that pass's pinned bytes instead of allocating (one module at a time).
+  // A host copy of a merge target's weights, borrowed from the pass's scratch when it lends the bytes (`scratch`), else
+  // owned pageable memory (also for a pinned host target, so nothing changes until store()): read from the target
+  // (download) or only allocated (a re-merge overwrites every byte from the pristine copy).
   class MergeStaging {
    public:
     MergeStaging(const MergeTarget& t, bool download, MergeScratch* scratch = nullptr);
@@ -553,7 +553,7 @@ class MossDit {
   // staging = merge(pristine copy of `module`) for `stack`'s strengths, from `pristine` (host math only).
   static void remerge_into(const lora::PristineWeights& pristine, const lora::LoraStack& stack, const std::string& module,
                            const MergeTarget& t, MergeStaging& staging);
-  // remerge_lora for `modules` (a subset of merge_targets_' names): those of them that are merge targets, in load order.
+  // remerge_lora restricted to `modules` (names from merge_targets_): the merge targets they name, in load order.
   void remerge_lora_modules(const lora::LoraStack& stack, const std::vector<std::string>& modules);
   // The device merge of `module` into a bf16 or INT8 ConvRot target in place on the GPU (lora_merge_device.h, the
   // same bits), with scratch from the arena's free stack (a pinned host target's row chunks staged through it). False,

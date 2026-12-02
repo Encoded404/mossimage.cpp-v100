@@ -210,9 +210,9 @@ class LoraStack {
   // Modules with adapters to merge at load (sorted, unique), and whether `module` has any.
   std::vector<std::string> merge_modules() const;
   // The modules whose merged bits depend on the strength of one of `loras` (indices into files()): the subset of
-  // merge_modules() a strength change of those files alone has to merge again (sorted, unique). Exact, not an
-  // approximation: every other module's adapters keep their coefficients, so merging it again from its pristine copy
-  // would reproduce the bits it already holds. Throws LoraError for an index outside [0, files()).
+  // merge_modules() a strength change of those files alone has to merge again (sorted, unique). Exact: every other
+  // module's adapters keep their coefficients, so merging it again from its pristine copy would reproduce the bits it
+  // already holds. Throws LoraError for an index outside [0, files()).
   std::vector<std::string> remerge_modules(std::span<const int> loras) const;
   bool has_merge(std::string_view module) const;
   // Whether a merged `module` keeps a pristine copy (false when an adapter on it has Adapter::keep_pristine false).
