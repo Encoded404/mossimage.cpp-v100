@@ -341,7 +341,7 @@ void check_gemm_against_oracle(const GemmData& d, const std::vector<int>& rows, 
     quant::int8_gemm(d.ops(), bias, as_bf16(out), d.n, nullptr, tile);
     EXPECT_EQ(count_diff(download_rows(out.get(), d.n, d.n, rows), ref_plain), 0u) << tag << " int8_gemm";
     MI_CUDA_CHECK(cudaMemcpy(res.get(), res0.get(), mn * 2, cudaMemcpyDeviceToDevice));
-    quant::int8_gemm_gated_residual(d.ops(), bias, as_bf16(d.gate), as_bf16(res), d.n, nullptr, tile);
+    quant::int8_gemm_gated_residual(d.ops(), bias, as_bf16(d.gate), as_bf16(res), d.n, nullptr, tile, quant::EpilogueRounding::kExact);
     EXPECT_EQ(count_diff(download_rows(res.get(), d.n, d.n, rows), ref_res), 0u) << tag << " gated_residual";
     quant::int8_gemm_situ_glu(d.ops(), as_bf16(out), d.n / 2, nullptr, tile);
     EXPECT_EQ(count_diff(download_rows(out.get(), d.n / 2, d.n / 2, rows), ref_situ), 0u) << tag << " situ_glu";
@@ -641,7 +641,7 @@ TEST(GpuQuantKernels, GraphCaptureOnStream) {
   cudaGraph_t graph_res = nullptr;
   cudaGraphExec_t exec_res = nullptr;
   MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), d.n, stream, Int8Tile::k256x128x64);
+  quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), d.n, stream, Int8Tile::k256x128x64, quant::EpilogueRounding::kExact);
   MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph_res));
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec_res, graph_res, 0));
@@ -695,7 +695,7 @@ TEST(GpuQuantKernels, Int8GemmMatchesReference) {
     quant::int8_gemm(d.ops(), as_bf16(d.bias), as_bf16(out), n, nullptr, tile);
     EXPECT_EQ(count_diff(out.download(), y_bias_ref), 0u) << tag << " int8_gemm + bias";
     Buf<std::uint16_t> res(residual);
-    quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), n, nullptr, tile);
+    quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), n, nullptr, tile, quant::EpilogueRounding::kExact);
     EXPECT_EQ(count_diff(res.download(), res_ref), 0u) << tag << " gated residual";
     quant::int8_gemm_situ_glu(d.ops(), as_bf16(out), n / 2, nullptr, tile);
     const auto situ = out.download();
@@ -868,7 +868,7 @@ TEST(GpuQuantKernels, Int8GemmPaddedStridesAndKResidue) {
         << tag << " int8_gemm";
     Buf<std::uint16_t> res(static_cast<std::size_t>(m * ldr));
     res.upload(res0_h);
-    quant::int8_gemm_gated_residual(d.ops(), as_bf16(d.bias), as_bf16(d.gate), as_bf16(res), ldr, nullptr, tile);
+    quant::int8_gemm_gated_residual(d.ops(), as_bf16(d.bias), as_bf16(d.gate), as_bf16(res), ldr, nullptr, tile, quant::EpilogueRounding::kExact);
     EXPECT_EQ(count_diff(compact(res.download(), ldr, n, residual_pad, tag + " gated_residual"), ref_res), 0u)
         << tag << " gated_residual";
     Buf<std::uint16_t> f(std::vector<std::uint16_t>(static_cast<std::size_t>(m * ldf), kSentinel));
@@ -1114,13 +1114,24 @@ TEST(GpuQuantKernels, Throughput) {
     // one difference a tile or band sweep cannot show.
     {
       std::vector<std::function<void()>> ep = {[&] { quant::int8_gemm(o, nullptr, as_bf16(out), s.n, nullptr); }};
-      const char* ep_names[] = {"epilogue plain", "epilogue fused", "epilogue fused, residual in cache"};
+      const char* ep_names[] = {"epilogue plain", "epilogue gated, fused rounding", "epilogue gated, exact rounding",
+                               "epilogue gated, fused, residual in cache"};
       if (s.n <= 3072) {
-        ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr); });
+        ep.push_back([&] {
+          quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr,
+                                          quant::Int8Tile::kAuto, quant::EpilogueRounding::kFused);
+        });
+        ep.push_back([&] {
+          quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(res), 3072, nullptr,
+                                          quant::Int8Tile::kAuto, quant::EpilogueRounding::kExact);
+        });
         // The same kernel with the residual pointed at the output buffer, so the read lands on lines the store of the
-        // same fragment has just written: same instructions, same gates, almost no residual traffic. Whatever the row
-        // above costs beyond this one is the residual's stream; whatever it still costs beyond "plain" is the node.
-        ep.push_back([&] { quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(out), 3072, nullptr); });
+        // same fragment has just written: same instructions, same gates, almost no residual traffic. Whatever the fused
+        // row costs beyond this one is the residual's stream; whatever it still costs beyond "plain" is the node.
+        ep.push_back([&] {
+          quant::int8_gemm_gated_residual(o, nullptr, as_bf16(gate), as_bf16(out), 3072, nullptr,
+                                          quant::Int8Tile::kAuto, quant::EpilogueRounding::kFused);
+        });
       }
       const std::vector<Rate> e = steady(timer, ep, 1);
       // Milliseconds and a signed cost, never a bare delta: the first row is the kernel with no epilogue work, and every

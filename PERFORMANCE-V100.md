@@ -300,6 +300,12 @@ path's double rounding exactly, on 26 M elements per site, in a phase that has o
 because the register file is full of accumulators. The plain epilogue is already minimal for the same reason: `acc * xs`
 then `* ws` then `+ bias`, because the row scale and the column scale form an outer product that cannot be precomputed.
 
+`MI_QUANT_EPILOGUE_ROUNDING` turns the first two of those four instructions off: `fused` (the default, and the table
+above) leaves the dequantized value and the gate product in fp32 and rounds once at the store, while `exact` reproduces
+the reference's arithmetic bit for bit and is what the bit-equality tests ask for. It applies to `o` and `down` only — the
+SiTU-GLU epilogue takes its factors from tables indexed by the bf16 bits of its input, so its rounding is structural, and
+the other backends run `exact` regardless.
+
 That closes the GEMMs. All four sites are at or above the vendor kernel with the epilogue they need, and the remaining 3.0 %
 is the tier's exactness guarantee being paid for in instructions rather than bytes.
 

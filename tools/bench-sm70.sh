@@ -7,7 +7,9 @@
 #   gemm  the INT8 ConvRot GEMMs at the 8484-row 1024x1024 step (qkv 9216x3072, o 3072x3072, up_gate 16384x3072,
 #         down 3072x8192): ms per site plus the harness's projected step. Knobs: MI_SM70_INT8_BAND (CTA order;
 #         `shipped` is the default rule, `plain` the order it used to be), MI_SM70_INT8_L2_PREFETCH (mainloop hint),
-#         MI_SM70_INT8_TILE (tile shape), MI_SM70_INT8_WARPS (16 = the 16-warp mainloop).
+#         MI_SM70_INT8_TILE (tile shape), MI_SM70_INT8_WARPS (16 = the 16-warp mainloop),
+#         MI_QUANT_EPILOGUE_ROUNDING (exact = the reference's rounding in the fused epilogues; fused is the
+#         default, and the harness prints an epilogue row for each mode at every site).
 #   attn  the text encoder's causal head_dim-256 attention at long prompts. Knobs: MI_SM70_ATTN_TE_ROWS (64 = the four-warp
 #         tile; 96, six warps, is the default), MI_SM70_ATTN_L2_PREFETCH (0 = no L2 hint for the next K/V tile).
 #   dit   the DiT's non-causal head_dim-128 attention at the 1024^2 and 2048^2 sequence lengths, which is the other half
@@ -240,7 +242,7 @@ band=8|MI_SM70_INT8_BAND=8
 band=16|MI_SM70_INT8_BAND=16
 tile=large|MI_SM70_INT8_TILE=large
 tile=small|MI_SM70_INT8_TILE=small
-tile=large|MI_SM70_INT8_TILE=large
+rounding=exact|MI_QUANT_EPILOGUE_ROUNDING=exact
 tile=small+band=4|MI_SM70_INT8_TILE=small MI_SM70_INT8_BAND=4
 tile=small+band=8|MI_SM70_INT8_TILE=small MI_SM70_INT8_BAND=8
 warps=16|MI_SM70_INT8_WARPS=16

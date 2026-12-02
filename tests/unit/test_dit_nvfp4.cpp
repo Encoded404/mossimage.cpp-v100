@@ -576,7 +576,7 @@ std::vector<std::uint16_t> reference_block(const md::BlockTensors& w, std::int64
     r.x->buf.upload(x.data(), x.size() * 2);
   } else {
     kq::rotate_quantize(bfp(attn.t), kD, xq8, kD, sc, l, static_cast<int>(kD), s);
-    kq::int8_gemm_gated_residual(int8_ops(xq8, kD, sc, w.o8, l), nullptr, bfp(vec(2)), bfm(r.x->t), kD, s);
+    kq::int8_gemm_gated_residual(int8_ops(xq8, kD, sc, w.o8, l), nullptr, bfp(vec(2)), bfm(r.x->t), kD, s, kq::Int8Tile::kAuto, kq::EpilogueRounding::kExact);
   }
   // up_gate -> ffn
   mi::kernels::rms_norm_modulate_moss(r.x->t, w.norm2, vec(4), vec(3), r.y->t, s);
@@ -604,7 +604,7 @@ std::vector<std::uint16_t> reference_block(const md::BlockTensors& w, std::int64
     return x;
   }
   kq::rotate_quantize(bfp(ffn.t), kF, xq8, kF, sc, l, static_cast<int>(kF), s);
-  kq::int8_gemm_gated_residual(int8_ops(xq8, kF, sc, w.down8, l), nullptr, bfp(vec(5)), bfm(r.x->t), kD, s);
+  kq::int8_gemm_gated_residual(int8_ops(xq8, kF, sc, w.down8, l), nullptr, bfp(vec(5)), bfm(r.x->t), kD, s, kq::Int8Tile::kAuto, kq::EpilogueRounding::kExact);
   sync();
   return download<std::uint16_t>(r.x->t);
 }

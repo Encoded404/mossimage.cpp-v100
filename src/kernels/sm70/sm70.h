@@ -66,8 +66,10 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
 // periodically folding them into int32 preserves the native INT8 path's bits for every supported K.
 void int8_gemm(const quant::Int8Operands& op, const __nv_bfloat16* bias, __nv_bfloat16* out, std::int64_t ldo,
                cudaStream_t stream);
+// `exact` reproduces the reference's rounding of the epilogue (see quant::EpilogueRounding); this backend implements both.
 void int8_gemm_gated_residual(const quant::Int8Operands& op, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
-                              __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream);
+                              __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream,
+                              quant::EpilogueRounding rounding);
 void int8_gemm_situ_glu(const quant::Int8Operands& op, __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream);
 
 // What ptxas allocated for one kernel, as the driver reports it. A spill is the failure this family cannot afford, a

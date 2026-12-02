@@ -95,9 +95,20 @@ void int8_gemm(const Int8Operands& op, const __nv_bfloat16* bias, __nv_bfloat16*
 // residual[m, n] = residual + bf16(y * gate[c]) with y the bf16 int8_gemm output (bias: bf16 [n] or nullptr), as
 // kernels::fused::gemm_gated_residual on the bf16 GEMM (the o-proj / ffn_down linear then kernels::gated_residual,
 // P:142, P:148). residual is read and written in place (row stride ldr); gate: bf16 [n]. Alignment as int8_gemm.
+// How the gated-residual epilogue rounds. kExact reproduces the reference's arithmetic bit for bit: the bf16 GEMM
+// output and the gate product are each rounded to bf16 before they are summed, exactly as running the bf16 linear and
+// then kernels::gated_residual does. kFused rounds once, at the store, leaving the dequantized value and the product in
+// fp32; it is more precise (one rounding rather than three) and costs four instructions per output instead of six, but
+// it is not bit-identical to the reference. MI_QUANT_EPILOGUE_ROUNDING=exact selects the exact path and =fused the other;
+// fused is the default. Only this epilogue has the choice -- the SiTU-GLU one takes its factors from tables indexed by
+// the bf16 bits of its input, so its rounding is structural -- and only sm_7x implements both; the other backends run
+// kExact whichever mode is asked for.
+enum class EpilogueRounding { kDefault, kExact, kFused };
+EpilogueRounding resolved_rounding(EpilogueRounding requested = EpilogueRounding::kDefault);
+
 void int8_gemm_gated_residual(const Int8Operands& op, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
                               __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream,
-                              Int8Tile tile = Int8Tile::kAuto);
+                              Int8Tile tile = Int8Tile::kAuto, EpilogueRounding rounding = EpilogueRounding::kDefault);
 
 // out[m, F] = situ_glu(y) for the stored [hidden | gate] ffn_up_gate weight w [2F, k], w_scale [2F] (op.n = 2F), with
 // y the bf16 int8_gemm output (no bias): both halves rounded to bf16, then MOSS _situ in the op order of

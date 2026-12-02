@@ -312,7 +312,7 @@ void run_int8(Ctx& c, Acts& a, const Bf16Block& norms, const Int8Block& w, const
   if (so != nullptr) lo = prepare(c, a, *so, a.attn.t, st);  // t from the bf16 input, before it is rotated
   rotate_quantize(a.attn.bf(), kD, a.q8.p<std::int8_t>(), kD, a.s8.p<float>(), a.l, static_cast<int>(kD), st);
   if (so != nullptr) kl::int8_gemm_gated_residual_lora(operands(a, w.o), nullptr, gate(2), lo, a.x.bf(), kD, st);
-  else int8_gemm_gated_residual(operands(a, w.o), nullptr, gate(2), a.x.bf(), kD, st);
+  else int8_gemm_gated_residual(operands(a, w.o), nullptr, gate(2), a.x.bf(), kD, st, mi::kernels::quant::Int8Tile::kAuto, mi::kernels::quant::EpilogueRounding::kExact);
   const SiteBranch* su = site_of(sb, Site::kUpGate);
   norm_quant(norms.norm2.t, 4, 3, su != nullptr);
   if (su != nullptr) kl::int8_gemm_situ_glu_lora(operands(a, w.ug), prepare(c, a, *su, a.y.t, st), a.ffn.bf(), kF, st);
@@ -322,7 +322,7 @@ void run_int8(Ctx& c, Acts& a, const Bf16Block& norms, const Int8Block& w, const
   if (sd != nullptr) ld = prepare(c, a, *sd, a.ffn.t, st);
   rotate_quantize(a.ffn.bf(), kF, a.q8.p<std::int8_t>(), kF, a.s8.p<float>(), a.l, static_cast<int>(kF), st);
   if (sd != nullptr) kl::int8_gemm_gated_residual_lora(operands(a, w.down), nullptr, gate(5), ld, a.x.bf(), kD, st);
-  else int8_gemm_gated_residual(operands(a, w.down), nullptr, gate(5), a.x.bf(), kD, st);
+  else int8_gemm_gated_residual(operands(a, w.down), nullptr, gate(5), a.x.bf(), kD, st, mi::kernels::quant::Int8Tile::kAuto, mi::kernels::quant::EpilogueRounding::kExact);
 }
 
 // ---- Fixture: the real files -------------------------------------------------------------------------------------

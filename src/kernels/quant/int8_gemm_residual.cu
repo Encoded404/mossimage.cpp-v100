@@ -2,6 +2,7 @@
 #include "kernels/quant/int8_gemm_impl.cuh"
 #include "kernels/sm75/int8_sm75.h"
 #include "kernels/sm75/sm75.h"
+#include "kernels/sm70/bench_env.h"
 #include "kernels/sm70/sm70.h"
 
 namespace mi::kernels::quant {
@@ -31,8 +32,20 @@ void gated_residual(const Problem& p, const Int8Operands& a, const __nv_bfloat16
 }  // namespace
 }  // namespace detail
 
+EpilogueRounding resolved_rounding(EpilogueRounding requested) {
+  if (requested == EpilogueRounding::kExact) return EpilogueRounding::kExact;
+  if (requested == EpilogueRounding::kFused) return EpilogueRounding::kFused;
+  // Read once per process, like the other knobs (src/kernels/sm70/bench_env.h): =exact asks for the reference's rounding,
+  // anything else -- unset included -- gets the fused one, which is the default because it is both cheaper and more
+  // precise.
+  static const EpilogueRounding mode =
+      kernels::sm70::bench::is("MI_QUANT_EPILOGUE_ROUNDING", "exact") ? EpilogueRounding::kExact : EpilogueRounding::kFused;
+  return mode;
+}
+
 void int8_gemm_gated_residual(const Int8Operands& op, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
-                              __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream, Int8Tile tile) {
+                              __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream, Int8Tile tile,
+                              EpilogueRounding rounding) {
   constexpr const char* name = "quant::int8_gemm_gated_residual";
   const detail::Problem p = detail::check_operands(name, op);
   detail::check_output(name, "residual", residual, ldr, p.n);
@@ -42,10 +55,12 @@ void int8_gemm_gated_residual(const Int8Operands& op, const __nv_bfloat16* bias,
 #if MOSSINFER_HAVE_SM70
   if (kernels::sm70::volta()) {
     detail::check_sm75_tile(name, tile);
-    kernels::sm70::int8_gemm_gated_residual(op, bias, gate, residual, ldr, stream);
+    kernels::sm70::int8_gemm_gated_residual(op, bias, gate, residual, ldr, stream, rounding);
     return;
   }
 #endif
+  // Above 7.x the epilogue keeps the reference's rounding whichever mode is asked for: only the Volta kernel implements
+  // the fused one, and an untested numerics path is worse than one switch that does nothing there.
   if (kernels::sm75::turing()) {
     detail::check_sm75_tile(name, tile);
     kernels::sm75::int8_gemm_gated_residual(op, bias, gate, residual, ldr, stream);

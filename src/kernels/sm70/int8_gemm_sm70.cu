@@ -141,7 +141,7 @@ using qd::dequant;
 // The three epilogues, shared by the shipped 8-warp kernel (`buffer` holds fp32 partial sums) and the optional 16-warp
 // one (`buffer` holds the int32 bits of the folded sums, in the same [kBM][kBN] accumulator layout). The arithmetic, the
 // bounds checks and the rounding order are the shipped ones either way.
-template <Epilogue E, bool kIntSums, int kBM, int kBN>
+template <Epilogue E, bool kIntSums, int kBM, int kBN, bool kExact = true>
 __device__ __forceinline__ void run_epilogue(const float* buffer, quant::Int8Operands p, const __nv_bfloat16* bias,
                                              const __nv_bfloat16* gate, __nv_bfloat16* out, std::int64_t ldo,
                                              qd::SituFactorTables tables, int m0, int n0, int tid, int kThreads) {
@@ -166,7 +166,14 @@ __device__ __forceinline__ void run_epilogue(const float* buffer, quant::Int8Ope
     } else {
       value = dequant(acc(row * kBN + c), xs, p.w_scale[col], bias ? __bfloat162float(bias[col]) : 0.f);
       if constexpr (E == Epilogue::kResidual) {
-        value = add(__bfloat162float(out[r * ldo + col]), rbf(mul(rbf(value), __bfloat162float(gate[col]))));
+        // kExact is the two-kernel reference: the bf16 GEMM output and the gate product are each rounded to bf16 before
+        // they are summed. kFused keeps both in fp32 and lets the store round once, which is more precise and four
+        // instructions cheaper per output (MI_QUANT_EPILOGUE_ROUNDING, see quant.h).
+        if constexpr (kExact) {
+          value = add(__bfloat162float(out[r * ldo + col]), rbf(mul(rbf(value), __bfloat162float(gate[col]))));
+        } else {
+          value = add(__bfloat162float(out[r * ldo + col]), mul(value, __bfloat162float(gate[col])));
+        }
       }
     }
     out[r * ldo + col] = __float2bfloat16_rn(value);
@@ -330,7 +337,7 @@ struct Kernel {
 };
 
 // The shipped kernel: 8 warps (or 4, for the 64-row tile), fp32 partial sums in the union's result buffer.
-template <Epilogue E, typename Tile, bool kPrefetch>
+template <Epilogue E, typename Tile, bool kPrefetch, bool kExact = true>
 __global__ void int8_kernel(quant::Int8Operands p,
                             typename Kernel<E, Tile, Mainloop::kRegisters, kPrefetch>::IteratorA::Params pa,
                             typename Kernel<E, Tile, Mainloop::kRegisters, kPrefetch>::IteratorB::Params pb,
@@ -354,7 +361,7 @@ __global__ void int8_kernel(quant::Int8Operands p,
   c.add_tile_offset({warp % (BM / Tile::Warp::kM), warp / (BM / Tile::Warp::kM)});
   c.store(accum);
   __syncthreads();
-  run_epilogue<E, false, BM, BN>(storage.result, p, bias, gate, out, ldo, tables, m0, n0, tid, kThreads);
+  run_epilogue<E, false, BM, BN, kExact>(storage.result, p, bias, gate, out, ldo, tables, m0, n0, tid, kThreads);
 }
 
 #if MOSSINFER_SM70_WIDE
@@ -363,7 +370,7 @@ __global__ void int8_kernel(quant::Int8Operands p,
 // Volta's 96 KiB. Built unless -DMOSSINFER_SM70_WIDE=OFF; it is an unvalidated shape until it has been measured.
 using Sm70WideTile = qd::TileCfg<128, 128, 32, 32, 32, 2>;
 
-template <Epilogue E>
+template <Epilogue E, bool kExact = true>
 __global__ __launch_bounds__(512) void int8_kernel_wide(
     quant::Int8Operands p, typename Kernel<E, Sm70WideTile, Mainloop::kShared>::IteratorA::Params pa,
     typename Kernel<E, Sm70WideTile, Mainloop::kShared>::IteratorB::Params pb, const __nv_bfloat16* bias,
@@ -384,11 +391,11 @@ __global__ __launch_bounds__(512) void int8_kernel_wide(
   typename K::Mma mma(storage.mainloop, tid, warp, lane, sums);
   mma.run((p.k + Sm70WideTile::Threadblock::kK - 1) / Sm70WideTile::Threadblock::kK, a, b);
   __syncthreads();
-  run_epilogue<E, true, BM, BN>(storage.sums, p, bias, gate, out, ldo, tables, m0, n0, tid, K::kThreads);
+  run_epilogue<E, true, BM, BN, kExact>(storage.sums, p, bias, gate, out, ldo, tables, m0, n0, tid, K::kThreads);
 }
 #endif
 
-template <Epilogue E, typename Tile>
+template <Epilogue E, typename Tile, bool kExact = true>
 void launch_tile(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
                  __nv_bfloat16* out, std::int64_t ldo, int band, bool prefetch, cudaStream_t stream) {
   using K = Kernel<E, Tile>;
@@ -399,14 +406,14 @@ void launch_tile(const quant::Int8Operands& p, const __nv_bfloat16* bias, const 
   qd::SituFactorTables tables{};
   if constexpr (E == Epilogue::kSitu) tables = situ_tables(stream);
   constexpr int bytes = sizeof(typename K::SharedStorage);
-  auto kernel = prefetch ? &int8_kernel<E, Tile, true> : &int8_kernel<E, Tile, false>;
+  auto kernel = prefetch ? &int8_kernel<E, Tile, true, kExact> : &int8_kernel<E, Tile, false, kExact>;
   set_max_dynamic_smem<bytes>(kernel);
   kernel<<<grid, K::kThreads, bytes, stream>>>(p, pa, pb, bias, gate, out, ldo, tables, band);
   MI_CUDA_CHECK_LAUNCH();
 }
 
 #if MOSSINFER_SM70_WIDE
-template <Epilogue E>
+template <Epilogue E, bool kExact = true>
 void launch_wide(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
                  __nv_bfloat16* out, std::int64_t ldo, int band, cudaStream_t stream) {
   using K = Kernel<E, Sm70WideTile, Mainloop::kShared>;
@@ -435,7 +442,7 @@ void launch_wide(const quant::Int8Operands& p, const __nv_bfloat16* bias, const 
 }
 #endif
 
-template <Epilogue E>
+template <Epilogue E, bool kExact = true>
 void launch(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
             __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream) {
   const Knobs& k = knobs();
@@ -453,16 +460,16 @@ void launch(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_
   // More rows reuse each weight tile during DiT prefill; short text/boundary shapes retain the smaller tile.
   const bool large = k.tile == Knobs::Tile::kLarge || (k.tile == Knobs::Tile::kAuto && p.m >= 1024);
   if (!large) {
-    launch_tile<E, Sm70SmallTile>(p, bias, gate, out, ldo, band, k.l2_prefetch, stream);
+    launch_tile<E, Sm70SmallTile, kExact>(p, bias, gate, out, ldo, band, k.l2_prefetch, stream);
     return;
   }
 #if MOSSINFER_SM70_WIDE
   if (k.wide_warps) {
-    launch_wide<E>(p, bias, gate, out, ldo, band, stream);
+    launch_wide<E, kExact>(p, bias, gate, out, ldo, band, stream);
     return;
   }
 #endif
-  launch_tile<E, Sm70LargeTile>(p, bias, gate, out, ldo, band, k.l2_prefetch, stream);
+  launch_tile<E, Sm70LargeTile, kExact>(p, bias, gate, out, ldo, band, k.l2_prefetch, stream);
 }
 
 }  // namespace
@@ -484,14 +491,19 @@ void int8_gemm(const quant::Int8Operands& op, const __nv_bfloat16* bias, __nv_bf
 }
 
 void int8_gemm_gated_residual(const quant::Int8Operands& op, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
-                              __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream) {
+                              __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream,
+                              quant::EpilogueRounding rounding) {
   constexpr const char* name = "sm70::int8_gemm_gated_residual";
   const qd::Problem p = qd::check_operands(name, op);
   qd::check_output(name, "residual", residual, ldr, p.n);
   qd::check_vector(name, "bias", bias, /*optional=*/true);
   qd::check_vector(name, "gate", gate, /*optional=*/false);
   if (p.m == 0) return;
-  launch<Epilogue::kResidual>(op, bias, gate, residual, ldr, stream);
+  if (quant::resolved_rounding(rounding) == quant::EpilogueRounding::kExact) {
+    launch<Epilogue::kResidual, true>(op, bias, gate, residual, ldr, stream);
+  } else {
+    launch<Epilogue::kResidual, false>(op, bias, gate, residual, ldr, stream);
+  }
 }
 
 void int8_gemm_situ_glu(const quant::Int8Operands& op, __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream) {
