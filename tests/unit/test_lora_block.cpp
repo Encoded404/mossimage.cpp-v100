@@ -805,13 +805,18 @@ TEST(LoraBlock, MergeSchemeBench) {
   }
   const quant::QuantModel qm = quant::open_quant_model(model_path);
   const Int8Block w = load_int8_block(qm);
-  // A real adapter when MI_LORA_BENCH_LORA names one, else the block's synthetic rank-64 pair.
+  // A real adapter when MI_LORA_BENCH_LORA names one, else the block's synthetic rank-64 pair. kMerge is the bench's
+  // point: the default placement is a side branch on these block GEMMs, which the merge paths never see.
+  LoadOptions opts;
+  opts.placement = Placement::kMerge;
+  opts.int8_block_gemms = true;
   std::optional<LoraStack> real;
   if (const char* lp = std::getenv("MI_LORA_BENCH_LORA"); lp != nullptr && *lp != '\0') {
     const LoraSpec spec{lp, 1.0f};
-    real.emplace(std::span<const LoraSpec>(&spec, 1), moss_dit_targets());
+    real.emplace(std::span<const LoraSpec>(&spec, 1), moss_dit_targets(), opts);
   }
-  LoraStack stack = real.has_value() ? std::move(*real) : real_stack(1.0f, 1.0f);
+  const LoraSpec synth[] = {{tl::kKohyaLora, 1.0f}, {tl::kPeftLora, 1.0f}};
+  LoraStack stack = real.has_value() ? std::move(*real) : LoraStack(synth, moss_dit_targets(), opts);
   const MergeScheme scheme = merge_scheme();
   const float range = merge_quant_range();
   struct Mod { const char* name; const Int8Linear* lin; std::int64_t row, n; };
