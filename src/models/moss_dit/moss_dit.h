@@ -324,6 +324,11 @@ class MossDit {
   // with): re-merges every merged module from the pristine weights kept at load, into the device weights and the
   // pinned host copies of streamed blocks. Synchronizes the device; call between forwards.
   void remerge_lora(const lora::LoraStack& stack);
+  // The same for a strength change of `changed_loras` alone (indices into the stack's files): only the modules whose
+  // merged bits depend on those files are merged again (LoraStack::remerge_modules). Exact, not an approximation:
+  // every other module's adapters kept their coefficients, so the bits it holds are the ones a re-merge would write,
+  // and it is left alone (its fp16 conversion included). Empty `changed_loras`: nothing to do.
+  void remerge_lora(const lora::LoraStack& stack, std::span<const int> changed_loras);
   // Whether remerge_lora / rebase_merges can change the merged adapters in place: false once a module was merged at load
   // without a pristine copy (lora::Adapter::keep_pristine: a merged edit adapter's block modules); remerge_lora then
   // throws std::logic_error and rebase_merges returns false (reload the model).
@@ -498,32 +503,58 @@ class MossDit {
     Tensor w, bias, scale;  // bias / scale empty when absent / bf16
     int group = 0;          // INT8 ConvRot group; 0: bf16
   };
+  // One pass's pinned host staging, shared by the modules it merges: grown to the largest module and freed when the
+  // pass ends. It saves a per-module pageable allocation, the zero fill a fresh vector does, and a pinned source
+  // uploads about twice as fast as a pageable one. ensure() returns nullptr when CUDA refuses the allocation (or for 0
+  // bytes): the staging then owns pageable memory, so a merge never depends on it.
+  class MergeScratch {
+   public:
+    MergeScratch() = default;
+    ~MergeScratch();
+    MergeScratch(const MergeScratch&) = delete;
+    MergeScratch& operator=(const MergeScratch&) = delete;
+    // At least `bytes` bytes of pinned host memory; may free and allocate again, so no staging that borrows it may be
+    // live across this call.
+    std::byte* ensure(std::size_t bytes);
+
+   private:
+    std::byte* p_ = nullptr;
+    std::size_t bytes_ = 0;
+  };
   // A host copy of a merge target's weights, owned (also for a pinned host target, so nothing changes until store()):
   // read from the target (download) or only allocated (a re-merge overwrites every byte from the pristine copy).
+  // `scratch` (optional): borrow that pass's pinned bytes instead of allocating (one module at a time).
   class MergeStaging {
    public:
-    MergeStaging(const MergeTarget& t, bool download);
+    MergeStaging(const MergeTarget& t, bool download, MergeScratch* scratch = nullptr);
     // `copy`'s bytes for target `t`; nullptr: detached (a memo entry, stored only through a copy for a live target).
+    // The copy owns pageable memory: a memo entry outlives the pass.
     MergeStaging(const MergeTarget* t, const MergeStaging& copy);
     MergeStaging(MergeStaging&&) noexcept = default;
-    std::size_t bytes() const { return hw_.size() + hb_.size() + hs_.size(); }
     MergeStaging(const MergeStaging&) = delete;
     MergeStaging& operator=(const MergeStaging&) = delete;
+    std::size_t bytes() const { return bw_n_ + bb_n_ + bs_n_; }
     template <typename T>
-    T* w() const { return reinterpret_cast<T*>(const_cast<std::byte*>(hw_.data())); }
-    std::uint16_t* bias() const { return hb_.empty() ? nullptr : reinterpret_cast<std::uint16_t*>(const_cast<std::byte*>(hb_.data())); }
-    float* scale() const { return hs_.empty() ? nullptr : reinterpret_cast<float*>(const_cast<std::byte*>(hs_.data())); }
+    T* w() const { return reinterpret_cast<T*>(bw_); }
+    std::uint16_t* bias() const { return bb_n_ == 0 ? nullptr : reinterpret_cast<std::uint16_t*>(bb_); }
+    float* scale() const { return bs_n_ == 0 ? nullptr : reinterpret_cast<float*>(bs_); }
     // Writes the copy into the target: device targets uploaded and synchronized (visible to every stream on return),
     // host targets copied.
     void store() const;
 
    private:
     const MergeTarget* target;
-    std::vector<std::byte> hw_, hb_, hs_;
+    std::vector<std::byte> hw_, hb_, hs_;  // owned (pageable); empty when the scratch lends the bytes
+    std::byte* bw_ = nullptr;              // the weight bytes: hw_'s or the scratch's
+    std::byte* bb_ = nullptr;
+    std::byte* bs_ = nullptr;
+    std::size_t bw_n_ = 0, bb_n_ = 0, bs_n_ = 0;
   };
   // staging = merge(pristine copy of `module`) for `stack`'s strengths, from `pristine` (host math only).
   static void remerge_into(const lora::PristineWeights& pristine, const lora::LoraStack& stack, const std::string& module,
                            const MergeTarget& t, MergeStaging& staging);
+  // remerge_lora for `modules` (a subset of merge_targets_' names): those of them that are merge targets, in load order.
+  void remerge_lora_modules(const lora::LoraStack& stack, const std::vector<std::string>& modules);
   // The device merge of `module` into a bf16 or INT8 ConvRot target in place on the GPU (lora_merge_device.h, the
   // same bits), with scratch from the arena's free stack (a pinned host target's row chunks staged through it). False,
   // with the target untouched, when the module has adapters the device merge does not take or the arena lacks the

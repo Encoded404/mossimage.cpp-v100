@@ -688,5 +688,115 @@ TEST(LoraMerge, PristineRemerge) {
   EXPECT_THROW(pw.remerge_bf16(s, "layers.0.proj.o", dst.data()), LoraError);         // not kept
 }
 
+// A strength change merges again only the modules whose adapters' coefficients changed (LoraStack::remerge_modules):
+// each file's own modules, the union for a module two files share, and nothing else.
+TEST(LoraMerge, RemergeModulesFollowTheChangedFiles) {
+  TempDir dir("lora_remerge_modules");
+  write_st(dir.path() / "a.safetensors",
+           low_rank("diffusion_model.layers.2.proj.ffn_down", ".lora_down.weight", ".lora_up.weight", kD, kF, 4, 1));
+  write_st(dir.path() / "b.safetensors",
+           low_rank("diffusion_model.layers.3.proj.q", ".lora_down.weight", ".lora_up.weight", kD, kD, 4, 3));
+  const LoraSpec specs[] = {{dir.path() / "a.safetensors", 1.0f}, {dir.path() / "b.safetensors", 1.0f}};
+  LoadOptions merge;  // a block GEMM stays on the side branch under the default placement
+  merge.placement = Placement::kMerge;
+  const LoraStack s(specs, model(), merge);
+  const std::vector<std::string> both{"layers.2.proj.ffn_down", "layers.3.proj.q"};
+  ASSERT_EQ(s.merge_modules(), both);
+  EXPECT_EQ(s.remerge_modules(std::vector<int>{0}), std::vector<std::string>{"layers.2.proj.ffn_down"});
+  EXPECT_EQ(s.remerge_modules(std::vector<int>{1}), std::vector<std::string>{"layers.3.proj.q"});
+  EXPECT_EQ(s.remerge_modules(std::vector<int>{1, 0}), both);
+  EXPECT_TRUE(s.remerge_modules(std::span<const int>{}).empty());
+  EXPECT_THROW(s.remerge_modules(std::vector<int>{2}), LoraError);
+  EXPECT_THROW(s.remerge_modules(std::vector<int>{-1}), LoraError);
+
+  // A module two files adapt (stack order) follows either strength.
+  write_st(dir.path() / "c.safetensors",
+           low_rank("diffusion_model.layers.2.proj.ffn_down", ".lora_down.weight", ".lora_up.weight", kD, kF, 2, 5));
+  const LoraSpec shared[] = {{dir.path() / "a.safetensors", 1.0f}, {dir.path() / "c.safetensors", 1.0f}};
+  const LoraStack sh(shared, model(), merge);
+  EXPECT_EQ(sh.remerge_modules(std::vector<int>{0}), std::vector<std::string>{"layers.2.proj.ffn_down"});
+  EXPECT_EQ(sh.remerge_modules(std::vector<int>{1}), std::vector<std::string>{"layers.2.proj.ffn_down"});
+}
+
+// Skipping an unaffected module is exact: its weights are the ones a merge from the pristine copy writes, so a strength
+// change of another file leaves them alone while the changed file's module moves.
+TEST(LoraMerge, SkippingAnUnaffectedModuleKeepsItsBits) {
+  TempDir dir("lora_remerge_exact");
+  write_st(dir.path() / "a.safetensors",
+           low_rank("diffusion_model.layers.2.proj.ffn_down", ".lora_down.weight", ".lora_up.weight", kD, kF, 4, 7));
+  write_st(dir.path() / "b.safetensors",
+           low_rank("diffusion_model.layers.3.proj.q", ".lora_down.weight", ".lora_up.weight", kD, kD, 4, 8));
+  const LoraSpec specs[] = {{dir.path() / "a.safetensors", 0.8f}, {dir.path() / "b.safetensors", 0.8f}};
+  LoadOptions merge;
+  merge.placement = Placement::kMerge;
+  LoraStack s(specs, model(), merge);
+  const std::string kept = "layers.2.proj.ffn_down", moved = "layers.3.proj.q";
+  const auto kept_n = static_cast<std::size_t>(kD * kF), moved_n = static_cast<std::size_t>(kD * kD);
+  PristineWeights pw;
+  const std::vector<std::uint16_t> base_kept = mi::testing::lora::to_bf16(randn(kept_n, 9, 0.02f));
+  const std::vector<std::uint16_t> base_moved = mi::testing::lora::to_bf16(randn(moved_n, 10, 0.02f));
+  pw.keep_bf16(kept, base_kept.data(), kD, kF);
+  pw.keep_bf16(moved, base_moved.data(), kD, kD);
+  std::vector<std::uint16_t> kept_w(kept_n), moved_w(moved_n);
+  EXPECT_EQ(pw.remerge_bf16(s, kept, kept_w.data()), 1);
+  EXPECT_EQ(pw.remerge_bf16(s, moved, moved_w.data()), 1);
+
+  s.set_strength(1, 0.3f);  // file 1 alone
+  EXPECT_EQ(s.remerge_modules(std::vector<int>{1}), std::vector<std::string>{moved});
+  // Not selected: a re-merge writes exactly the bits it already holds.
+  std::vector<std::uint16_t> kept_again = kept_w;
+  EXPECT_EQ(pw.remerge_bf16(s, kept, kept_again.data()), 1);
+  EXPECT_EQ(kept_again, kept_w);
+  // Selected: the merge follows the new strength.
+  std::vector<std::uint16_t> moved_again = moved_w;
+  EXPECT_EQ(pw.remerge_bf16(s, moved, moved_again.data()), 1);
+  EXPECT_NE(moved_again, moved_w);
+  // The INT8 grid behaves the same way (requantized from the pristine grid either way).
+  const std::vector<float> wf = randn(moved_n, 11, 0.02f);
+  std::vector<std::int8_t> q(moved_n);
+  std::vector<float> sc(static_cast<std::size_t>(kD));
+  ASSERT_TRUE(quant::quantize_convrot_rows(wf.data(), kD, kD, 256, q.data(), sc.data()));
+  PristineWeights pi;
+  pi.keep_int8(moved, q.data(), sc.data(), kD, kD, 256);
+  std::vector<std::int8_t> qi(moved_n), qa(moved_n);
+  std::vector<float> si(static_cast<std::size_t>(kD)), sa(static_cast<std::size_t>(kD));
+  EXPECT_EQ(pi.remerge_int8(s, moved, qi.data(), si.data()), 1);
+  s.set_strength(1, 0.9f);
+  EXPECT_EQ(pi.remerge_int8(s, moved, qa.data(), sa.data()), 1);
+  EXPECT_NE(qa, qi);
+}
+
+// A side branch adapter's strength lives in its coefficients, never in the weights: changing it selects no module. A
+// DoRA adapter's module is selected (its magnitude, and so its bits, follow the strength).
+TEST(LoraMerge, RemergeModulesSkipSideBranchesAndIncludeDora) {
+  TempDir dir("lora_remerge_placement");
+  write_st(dir.path() / "a.safetensors",
+           low_rank("diffusion_model.layers.4.proj.q", ".lora_down.weight", ".lora_up.weight", kD, kD, 4, 12));
+  std::vector<StTensor> dora =
+      low_rank("diffusion_model.layers.5.proj.o", ".lora_down.weight", ".lora_up.weight", kD, kD, 4, 13);
+  std::vector<float> mag = randn(kD, 14, 0.1f);
+  for (float& v : mag) v = std::fabs(v) + 1.0f;
+  dora.push_back({"diffusion_model.layers.5.proj.o.dora_scale", DType::kF32, {kD}, mag});
+  write_st(dir.path() / "d.safetensors", dora);
+  const LoraSpec specs[] = {{dir.path() / "a.safetensors", 1.0f}, {dir.path() / "d.safetensors", 1.0f}};
+  const LoraStack s(specs, model());  // the default placement: a low-rank block adapter is a side branch
+  ASSERT_EQ(s.adapters_of("layers.4.proj.q").size(), 1u);
+  EXPECT_TRUE(s.adapters_of("layers.4.proj.q")[0]->side_branch);
+  EXPECT_TRUE(s.remerge_modules(std::vector<int>{0}).empty());
+  EXPECT_EQ(s.remerge_modules(std::vector<int>{1}), std::vector<std::string>{"layers.5.proj.o"});
+  EXPECT_EQ(s.merge_modules(), std::vector<std::string>{"layers.5.proj.o"});
+
+  // One file carrying both: its side branch adapter selects nothing, its DoRA module is selected.
+  std::vector<StTensor> mixed =
+      low_rank("diffusion_model.layers.6.proj.q", ".lora_down.weight", ".lora_up.weight", kD, kD, 4, 15);
+  for (const StTensor& t : dora) mixed.push_back(t);
+  write_st(dir.path() / "m.safetensors", mixed);
+  const LoraSpec one[] = {{dir.path() / "m.safetensors", 1.0f}};
+  const LoraStack sm(one, model());
+  ASSERT_EQ(sm.adapters_of("layers.6.proj.q").size(), 1u);
+  EXPECT_TRUE(sm.adapters_of("layers.6.proj.q")[0]->side_branch);
+  EXPECT_EQ(sm.remerge_modules(std::vector<int>{0}), std::vector<std::string>{"layers.5.proj.o"});
+}
+
 }  // namespace
 }  // namespace mi::lora

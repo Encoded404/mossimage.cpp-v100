@@ -403,42 +403,104 @@ bool MossDit::block_has_merges(const lora::LoraStack& stack, int block) {
   return false;
 }
 
-// A merged module's weights as uploaded (device) or held (pinned host copy of a streamed block): an owned host copy.
-MossDit::MergeStaging::MergeStaging(const MergeTarget& t, bool download) : target(&t) {
-  const auto fetch = [&](const Tensor& x, std::vector<std::byte>& host) {
-    if (x.data == nullptr) return;
-    host.resize(x.nbytes());
-    if (!download) return;
-    if (x.device == Device::kCUDA) {
-      // Device-to-pageable copies return once complete; callers have synchronized the device (or the load's ring).
-      MI_CUDA_CHECK(cudaMemcpy(host.data(), x.data, x.nbytes(), cudaMemcpyDeviceToHost));
-    } else {
-      std::memcpy(host.data(), x.data, x.nbytes());
-    }
-  };
-  fetch(t.w, hw_);
-  fetch(t.bias, hb_);
-  fetch(t.scale, hs_);
+// A merged module's weights as uploaded (device) or held (pinned host copy of a streamed block): a host copy, borrowed
+// from the pass's pinned scratch when there is one, else owned and pageable.
+std::byte* MossDit::MergeScratch::ensure(std::size_t bytes) {
+  if (bytes == 0) return nullptr;
+  if (p_ != nullptr && bytes <= bytes_) return p_;
+  if (p_ != nullptr) {
+    (void)cudaFreeHost(p_);
+    p_ = nullptr;
+    bytes_ = 0;
+  }
+  void* p = nullptr;
+  if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
+    cudaGetLastError();  // a refused pinned allocation is not a failure: the staging owns pageable memory then
+    return nullptr;
+  }
+  p_ = static_cast<std::byte*>(p);
+  bytes_ = bytes;
+  return p_;
 }
 
-MossDit::MergeStaging::MergeStaging(const MergeTarget* t, const MergeStaging& copy)
-    : target(t), hw_(copy.hw_), hb_(copy.hb_), hs_(copy.hs_) {}
+MossDit::MergeScratch::~MergeScratch() {
+  if (p_ != nullptr) (void)cudaFreeHost(p_);
+}
+
+MossDit::MergeStaging::MergeStaging(const MergeTarget& t, bool download, MergeScratch* scratch) : target(&t) {
+  const std::size_t wb = t.w.data == nullptr ? 0 : t.w.nbytes();
+  const std::size_t bb = t.bias.data == nullptr ? 0 : t.bias.nbytes();
+  const std::size_t sb = t.scale.data == nullptr ? 0 : t.scale.nbytes();
+  // The scratch's views: weight, then bias, then the per-row scales (floats), each on an 8-byte boundary.
+  const auto at8 = [](std::size_t n) { return (n + 7) & ~static_cast<std::size_t>(7); };
+  const std::size_t b_off = at8(wb), s_off = at8(b_off + bb);
+  if (std::byte* const base = scratch != nullptr ? scratch->ensure(at8(s_off + sb)) : nullptr; base != nullptr) {
+    bw_ = wb != 0 ? base : nullptr;
+    bw_n_ = wb;
+    bb_ = bb != 0 ? base + b_off : nullptr;
+    bb_n_ = bb;
+    bs_ = sb != 0 ? base + s_off : nullptr;
+    bs_n_ = sb;
+  } else {
+    if (wb != 0) {
+      hw_.resize(wb);  // a re-merge overwrites every byte, so the zero fill is only paid when the scratch is unavailable
+      bw_ = hw_.data();
+      bw_n_ = wb;
+    }
+    if (bb != 0) {
+      hb_.resize(bb);
+      bb_ = hb_.data();
+      bb_n_ = bb;
+    }
+    if (sb != 0) {
+      hs_.resize(sb);
+      bs_ = hs_.data();
+      bs_n_ = sb;
+    }
+  }
+  const auto fetch = [&](const Tensor& x, std::byte* dst) {
+    if (x.data == nullptr || dst == nullptr || !download) return;
+    if (x.device == Device::kCUDA) {
+      // Device-to-pageable copies return once complete; callers have synchronized the device (or the load's ring).
+      MI_CUDA_CHECK(cudaMemcpy(dst, x.data, x.nbytes(), cudaMemcpyDeviceToHost));
+    } else {
+      std::memcpy(dst, x.data, x.nbytes());
+    }
+  };
+  fetch(t.w, bw_);
+  fetch(t.bias, bb_);
+  fetch(t.scale, bs_);
+}
+
+MossDit::MergeStaging::MergeStaging(const MergeTarget* t, const MergeStaging& copy) : target(t) {
+  const auto keep = [](std::vector<std::byte>& own, const std::byte* src, std::size_t n, std::byte*& dst) {
+    if (src == nullptr || n == 0) return;
+    own.assign(src, src + n);
+    dst = own.data();
+  };
+  keep(hw_, copy.bw_, copy.bw_n_, bw_);
+  keep(hb_, copy.bb_, copy.bb_n_, bb_);
+  keep(hs_, copy.bs_, copy.bs_n_, bs_);
+  bw_n_ = copy.bw_n_;
+  bb_n_ = copy.bb_n_;
+  bs_n_ = copy.bs_n_;
+}
 
 void MossDit::MergeStaging::store() const {
   if (target == nullptr) throw std::logic_error("mi::moss_dit: a detached merge staging has no target");
   bool device = false;
-  const auto put = [&](const Tensor& x, const std::vector<std::byte>& host) {
-    if (x.data == nullptr) return;
+  const auto put = [&](const Tensor& x, const std::byte* src, std::size_t n) {
+    if (x.data == nullptr || src == nullptr || n == 0) return;
     if (x.device == Device::kCUDA) {
-      MI_CUDA_CHECK(cudaMemcpy(x.data, host.data(), x.nbytes(), cudaMemcpyHostToDevice));
+      MI_CUDA_CHECK(cudaMemcpy(x.data, src, n, cudaMemcpyHostToDevice));
       device = true;
     } else {
-      std::memcpy(x.data, host.data(), x.nbytes());
+      std::memcpy(x.data, src, n);
     }
   };
-  put(target->w, hw_);
-  put(target->bias, hb_);
-  put(target->scale, hs_);
+  put(target->w, bw_, bw_n_);
+  put(target->bias, bb_, bb_n_);
+  put(target->scale, bs_, bs_n_);
   // A pageable host-to-device cudaMemcpy may return before its DMA lands, and the engine's non-blocking streams do not
   // order after the legacy stream: wait for the copies here.
   if (device) MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
@@ -648,13 +710,28 @@ std::size_t MossDit::memo_bytes() const {
   return total;
 }
 
-void MossDit::remerge_lora(const lora::LoraStack& stack) {
+void MossDit::remerge_lora(const lora::LoraStack& stack) { remerge_lora_modules(stack, stack.merge_modules()); }
+
+void MossDit::remerge_lora(const lora::LoraStack& stack, std::span<const int> changed_loras) {
+  remerge_lora_modules(stack, stack.remerge_modules(changed_loras));
+}
+
+void MossDit::remerge_lora_modules(const lora::LoraStack& stack, const std::vector<std::string>& modules) {
   if (merge_targets_.empty()) return;
   if (no_pristine_) throw std::logic_error("moss_dit: remerge_lora on a model merged without pristine copies (reload it)");
-  MI_CUDA_CHECK(cudaDeviceSynchronize());  // no forward may read the weights while they change
-  // Module by module (a failure leaves earlier modules re-merged: the caller discards the model then).
+  // The targets to merge again, in load order. A module outside `modules` has no adapter whose coefficient changed, so
+  // the bits it holds are the ones a merge from its pristine copy would write: leaving it alone is exact.
+  std::vector<std::pair<std::string, MergeTarget>> todo;
+  todo.reserve(modules.size());
   for (const auto& [module, t] : merge_targets_) {
-    MergeStaging staging(t, false);
+    if (std::find(modules.begin(), modules.end(), module) != modules.end()) todo.emplace_back(module, t);
+  }
+  if (todo.empty()) return;
+  MI_CUDA_CHECK(cudaDeviceSynchronize());  // no forward may read the weights while they change
+  MergeScratch scratch;  // one pinned block for the whole pass; without it every module owns pageable memory
+  // Module by module (a failure leaves earlier modules re-merged: the caller discards the model then).
+  for (const auto& [module, t] : todo) {
+    MergeStaging staging(t, false, &scratch);
     if (t.group == 0 && lora::device_mergeable(stack, module)) {
       // The pristine bits back into the target, then the merge on the GPU.
       pristine_->restore_bf16(module, staging.w<std::uint16_t>(), staging.bias());
@@ -739,12 +816,14 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
   };
   // LoRA merges (lossy for INT8 block GEMMs) into a group's views, on the device or in a pinned host copy. The pristine
   // weights are kept on the host first, so a strength change re-merges from them (remerge_lora) instead of reloading.
-  // One module on the host (its target's bytes have arrived): staging copy, merged, stored back.
+  // One module on the host (its target's bytes have arrived): staging copy, merged, stored back. The load's staging is
+  // one pinned block for every module (each owns pageable memory if CUDA refuses it).
+  MergeScratch merge_scratch;
   const auto merge_on_host = [&](const std::string& module, const MergeTarget& t) {
     if (!merges->keeps_pristine(module)) {
       // Merged in place from the loaded bits, without a pristine copy (a merged edit adapter's block modules): a
       // strength or placement change reloads the model (can_remerge()).
-      MergeStaging staging(t, true);
+      MergeStaging staging(t, true, &merge_scratch);
       if (t.group == 0) {
         lora::merge_bf16(*merges, module, staging.w<std::uint16_t>(), t.w.dim(0), t.w.dim(1), staging.bias());
       } else {
@@ -757,7 +836,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     }
     if (!pristine_) pristine_ = std::make_unique<lora::PristineWeights>();
     const bool keep = !pristine_->has(module);
-    MergeStaging staging(t, keep);
+    MergeStaging staging(t, keep, &merge_scratch);
     if (keep) {
       if (t.group == 0) {
         pristine_->keep_bf16(module, staging.w<std::uint16_t>(), t.w.dim(0), t.w.dim(1), staging.bias());

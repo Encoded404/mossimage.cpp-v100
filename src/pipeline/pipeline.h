@@ -110,7 +110,8 @@ struct Request {
   bool save_metadata = true;  // front ends: write the generation settings into the PNG (png_writer.h)
   // Runtime LoRAs (models/lora), applied in order with their strengths: low-rank adapters on the block GEMMs run as
   // side branches (a strength change between requests is instant); the others are merged into the DiT at load (a
-  // strength change re-merges them from the pristine weights kept on the host).
+  // strength change re-merges them from the pristine weights kept on the host, and only the modules whose adapters'
+  // coefficients changed).
   std::vector<lora::LoraSpec> loras;
   // Where low-rank adapters on the block GEMMs go (lora::Placement, a fixed rule per module and base precision):
   // kDefault puts every low-rank block adapter on the side branch except a moss-edit-lora file's on bf16 modules

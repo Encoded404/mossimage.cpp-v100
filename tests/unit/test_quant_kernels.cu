@@ -327,6 +327,38 @@ const std::vector<Int8Tile>& all_tiles() {
   return tiles;
 }
 
+// Are the sm_80 tile instantiations in this build? Forcing an Int8Tile is how a test asks for one; on 7.x the entry
+// points reject it, so those tests skip rather than fail -- the same rule the attention suite's forced-tile tests follow.
+bool sm80_tiles() {
+  int dev = 0, major = 0;
+  MI_CUDA_CHECK(cudaGetDevice(&dev));
+  MI_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  return major >= 8;
+}
+
+// cudaStreamCaptureModeThreadLocal poisons the calling thread if a throw escapes between Begin and End: every later
+// cudaMalloc then fails with cudaErrorStreamCaptureUnsupported, which took eight unrelated tests down with this one. The
+// guard ends the capture on any exit path.
+struct CaptureGuard {
+  cudaStream_t stream;
+  bool open;
+  explicit CaptureGuard(cudaStream_t s) : stream(s), open(true) {
+    MI_CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+  }
+  cudaGraph_t end() {
+    cudaGraph_t g = nullptr;
+    MI_CUDA_CHECK(cudaStreamEndCapture(stream, &g));
+    open = false;
+    return g;
+  }
+  ~CaptureGuard() {
+    if (open) {
+      cudaGraph_t g = nullptr;
+      (void)cudaStreamEndCapture(stream, &g);  // the failure that is already unwinding is the one that matters
+    }
+  }
+};
+
 // Runs the three epilogues on `d` with each of `tiles` and checks rows `rows` against the oracle, bit for bit.
 void check_gemm_against_oracle(const GemmData& d, const std::vector<int>& rows, const std::vector<Int8Tile>& tiles,
                                bool with_bias, const std::string& label) {
@@ -628,21 +660,26 @@ TEST(GpuQuantKernels, GraphCaptureOnStream) {
   MI_CUDA_CHECK(cudaMemcpy(res.get(), res0.get(), static_cast<std::size_t>(mn) * 2, cudaMemcpyDeviceToDevice));
   MI_CUDA_CHECK(cudaDeviceSynchronize());
 
+  if (!sm80_tiles()) GTEST_SKIP() << "forced sm_80 tile instantiations are not built for sm_7x";
   cudaStream_t stream = nullptr;
   MI_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  cudaGraph_t graph = nullptr;
   cudaGraphExec_t exec = nullptr;
-  MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  quant::rotate_quantize(as_bf16(xd), 768, q.get(), 768, s.get(), 64, 768, stream);
-  quant::int8_gemm(d.ops(), as_bf16(d.bias), as_bf16(out), d.n, stream, Int8Tile::k64x128x64);
-  quant::int8_gemm_situ_glu(d.ops(), as_bf16(situ), d.n / 2, stream, Int8Tile::k128x128x128);
-  MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+  cudaGraph_t graph = nullptr;
+  {
+    CaptureGuard capture(stream);
+    quant::rotate_quantize(as_bf16(xd), 768, q.get(), 768, s.get(), 64, 768, stream);
+    quant::int8_gemm(d.ops(), as_bf16(d.bias), as_bf16(out), d.n, stream, Int8Tile::k64x128x64);
+    quant::int8_gemm_situ_glu(d.ops(), as_bf16(situ), d.n / 2, stream, Int8Tile::k128x128x128);
+    graph = capture.end();
+  }
   // The gated residual updates in place: capture it alone and replay once (two replays would add twice).
   cudaGraph_t graph_res = nullptr;
   cudaGraphExec_t exec_res = nullptr;
-  MI_CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-  quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), d.n, stream, Int8Tile::k256x128x64, quant::EpilogueRounding::kExact);
-  MI_CUDA_CHECK(cudaStreamEndCapture(stream, &graph_res));
+  {
+    CaptureGuard capture(stream);
+    quant::int8_gemm_gated_residual(d.ops(), nullptr, as_bf16(d.gate), as_bf16(res), d.n, stream, Int8Tile::k256x128x64, quant::EpilogueRounding::kExact);
+    graph_res = capture.end();
+  }
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
   MI_CUDA_CHECK(cudaGraphInstantiate(&exec_res, graph_res, 0));
   MI_CUDA_CHECK(cudaGraphLaunch(exec, stream));
@@ -760,6 +797,7 @@ TEST(GpuQuantKernels, Int8GemmMatchesOracleAtModelShapes) {
 // 96 MiB) bands at 128x256 tiles in L2 / 2 / (256 * 8192) N tiles, 16 on 64 MiB (40 = 16 + 16 + 8), 24 on 96 MiB
 // (24 + 16). Every epilogue against the oracle on rows spread over every M tile.
 TEST(GpuQuantKernels, Int8GemmWideBandsMatchOracle) {
+  if (!sm80_tiles()) GTEST_SKIP() << "forced sm_80 tile instantiations are not built for sm_7x";
   GemmData d(9600, 10240, 8192, 77);
   std::vector<int> rows;
   for (int r = 0; r < 9600; r += 37) rows.push_back(r);

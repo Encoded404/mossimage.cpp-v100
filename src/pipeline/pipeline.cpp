@@ -1084,10 +1084,12 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
       tm.lora_load_s += since(t0l);
     } else {
       bool changed = false;
+      std::vector<int> changed_loras;  // the files whose strength changed: only their merged modules are merged again
       for (int i = 0; i < m.lora_stack->files(); ++i) {
         const float strength = loras[static_cast<std::size_t>(i)].strength;
         if (m.lora_stack->strength(i) != strength) {
           m.lora_stack->set_strength(i, strength);
+          changed_loras.push_back(i);
           changed = true;
         }
       }
@@ -1097,14 +1099,15 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
         } else {
           m.lora_sb->update_strengths(*m.lora_stack);  // between forwards: nothing reads them now
         }
-        // Merged adapters: re-merged from the pristine weights kept at load, in place (no reload).
+        // Merged adapters: re-merged from the pristine weights kept at load, in place (no reload), and only the modules
+        // whose adapters' coefficients changed (the other modules' bits are the ones a re-merge would write).
         // A model merged without pristine copies (an edit adapter's blocks) is reloaded instead (its key cleared).
         if (m.dit && m.dit_merge_key == files && !m.dit->can_remerge()) m.dit_merge_key.clear();
         // On sm_7x the re-merge converts the rewritten resident weights back to fp16 (MossDit::remerge_lora).
         if (m.dit && m.dit_merge_key == files && !m.lora_stack->merge_modules().empty()) {
           const auto t0m = Clock::now();
           try {
-            m.dit->remerge_lora(*m.lora_stack);
+            m.dit->remerge_lora(*m.lora_stack, changed_loras);
           } catch (...) {
             m.drop_dit_after_failed_merge();
             throw;

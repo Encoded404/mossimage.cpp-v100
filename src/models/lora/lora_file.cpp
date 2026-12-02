@@ -624,6 +624,21 @@ std::vector<std::string> LoraStack::merge_modules() const {
   return {s.begin(), s.end()};
 }
 
+std::vector<std::string> LoraStack::remerge_modules(std::span<const int> loras) const {
+  for (const int lora : loras) {
+    if (lora < 0 || lora >= files()) {
+      fail("LoRA index " + std::to_string(lora) + " is outside [0, " + std::to_string(files()) + ")");
+    }
+  }
+  std::set<std::string> s;
+  for (const Adapter& a : adapters_) {
+    if (a.side_branch) continue;  // a side branch adapter's strength lives in its coefficients, not in the weights
+    if (std::find(loras.begin(), loras.end(), a.lora) == loras.end()) continue;
+    s.insert(a.module);
+  }
+  return {s.begin(), s.end()};
+}
+
 bool LoraStack::keeps_pristine(std::string_view module) const {
   return std::none_of(adapters_.begin(), adapters_.end(),
                       [&](const Adapter& a) { return !a.side_branch && !a.keep_pristine && a.module == module; });

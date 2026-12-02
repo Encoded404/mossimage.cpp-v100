@@ -37,7 +37,8 @@
 //     (merge_bf16, or merge_requantize_int8 for an INT8 block GEMM, which adds the requantization error: with
 //     LoadOptions::int8_block_gemms each such adapter gets a FileReport warning; bf16 low-rank merges run on the GPU
 //     with the same bits, lora_merge_device.h). A strength change re-merges from the pristine base weights kept by
-//     PristineWeights.
+//     PristineWeights, and only the modules whose adapters' coefficients changed (remerge_modules): an unchanged
+//     module's bits are already the ones a merge would write, so skipping it is exact.
 //
 // Untrusted input: every name, dtype, shape and value is validated (weights::FormatError / LoraError); keys that are
 // not understood or do not match a module of the model are reported per file (FileReport::unknown), never silently
@@ -208,6 +209,11 @@ class LoraStack {
 
   // Modules with adapters to merge at load (sorted, unique), and whether `module` has any.
   std::vector<std::string> merge_modules() const;
+  // The modules whose merged bits depend on the strength of one of `loras` (indices into files()): the subset of
+  // merge_modules() a strength change of those files alone has to merge again (sorted, unique). Exact, not an
+  // approximation: every other module's adapters keep their coefficients, so merging it again from its pristine copy
+  // would reproduce the bits it already holds. Throws LoraError for an index outside [0, files()).
+  std::vector<std::string> remerge_modules(std::span<const int> loras) const;
   bool has_merge(std::string_view module) const;
   // Whether a merged `module` keeps a pristine copy (false when an adapter on it has Adapter::keep_pristine false).
   bool keeps_pristine(std::string_view module) const;
