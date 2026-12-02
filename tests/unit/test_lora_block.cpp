@@ -849,6 +849,8 @@ TEST(LoraBlock, MergeSchemeBench) {
     add_merged_rows(stack, m.name, 0, n, exact.data());
     if (delta_scheme) stack.set_strength(0, 1.0f);  // the rows the delta update starts from
     const std::vector<float> old(static_cast<std::size_t>(stack.files()), 1.0f);
+    const std::vector<std::int8_t> base_q(hq.begin() + m.row * k, hq.begin() + (m.row + n) * k);
+    const std::vector<float> base_s(hs.begin() + m.row, hs.begin() + m.row + n);
     const std::size_t scratch_bytes =
         std::max<std::size_t>(delta_scheme ? lora::device_merge_int8_delta_full_scratch(stack, m.name, false, old)
                                            : lora::device_merge_int8_full_scratch(stack, m.name, false),
@@ -856,8 +858,15 @@ TEST(LoraBlock, MergeSchemeBench) {
     DeviceBuffer scratch(scratch_bytes);
     Dev dq(mi::DType::kI8, {n, k}, hq.data() + m.row * k);
     Dev ds(mi::DType::kF32, {n}, hs.data() + m.row);
+    // The rows the update starts from, every time: a merge adds to whatever the buffer holds, so an untouched
+    // iteration would be the previous merge plus the delta again (the first version measured that accumulation).
+    const auto reset = [&] {
+      MI_CUDA_CHECK(cudaMemcpy(dq.p<std::int8_t>(), base_q.data(), base_q.size(), cudaMemcpyHostToDevice));
+      MI_CUDA_CHECK(cudaMemcpy(ds.p<float>(), base_s.data(), base_s.size() * sizeof(float), cudaMemcpyHostToDevice));
+    };
     // `prepare` puts the rows back at strength 1.0 (the delta scheme's starting state); `step` is the update timed.
     const auto prepare = [&] {
+      reset();
       if (delta_scheme) {
         stack.set_strength(0, 1.0f);
         lora::merge_requantize_int8_device(stack, m.name, dq.p<std::int8_t>(), ds.p<float>(), n, k, 256, false,
