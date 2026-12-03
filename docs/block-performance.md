@@ -118,7 +118,40 @@ The INT8 row still runs the shipped band rule (band 1 for up_gate); at the block
 measured 32.56 -> 31.45 ms (3.4 %), so the shipped INT8 step can also gain ~2 % without touching the format -- a
 separate change to weigh against the row path's documented threshold.
 
-## 6. Caveats
+## 6. Kernel profile (B64 pre-scale, ncu + nsys)
+
+`ncu` on the production B64 path (the DiT's first block GEMM: qkv, m=8484, 65x72 CTAs, 256 threads):
+
+| metric | value |
+|---|---:|
+| duration | 10.32 ms |
+| SM / memory throughput | 44.8 % / 48.2 % |
+| DRAM / L2 hit | 6.3 % / 94.4 % |
+| registers / dynamic smem | 161 / 67.07 KB |
+| Block Limit Registers / Shared Mem | 1 / 1 |
+| achieved occupancy | 12.5 % (8 warps; 2.0 active per scheduler) |
+| cycles with no eligible warp | 55.5 % |
+| warp cycles per issued instruction | 4.50 |
+| shared store bank conflicts | 7.19 M, 2.2-way, 10.6 % of store wavefronts |
+
+The kernel is **latency-bound, not bandwidth-bound**: the L2 holds the weights (94.4 % hit, DRAM 6.3 %), but one
+CTA of eight warps per SM leaves 55.5 % of cycles with nothing to issue. Two openings follow:
+
+- **Shared-store bank conflicts**: 2.2-way over 30.27 M store requests (ncu's local speedup estimate 10.6 %). The
+  stores are the mainloop's int8->half A/B staging and the epilogue's float tile; the same staging exists on the row
+  path, so a swizzle/store-width fix pays on both.
+- **Occupancy**: 2 CTAs/SM needs <= 128 registers and <= 48 KB shared memory. The 67 KB is dominated by the 64 KB
+  float epilogue tile; a half-tile epilogue would reach ~35 KB, but 161 registers still block the second CTA, and the
+  64x128 tile (which does fit 2 CTAs) is 5-15 % slower on weight traffic. A 2-CTA design therefore needs a 32x32
+  warp accumulator (half the 64-float accumulator) as well as the smaller epilogue -- the next structural experiment.
+  The 16-warp wide variant and the L2-prefetch knob are not built for the block path.
+
+`nsys` on one B64 step (1024^2) gives the flow split: the four block GEMMs are **1.61 s of the 2.34 s denoise
+(69 %)** -- up_gate 42 x 16.6 ms, qkv 42 x 10.3 ms, o+down 84 x 5.7 ms -- the attention is 0.63 s (27 %), the
+rotate/quantize 0.09 s, and the VAE decode's float convs 0.75 s (outside the denoise). The +15.8 % end-to-end is
+exactly the four-site ratio 1.235 x the 0.69 GEMM share, so the block kernel is the whole difference.
+
+## 7. Caveats
 - The block base's merge timings are bounded by the legacy measurements, not directly benched; its quality is from
   `quant::merge_block` and the policy test. The device merge parity is tested at B64 (the kernel's block step is a
   plain `col / block`, exercised at B512 by the exact GEMM parity but not by the merge parity).
