@@ -7,7 +7,8 @@ the four sites, 61-66 TFLOP/s. The step column projects the project's measured 1
 84 % of it: `step = 1880 * (0.16 + 0.84 * ratio)`.
 
 Nothing below is defaulted. The legacy row INT8, the 125 grid and the pristine merge stay exactly as they are; a
-block file is produced only by an explicit `--block-*` option.
+block file is produced only by an explicit `--block-*` option. The GEMM table is reproducible with
+`tools/bench-block-gemm.sh` (add `-d <container>` on a docker host; `-a` runs the pre-scale accuracy check first).
 
 ## 1. GEMM, m = 8484
 
