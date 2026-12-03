@@ -822,7 +822,7 @@ TEST(BlockFormat, RefusalsAndDeterminism) {
 TEST(BlockFormat, BaseErrorByBlock) {
   constexpr std::int64_t kR = 256, kC = 3072;
   const std::vector<float> w = random_matrix(kR, kC, 0x00B10C4Bu, 0.05f);
-  for (int block : {32, 64, 128}) {
+  for (int block : {32, 64, 128, 256, 512}) {
     for (BlockScale scale : {BlockScale::kF16, BlockScale::kRel8}) {
     const BlockSpec spec = make_spec(block, scale, 8, 0);
     BlockTensor t;

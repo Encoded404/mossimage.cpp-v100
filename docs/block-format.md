@@ -9,16 +9,16 @@ path stay byte-identical unless a model file selects `int8_block`.
 A per-row scale gives one step for a whole 3072/8192-wide row. A per-32/64 scale follows the weight's local range,
 and a row-max plus 8-bit block fraction carries the same information in 1 byte per block:
 
-| scale | storage | B32 B/elem | B64 B/elem | B128 B/elem |
+| scale | storage | B32 | B64 | B128 | B256 | B512 |
 |---|---|---:|---:|
-| `f16` block step | F16 per block | 1.0625 | 1.0312 | 1.0156 |
-| `rel8` row max + fraction | F16 per row + U8 per block | 1.0319 | 1.0163 | 1.0085 |
-| `rel4` row max + fraction | F16 per row + nibble per block | 1.016 | 1.008 | 1.004 |
-| `row` legacy | F16/F32 per row | 1.0 | 1.0 | 1.0 |
+| `f16` block step | F16 per block | 1.0625 | 1.0312 | 1.0156 | 1.0078 | 1.0039 |
+| `rel8` row max + fraction | F16 per row + U8 per block | 1.0319 | 1.0163 | 1.0085 | 1.0046 | 1.0026 |
+| `rel4` row max + fraction | F16 per row + nibble per block | 1.016 | 1.008 | 1.004 | 1.002 | 1.001 |
+| `row` legacy | F16/F32 per row | 1.0 | 1.0 | 1.0 | 1.0 | 1.0 |
 
 Measured on bf16 weights (36 module instances, layers 0/20/41): the base error drops from 0.875 % (row int8) to
-0.545 % (B32 rel8) / 0.599 % (B64 rel8) / 0.651 % (B128 rel8). The f16 step is 0.535 / 0.593 / 0.646 % at
-B32/B64/B128. [docs/block-performance.md](block-performance.md) has the full V100 matrix, the merge timings and the
+0.545 % (B32 rel8) / 0.599 % (B64 rel8) / 0.651 % (B128 rel8) / 0.697 / 0.741 % (B256/B512 rel8). The f16
+step is 0.535 / 0.593 / 0.646 / 0.695 / 0.739 % at B32/B64/B128/B256/B512. [docs/block-performance.md](block-performance.md) has the full V100 matrix, the merge timings and the
 recommended defaults. The total+dither remerge at 127 keeps alpha at 0.99-1.0, where a
 non-dithered total loses it at low strength and the old 125 delta-dither costs 1.24-1.42 % error.
 
@@ -26,7 +26,7 @@ non-dithered total loses it at low strength and the old 125 delta-dither costs 1
 
 | field | values | meaning |
 |---|---|---|
-| `block` | 32, 64, 128 | values per scale |
+| `block` | 32, 64, 128, 256, 512 | values per scale |
 | `scale` | `f16`, `rel8`, `rel4`, `row` | how the block step is stored |
 | `value_bits` | 8, 6, 5, 4 | code width (8 is the production candidate) |
 | `residual_bits` | 0, 2, 4 | optional second plane (experimental) |
@@ -149,7 +149,7 @@ is dominated by the transform), so a policy that switches on m is possible.
 
 What the floor is: the per-block scale has to be applied to every accumulator element of every block, and on Volta the
 tensor core produces those elements faster than the FP32/issue pipeline can scale them. The fold costs ~20 K-elements
-of mainloop time per block, i.e. ratio ~= 1 + 20/block: measured 1.47/1.30/1.17 at B32/64/128, and B256 would be ~1.08.
+of mainloop time per block, i.e. ratio ~= 1 + 20/block: measured 1.50/1.32/1.19 at B32/64/128; the curve flattens to 1.14 (B256) and 1.13 (B512), not the predicted 1.08.
 Two ways to remove it were evaluated:
 - Interleaving the fold into the next block's k-groups needs the previous partial live alongside the current one and
   the accumulator (three 64-float fragments). A carried third fragment compiles to 255 registers with 112 bytes of

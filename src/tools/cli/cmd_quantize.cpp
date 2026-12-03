@@ -28,7 +28,7 @@ constexpr const char* kUsage =
     "         [--fuse-qkv] [--keep-bf16 <pattern,...>] [--lora <file> [--lora-scale <s>]]... [--group <G>]\n"
     "         [--comfy-attention-config] [--threads <n>]\n"
     "         [--format int8|int4|nvfp4] [--recipe rtn|mse|gptq|gptq-mse] [--keep <preset|units>] [--calib-model <bundle_dir>]\n"
-    "         [--block-size 32|64|128] [--block-scale f16|rel8|rel4|row]\n"
+    "         [--block-size 32|64|128|256|512] [--block-scale f16|rel8|rel4|row]\n"
     "         [--block-bits 8|6|5|4] [--block-residual 0|2|4] [--block-range 127|125]\n"
     "  --keep-bf16    comma-separated globs over GEMM names, e.g. 'layers.*.proj.ffn_down,layers.0.*'\n"
     "  --lora         kohya (diffusion_model.<m>.lora_{down,up}.weight + alpha), PEFT (lora_A/lora_B) or moss-edit-lora\n"
@@ -48,7 +48,7 @@ constexpr const char* kUsage =
     "  --hessians-out <file>  gptq*: capture the calibration Hessians (GPU) into <file> and stop (no -o)\n"
     "  --hessians <file>      gptq*: take the Hessians from such a file instead of capturing (CPU only)\n"
     "  --block-*      int8_block output (docs/block-format.md; --format int8, bf16 sources only): any of these enables\n"
-    "                 it. --block-size 32|64|128 (default 64) values per scale; --block-scale f16 (block step),\n"
+    "                 it. --block-size 32|64|128|256|512 (default 64) values per scale; --block-scale f16 (block step),\n"
     "                 rel8/rel4 (row max + fraction) or row (default f16); --block-bits 8 (default), 6, 5 or 4;\n"
     "                 --block-residual 0 (default), 2 or 4; --block-range 127 (default) or 125 (8-bit only)\n";
 
@@ -142,7 +142,7 @@ int cmd_quantize(const std::vector<std::string>& args) {
       options.group = *v;
     } else if (a == "--block-size" && has_value) {
       const auto v = parse_number<int>(args[++i]);
-      if (!v || (*v != 32 && *v != 64 && *v != 128)) return bad_value(a, args[i], "32, 64 or 128");
+      if (!v || (*v != 32 && *v != 64 && *v != 128 && *v != 256 && *v != 512)) return bad_value(a, args[i], "32, 64, 128, 256 or 512");
       block_size = *v;
       block_any = true;
     } else if (a == "--block-scale" && has_value) {

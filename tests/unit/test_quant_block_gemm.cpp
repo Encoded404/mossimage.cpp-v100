@@ -393,7 +393,7 @@ const Site kSites[] = {{"qkv", 9216, 3072}, {"o", 3072, 3072}, {"up_gate", 16384
 #if MOSSINFER_HAVE_SM70
 TEST(GpuSm70Block, ParityFourDitSites) {
   if (!mi::kernels::sm70::volta()) GTEST_SKIP() << "needs a Volta device";
-  const int blocks[] = {32, 64};
+  const int blocks[] = {32, 64, 256, 512};
   const int kinds[] = {0, 1};
   const int ms[] = {1, 64, 128, 1024};
   std::uint32_t seed = 7;
@@ -559,7 +559,7 @@ TEST(GpuSm70Block, PreScaleWithinRationalTolerance) {
   double weight_sq = 0.0;
   for (const Site& site : kSites) {
     for (int m : {1, 1024}) {
-      for (int block : {32, 64}) {
+      for (int block : {32, 64, 256, 512}) {
         for (int kind : {0, 1}) {
           const HostOperands h =
               HostOperands::make(m, site.n, site.k, block, kind, static_cast<std::uint32_t>(m + block + kind + site.n), false);
@@ -799,12 +799,12 @@ TEST(GpuSm70Block, ThroughputAgainstRowPath) {
     }
   }
   const int ms[] = {1, 64, 128, 1024, 8484};
-  const int blocks[] = {32, 64, 128};
+  const int blocks[] = {32, 64, 128, 256, 512};
   const int kinds[] = {0, 1};
   const int reps = 3;
   std::printf("[sm70 block bench] %-8s %6s %6s %5s %-5s %-4s %10s %10s %8s\n", "site", "m", "block", "kind", "epi", "fold",
               "row ms", "block ms", "ratio");
-  double sum_row = 0.0, sum_block[3][2] = {};
+  double sum_row = 0.0, sum_block[5][2] = {};
   const int mode_names[2] = {0, 1};
   const char* mode_label[2] = {"post", "pre"};
   for (const Site& site : kSites) {
@@ -894,7 +894,7 @@ TEST(GpuSm70Block, ThroughputAgainstRowPath) {
                         block_ms / row_ms, tflops);
             fflush(stdout);
             if (m == 8484 && kind == 0) {
-              sum_block[block == 32 ? 0 : (block == 64 ? 1 : 2)][mode] += block_ms;
+              sum_block[block == 32 ? 0 : (block == 64 ? 1 : (block == 128 ? 2 : (block == 256 ? 3 : 4)))][mode] += block_ms;
             }
           }
         }
@@ -902,8 +902,8 @@ TEST(GpuSm70Block, ThroughputAgainstRowPath) {
     }
   }
   if (sum_row > 0.0) {
-    for (int i = 0; i < 3; ++i) {
-      const int block = i == 0 ? 32 : (i == 1 ? 64 : 128);
+    for (int i = 0; i < 5; ++i) {
+      const int block = i == 0 ? 32 : (i == 1 ? 64 : (i == 2 ? 128 : (i == 3 ? 256 : 512)));
       for (int mode : mode_names) {
         const double ratio = sum_block[i][mode] / sum_row;
         std::printf("[sm70 block step] block %3d fold %-4s four-site sum %.3f ms vs row %.3f ms (ratio %.3f) -> step %.0f ms "

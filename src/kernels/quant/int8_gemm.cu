@@ -29,8 +29,8 @@ void check_block_operands(const char* op, const Int8Operands& a) {
     fail(op, "the block GEMM decodes 8-bit codes only, got value_bits " + std::to_string(a.value_bits) +
                  " (unpack the stored codes before the call)");
   }
-  if (a.block != 32 && a.block != 64 && a.block != 128) {
-    fail(op, "block must be 32, 64 or 128, got " + std::to_string(a.block));
+  if (a.block != 32 && a.block != 64 && a.block != 128 && a.block != 256 && a.block != 512) {
+    fail(op, "block must be 32, 64, 128, 256 or 512, got " + std::to_string(a.block));
   }
   if (a.k % a.block != 0) {
     fail(op, "k must be a multiple of block (k " + std::to_string(a.k) + ", block " + std::to_string(a.block) + ")");

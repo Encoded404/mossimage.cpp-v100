@@ -2,53 +2,63 @@
 
 Every number here was measured on the V100-PCIE-32GB (CUDA 12.9, sm_70) on 2026-12-03, one process per
 configuration, 3 reps, at m = 8484 (the DiT's 1024x1024 token count). The row INT8 baseline is the shipped per-row
-ConvRot path on the same shapes: 7.993 ms qkv, 2.731 ms o, 15.463 ms up_gate (SiTU), 6.431 ms down — 32.618 ms over
-the four sites, 61-66 TFLOP/s. The step column projects the project's measured 1880 ms V100 step with the GEMMs at
-84 % of it: `step = 1880 * (0.16 + 0.84 * ratio)`.
+ConvRot path on the same shapes: 7.86 ms qkv, 2.72 ms o, 15.34 ms up_gate (SiTU), 6.40 ms down — 32.3 ms over the
+four sites, 61-66 TFLOP/s. The step column projects the project's measured 1880 ms V100 step with the GEMMs at 84 %
+of it: `step = 1880 * (0.16 + 0.84 * ratio)`.
 
 Nothing below is defaulted. The legacy row INT8, the 125 grid and the pristine merge stay exactly as they are; a
 block file is produced only by an explicit `--block-*` option. The GEMM table is reproducible with
 `tools/bench-block-gemm.sh` (add `-d <container>` on a docker host; `-a` runs the pre-scale accuracy check first).
 
-## 1. GEMM, m = 8484
+## 1. GEMM, m = 8484, f16 block step
 
-Ratio to the row GEMM per site (lower is better), then the four-site sum and the projected step cost.
+Four-site sum over qkv/o/up_gate/down, ratio to the row GEMM, and the projected step. `post` is the exact per-block
+fold; `pre` is the fp16 pre-scale-B transform.
 
-| block | scale | fold | qkv | o | up_gate | down | sum ms | ratio | step ms | vs row |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| 32 | f16 | exact | 1.516 | 1.516 | 1.427 | 1.593 | 48.572 | 1.489 | 2652 | +41.1 % |
-| 32 | f16 | pre | 1.388 | 1.399 | 1.336 | 1.488 | 45.141 | 1.384 | 2486 | +32.3 % |
-| 32 | rel8 | exact | 1.571 | 1.586 | 1.472 | 1.687 | 50.502 | 1.548 | 2746 | +46.1 % |
-| 32 | rel8 | pre | 1.477 | 1.503 | 1.389 | 1.582 | 47.569 | 1.458 | 2604 | +38.5 % |
-| 64 | f16 | exact | 1.288 | 1.296 | 1.340 | 1.302 | 42.934 | 1.316 | 2379 | +26.6 % |
-| 64 | f16 | pre | 1.205 | 1.220 | 1.212 | 1.277 | 39.923 | 1.224 | 2234 | +18.8 % |
-| 64 | rel8 | exact | 1.335 | 1.315 | 1.388 | 1.352 | 44.430 | 1.362 | 2452 | +30.4 % |
-| 64 | rel8 | pre | 1.276 | 1.259 | 1.248 | 1.335 | 41.529 | 1.273 | 2311 | +22.9 % |
-| 128 | f16 | exact | 1.157 | 1.142 | 1.231 | 1.150 | 38.804 | 1.190 | 2179 | +15.9 % |
-| 128 | f16 | pre | 1.135 | 1.134 | 1.172 | 1.192 | 37.957 | 1.164 | 2138 | +13.7 % |
-| 128 | rel8 | exact | 1.173 | 1.160 | 1.261 | 1.213 | 39.839 | 1.221 | 2230 | +18.6 % |
-| 128 | rel8 | pre | 1.171 | 1.171 | 1.197 | 1.252 | 39.124 | 1.199 | 2195 | +16.8 % |
+| block | fold | sum ms | ratio | step ms | vs row |
+|---|---|---:|---:|---:|---:|
+| 32 | exact | 48.923 | 1.514 | 2692 | +43.2 % |
+| 32 | pre | 45.261 | 1.401 | 2513 | +33.7 % |
+| 64 | exact | 42.966 | 1.330 | 2401 | +27.7 % |
+| 64 | pre | 39.836 | 1.233 | 2248 | +19.6 % |
+| 128 | exact | 38.713 | 1.198 | 2193 | +16.6 % |
+| 128 | pre | 37.848 | 1.171 | 2150 | +14.4 % |
+| 256 | exact | 36.921 | 1.143 | 2105 | +12.0 % |
+| 256 | pre | 36.939 | 1.143 | 2106 | +12.0 % |
+| 512 | exact | 36.347 | 1.125 | 2077 | +10.5 % |
+| 512 | pre | 36.820 | 1.139 | 2100 | +11.7 % |
 
-The 128x128 tile is used at m >= 1024; below that the 64x128 tile is better (`0.96-1.58x` for B64 exact at m = 1..128)
-and the pre-scale loses there (its TransformB cost is not hidden by the short mainloop), so the wiring keeps the
-exact fold for m < 1024.
+Per-site ratios (qkv / o / up_gate / down) at m = 8484 for the two new sizes:
+
+| block | fold | qkv | o | up_gate | down |
+|---|---|---:|---:|---:|---:|
+| 256 | exact | 1.106 | 1.079 | 1.190 | 1.102 |
+| 256 | pre | 1.137 | 1.101 | 1.148 | 1.157 |
+| 512 | exact | 1.081 | 1.062 | 1.178 | 1.078 |
+| 512 | pre | 1.124 | 1.100 | 1.142 | 1.168 |
+
+The SiTU site is the outlier: the pre-scale wins there at every size (1.142 vs 1.178 at B512), while at B256/B512 the
+exact fold wins at qkv/o/down. The wiring follows that: pre for up_gate at m >= 1024 always, pre for the other sites
+only at B32-B128, exact fold at B256/B512 and below m = 1024. With that per-site split the projected four-site ratio
+is **1.123 (+10.2 %) at B256** and **1.108 (+9.1 %) at B512** (computed from the per-site rows above, not a separate
+whole-run measurement).
+
+rel8 is 1-3 points slower than f16 on the same block (B64 1.273 vs 1.233, B128 1.199 vs 1.171, B256 1.165 vs 1.143,
+B512 1.139 vs 1.125) and saves 1.5-0.4 % of bytes, so f16 remains the recommended scale.
 
 ## 2. Storage and base error
 
 Base error on a 256x3072 ConvRot matrix (sigma 0.05), packed bytes at k = 3072. The 36-module bf16 measurement gives
 the same 0.545 / 0.599 % for B32 / B64 rel8.
 
-| block | scale | B/elem | vs row | base error |
-|---|---|---:|---:|---:|
-| row | legacy | 1.001 | — | 0.875 % |
-| 32 | f16 | 1.0625 | +6.1 % | 0.5345 % |
-| 32 | rel8 | 1.0319 | +3.1 % | 0.5459 % |
-| 64 | f16 | 1.0312 | +3.0 % | 0.5934 % |
-| 64 | rel8 | 1.0163 | +1.5 % | 0.6003 % |
-| 128 | f16 | 1.0156 | +1.4 % | 0.6461 % |
-| 128 | rel8 | 1.0085 | +0.7 % | 0.6506 % |
-
-f16 is the better scale: 3-5 % faster GEMM, 0.005-0.011 pp better base error, for 0.7-3.0 % more bytes.
+| block | f16 B/elem | vs row | f16 err | rel8 B/elem | rel8 err |
+|---|---:|---:|---:|---:|---:|
+| row | 1.001 | — | 0.875 % | — | — |
+| 32 | 1.0625 | +6.1 % | 0.5345 % | 1.0319 | 0.5459 % |
+| 64 | 1.0312 | +3.0 % | 0.5934 % | 1.0163 | 0.6003 % |
+| 128 | 1.0156 | +1.4 % | 0.6461 % | 1.0085 | 0.6506 % |
+| 256 | 1.0078 | +0.6 % | 0.6945 % | 1.0046 | 0.6971 % |
+| 512 | 1.0039 | +0.3 % | 0.7393 % | 1.0026 | 0.7410 % |
 
 ## 3. Merge
 
@@ -77,19 +87,20 @@ policies, not absolute quality.)
 
 ## 4. What the data recommends
 
-- **Scale: f16, not rel8** — faster and slightly more accurate for 0.7-3 % more bytes.
-- **Block 128 f16 + pre-scale** is the best speed/size point: 0.646 % base, 1.016 B/elem (+1.4 % VRAM), +13.7 % step.
-- **Block 64 f16 + pre-scale** is the previous favourite with a faster scale: 0.593 % base (the 0.6 % target),
-  1.031 B/elem (+3.0 %), +18.8 % step.
-- **Block 32 f16 + pre-scale** if 0.535 % base matters more than the +32.3 % step and +6.1 % VRAM.
-- **Exactness option**: drop the pre-scale (`b_prescale = 0`) for the exact per-block fold; that costs 8-9 pp of step
-  at B32/B64 and 2.2 pp at B128, and the pre-scale's own error is below the bf16 store quantum.
+- **Scale: f16, not rel8** — faster and slightly more accurate for 0.3-3 % more bytes.
+- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), +19.6 % step (the previous favourite).
+- **Balanced: B128 f16 pre** — 0.646 %, 1.016 B/elem (+1.4 %), +14.4 % step.
+- **Speed-first: B512 f16 exact with pre on the SiTU site** — 0.739 %, 1.004 B/elem (+0.3 %), +9.1 % step; B256 is
+  +10.2 % at 0.695 % and 1.008 B/elem. The block error is still below the row INT8's 0.875 %.
+- **Exactness option**: set `b_prescale = 0` for everything; that costs 8-10 pp of step at B32/B64 and 2-3 pp at
+  B128, and the pre-scale's own error is below the bf16 store quantum.
 
 Proposed defaults, **not applied** (everything remains opt-in today):
 
-1. `moss-infer quantize`: `--block-size 64 --block-scale f16 --block-range 127` (or `128` for the speed/size point).
+1. `moss-infer quantize`: `--block-size 64 --block-scale f16 --block-range 127` (or `128` / `512` for the other
+   points above).
 2. Block base merge: `total-dither` on the file's grid (alpha 0.99-1.0; ~2.4x the requantizing merge).
-3. Pre-scale: on at m >= 1024, exact below (the current wiring).
+3. Pre-scale: SiTU at m >= 1024 for every block, the other sites at m >= 1024 and B <= 128; exact otherwise.
 4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither.
 
 ## 5. Caveats
@@ -97,6 +108,7 @@ Proposed defaults, **not applied** (everything remains opt-in today):
 - The block model's own end-to-end step was not run: the block converter needs bf16 weights and the remote has only
   the INT8 DiT. The step column is the measured-GEMM projection on the known 1880 ms baseline.
 - The block base's merge timings are bounded by the legacy measurements, not directly benched; its quality is from
-  `quant::merge_block` and the policy test.
+  `quant::merge_block` and the policy test. The device merge parity is tested at B64 (the kernel's block step is a
+  plain `col / block`, exercised at B512 by the exact GEMM parity but not by the merge parity).
 - The earlier full-block analysis's 1.09 % total-dither remerge error is unchanged; re-measuring it needs a block file
   converted from the bf16 DiT.

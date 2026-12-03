@@ -41,7 +41,7 @@ const char* block_scale_name(BlockScale s);            // "f16", "rel8", "rel4",
 std::optional<BlockScale> parse_block_scale(std::string_view);
 
 struct BlockSpec {
-  int block = 64;              // 32, 64 or 128
+  int block = 64;              // 32, 64, 128, 256 or 512
   BlockScale scale = BlockScale::kF16;
   int value_bits = 8;          // 8, 6, 5 or 4
   int residual_bits = 0;       // 0, 2 or 4

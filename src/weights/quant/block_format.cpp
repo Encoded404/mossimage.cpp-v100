@@ -494,8 +494,8 @@ std::optional<BlockScale> parse_block_scale(std::string_view text) {
 }
 
 bool valid_block_spec(const BlockSpec& s, std::string* why) {
-  if (s.block != 32 && s.block != 64 && s.block != 128) {
-    return set_why(why, "block must be 32, 64 or 128 (got " + std::to_string(s.block) + ")");
+  if (s.block != 32 && s.block != 64 && s.block != 128 && s.block != 256 && s.block != 512) {
+    return set_why(why, "block must be 32, 64, 128, 256 or 512 (got " + std::to_string(s.block) + ")");
   }
   if (!valid_scale_enum(s.scale)) {
     return set_why(why, "scale is not one of f16, rel8, rel4, row (got " +
