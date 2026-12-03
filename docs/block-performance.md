@@ -103,12 +103,27 @@ Proposed defaults, **not applied** (everything remains opt-in today):
 3. Pre-scale: SiTU at m >= 1024 for every block, the other sites at m >= 1024 and B <= 128; exact otherwise.
 4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither.
 
-## 5. Caveats
+## 5. End-to-end on the real DiT (1024x1024, 20 steps)
 
-- The block model's own end-to-end step was not run: the block converter needs bf16 weights and the remote has only
-  the INT8 DiT. The step column is the measured-GEMM projection on the known 1880 ms baseline.
+The bf16 SFT DiT (9.5 GB, OpenMOSS-Team/MOSS-Image-SFT) was downloaded and converted on the V100, then run through
+the full pipeline with one bundle/TE/VAE, the same prompt, seed and 20 steps (tier high, op_by_op blocks):
+
+| DiT | mean step s | vs int8 | base error | file | device peak |
+|---|---:|---:|---:|---:|---:|
+| INT8 per-row (`int8_convrot`) | 2.021 | — | 0.875 % | 5.10 GB | 7.33 GiB |
+| block B512 f16 | 2.148 | +6.3 % | 0.739 % | 5.43 GB | 7.35 GiB |
+| block B64 f16 | 2.368 | +17.2 % | 0.593 % | 5.56 GB | 7.47 GiB |
+
+The harness projection holds end to end: the four-site ratios 1.108 (B512) and 1.233 (B64) times the step's GEMM
+share (~0.67 with the faster banded row GEMMs) predict +7.2 % / +15.6 %; the measured +6.3 % / +17.2 % brackets it
+within ~1.5 points. The attention, rotate/quantize and norm kernels are unchanged by the block path, so the whole
+difference is the weight GEMMs. The block base is strictly more accurate than the INT8 row at both sizes.
+
+## 6. Caveats
 - The block base's merge timings are bounded by the legacy measurements, not directly benched; its quality is from
   `quant::merge_block` and the policy test. The device merge parity is tested at B64 (the kernel's block step is a
   plain `col / block`, exercised at B512 by the exact GEMM parity but not by the merge parity).
+- The end-to-end table is one 20-step run per model on one machine (clocks vary a few percent); the block files live
+  under `~/moss/models/MOSS-Image/block/` on the V100 and are reproducible with the quantize commands above.
 - The earlier full-block analysis's 1.09 % total-dither remerge error is unchanged; re-measuring it needs a block file
   converted from the bf16 DiT.
