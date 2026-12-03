@@ -408,7 +408,9 @@ template <class Mma, typename Tile>
 struct BlockStorage {
   union Data {
     typename Mma::SharedStorage mainloop;
-    float result[Tile::Threadblock::kM * Tile::Threadblock::kN];
+    // Half the tile at a time: the epilogue runs in two row phases, so the buffer is kM/2 x kN and the kernel fits in
+    // 48 KB of shared memory -- the prerequisite for a second CTA on an SM (the register budget is the other one).
+    float result[Tile::Threadblock::kM / 2 * Tile::Threadblock::kN];
   } data;
   float block_scale[2][Tile::Threadblock::kN];
   float row_scale[Tile::Threadblock::kN];
@@ -633,6 +635,34 @@ __device__ __forceinline__ void run_block_epilogue(const float* buffer, const fl
   }
 }
 
+// The epilogue in two row phases: half the warps write their 32-row fragment to the kM/2 x kN buffer, the whole CTA
+// runs the epilogue over those rows, then the other half writes and runs. Same accumulator, same fp32 dequant, so the
+// result is bit-identical to the full-tile epilogue; the buffer halves, which is what lets two CTAs fit.
+template <Epilogue E, typename Tile, bool kExact, class K>
+__device__ __forceinline__ void store_half_and_epilogue(typename K::SharedStorage& storage,
+                                                        const typename K::Mma::FragmentC& accum,
+                                                        quant::Int8Operands p, const __nv_bfloat16* bias,
+                                                        const __nv_bfloat16* gate, __nv_bfloat16* out, std::int64_t ldo,
+                                                        qd::SituFactorTables tables, int m0, int n0, int tid, int warp,
+                                                        int lane, int kThreads) {
+  constexpr int BM = Tile::Threadblock::kM, BN = Tile::Threadblock::kN;
+  constexpr int kHalfM = BM / 2;
+  constexpr int kMmaM = BM / Tile::Warp::kM;
+  const int warp_row = warp % kMmaM;
+  CUTLASS_PRAGMA_UNROLL
+  for (int half = 0; half < 2; ++half) {
+    if (warp_row / (kHalfM / Tile::Warp::kM) == half) {
+      typename K::IteratorC c({storage.data.result, qd::RowMajor(BN)}, lane);
+      c.add_tile_offset({warp_row % (kHalfM / Tile::Warp::kM), warp / kMmaM});
+      c.store(accum);
+    }
+    __syncthreads();
+    run_block_epilogue<E, kHalfM, BN, kExact>(storage.data.result, storage.row_scale, p, bias, gate, out, ldo, tables,
+                                              m0 + half * kHalfM, n0, tid, kThreads);
+    __syncthreads();
+  }
+}
+
 // The block-scaled kernel: one prologue for the whole K, then one gemm_iters per scale block, the exact per-block
 // partial folded with one FMA per element, and the shipped epilogue. The block factor loads double-buffer into
 // shared memory, so the mainloop's own stage barrier publishes them and no per-block __syncthreads is added.
@@ -688,13 +718,9 @@ __global__ void int8_block_kernel(quant::Int8Operands p,
   }
   // Every shared-memory access of the mainloop is behind its last barrier by the time the loop returns; the result
   // buffer can therefore take the union's storage, and the row scale loads alongside it.
-  typename K::IteratorC c({storage.data.result, qd::RowMajor(BN)}, lane);
-  c.add_tile_offset({warp % (BM / Tile::Warp::kM), warp / (BM / Tile::Warp::kM)});
-  c.store(accum);
   load_row_scale<E>(p, storage.row_scale, n0, tid);
-  __syncthreads();
-  run_block_epilogue<E, BM, BN, kExact>(storage.data.result, storage.row_scale, p, bias, gate, out, ldo, tables, m0,
-                                        n0, tid, kThreads);
+  store_half_and_epilogue<E, Tile, kExact, K>(storage, accum, p, bias, gate, out, ldo, tables, m0, n0, tid, warp,
+                                              lane, kThreads);
 }
 
 // This thread's first B-tile column, from the global B iterator's thread map (the map's warps tile the strided/N
@@ -799,13 +825,9 @@ __global__ void int8_block_prescale_kernel(quant::Int8Operands p,
   zero.clear();
   mma((int(p.k) + Tile::Threadblock::kK - 1) / Tile::Threadblock::kK, accum, a, b, zero);
   __syncthreads();
-  typename K::IteratorC c({storage.data.result, qd::RowMajor(BN)}, lane);
-  c.add_tile_offset({warp % (BM / Tile::Warp::kM), warp / (BM / Tile::Warp::kM)});
-  c.store(accum);
   load_row_scale<E>(p, storage.row_scale, n0, tid);
-  __syncthreads();
-  run_block_epilogue<E, BM, BN, kExact>(storage.data.result, storage.row_scale, p, bias, gate, out, ldo, tables, m0,
-                                        n0, tid, kThreads);
+  store_half_and_epilogue<E, Tile, kExact, K>(storage, accum, p, bias, gate, out, ldo, tables, m0, n0, tid, warp,
+                                              lane, kThreads);
 }
 
 // The shipped kernel: 8 warps (or 4, for the 64-row tile), fp32 partial sums in the union's result buffer.

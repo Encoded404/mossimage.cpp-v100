@@ -12,18 +12,25 @@ block file is produced only by an explicit `--block-*` option. The GEMM table is
 
 ## 1. GEMM, m = 8484, f16 block step
 
-Four-site sum over qkv/o/up_gate/down at the block path's default band (the L2 model's band 8), ratio to the row
-GEMM at the same band (31.45 ms over the four). `exact` is the per-block fold, `pre` the fp16 pre-scale-B.
+Four-site sum over qkv/o/up_gate/down at the block path's default band (the L2 model's band 8), the exact per-block
+fold and the fp16 pre-scale-B. Ratios are against the row GEMM as the bench runs it (the row's shipped band rule,
+32.70 ms over the four); the same-band-8 row is 31.45 ms, so the block's overhead against the *best* row is ~4 %
+higher than the ratio column.
 
 | block | exact ms | exact ratio | pre ms | pre ratio |
 |---|---:|---:|---:|---:|
-| 32 | 47.472 | 1.510 | 44.510 | 1.416 |
-| 64 | 40.713 | 1.295 | 38.844 | 1.235 |
-| 128 | 36.271 | 1.154 | 36.870 | 1.173 |
-| 256 | 34.583 | 1.100 | 36.159 | 1.150 |
-| 512 | 33.891 | 1.078 | 35.636 | 1.133 |
+| 32 | 49.386 | 1.510 | 43.762 | 1.338 |
+| 64 | 39.234 | 1.200 | 38.267 | 1.170 |
+| 128 | 35.306 | 1.080 | 35.862 | 1.097 |
+| 256 | 33.603 | 1.028 | 35.027 | 1.071 |
+| 512 | 32.865 | 1.005 | 34.677 | 1.060 |
 
-The band is the block path's biggest single lever after the width. The shipped `default_band` (band 1 when the N-tile
+The epilogue runs in two row phases over a **half-tile buffer (32 KB instead of 64 KB)**: the same accumulator and
+the same fp32 dequant, so the result is bit-identical (the parity test), and the smaller shared-memory footprint
+leaves more L1. That is worth 4-7 % on the exact fold and 1-6 % on the pre-scale across every width (B512 exact
+33.89 -> 32.87 ms, B128 36.27 -> 35.31, B64 exact 40.71 -> 39.23).
+
+The band is the block path's other big lever after the width. The shipped `default_band` (band 1 when the N-tile
 count reaches the SM count, i.e. up_gate) was measured on the *row* kernel; on the block path band 8 is faster
 everywhere, and the up_gate outlier disappears: at B512 up_gate 1.178 -> 1.080 and the four sites 1.118 -> 1.078.
 The row path keeps its own rule, but its band-8 up_gate also measured 15.34 -> 14.27 ms here (a separate 3.3 %
@@ -140,11 +147,12 @@ CTA of eight warps per SM leaves 55.5 % of cycles with nothing to issue. Two ope
 - **Shared-store bank conflicts**: 2.2-way over 30.27 M store requests (ncu's local speedup estimate 10.6 %). The
   stores are the mainloop's int8->half A/B staging and the epilogue's float tile; the same staging exists on the row
   path, so a swizzle/store-width fix pays on both.
-- **Occupancy**: 2 CTAs/SM needs <= 128 registers and <= 48 KB shared memory. The 67 KB is dominated by the 64 KB
-  float epilogue tile; a half-tile epilogue would reach ~35 KB, but 161 registers still block the second CTA, and the
-  64x128 tile (which does fit 2 CTAs) is 5-15 % slower on weight traffic. A 2-CTA design therefore needs a 32x32
-  warp accumulator (half the 64-float accumulator) as well as the smaller epilogue -- the next structural experiment.
-  The 16-warp wide variant and the L2-prefetch knob are not built for the block path.
+- **Occupancy**: the half-tile epilogue brings the shared memory to 33.5 KB, so the *shared-memory* limit no longer
+  blocks a second CTA -- but 161 registers do. Forcing the 2-CTA budget with `__launch_bounds__(256, 2)` made the
+  compiler spill and the pre-scale **regressed** (B64 1.170 -> 1.365), so that path is closed: the L1 win from the
+  smaller buffer is worth more than the second CTA. A 2-CTA design would need a 32x32 warp accumulator (half the
+  64-float accumulator) as well, which is a new kernel, not a parameter. The 16-warp wide variant and the
+  L2-prefetch knob are not built for the block path.
 
 `nsys` on one B64 step (1024^2) gives the flow split: the four block GEMMs are **1.61 s of the 2.34 s denoise
 (69 %)** -- up_gate 42 x 16.6 ms, qkv 42 x 10.3 ms, o+down 84 x 5.7 ms -- the attention is 0.63 s (27 %), the
