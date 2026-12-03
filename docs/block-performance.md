@@ -102,25 +102,29 @@ the full pipeline with one bundle/TE/VAE, the same prompt, seed and 20 steps (ti
 
 | DiT | mean step s | vs int8 | base error | file | device peak |
 |---|---:|---:|---:|---:|---:|
-| INT8 per-row (`int8_convrot`, shipped band) | 2.023 | — | 0.875 % | 5.10 GB | 7.33 GiB |
-| block B512 f16 exact | 2.062 | +1.9 % | 0.739 % | 5.43 GB | 7.35 GiB |
-| block B128 f16 exact | 2.233 | +10.4 % | 0.646 % | 5.48 GB | — |
-| block B64 f16 pre | 2.341 | +15.7 % | 0.593 % | 5.56 GB | 7.47 GiB |
+| INT8 per-row (`int8_convrot`, shipped band) | 2.019 | — | 0.875 % | 5.10 GB | 7.33 GiB |
+| block B512 f16 exact | 2.061 | +2.1 % | 0.739 % | 5.43 GB | 7.35 GiB |
+| block B128 f16 exact | 2.142 | +6.1 % | 0.646 % | 5.48 GB | — |
+| block B64 f16 pre | 2.339 | +15.8 % | 0.593 % | 5.56 GB | 7.47 GiB |
 
-The block path's step is the row step plus the four-site GEMM share (~0.58 with the faster banded row GEMMs) times
-the ratio: 1.078 -> +4.5 %, 1.154 -> +9.0 %, 1.235 -> +13.8 %. The measured numbers are ~2-3 points lower only because
-the INT8 baseline still runs the row's band-1 up_gate default; against the row at the same band they match. The
-attention, rotate/quantize and norm kernels are unchanged by the block path, so the whole difference is the weight
-GEMMs. The runs drift ~5-10 % with heat (a late INT8 run measured 2.249 s), which is why the short bench is the
-reliable A/B and the table above is the first, cool run per model.
+These are medians of three interleaved rounds (alternating model order, 10 steps per run, a 20 s idle between
+runs), with the temperature, SM clock and power logged around every run: each started at 66-67 C with the SM at
+135 MHz idle and ran at 1380 MHz / 62 W, 73 C at the end, and the three round means repeated to +/-0.3 %. The
+earlier single-pass 2.233 s for B128 was a hot-run artifact; cooled it is 2.142 s. The step difference is the
+four-site GEMM difference (attention, rotate/quantize and norm kernels are unchanged by the block path), so the
+block base is strictly more accurate than the INT8 row at every size for +2.1 % / +6.1 % / +15.8 % step.
+
+The INT8 row still runs the shipped band rule (band 1 for up_gate); at the block path's band 8 its four sites
+measured 32.56 -> 31.45 ms (3.4 %), so the shipped INT8 step can also gain ~2 % without touching the format -- a
+separate change to weigh against the row path's documented threshold.
 
 ## 6. Caveats
 - The block base's merge timings are bounded by the legacy measurements, not directly benched; its quality is from
   `quant::merge_block` and the policy test. The device merge parity is tested at B64 (the kernel's block step is a
   plain `col / block`, exercised at B512 by the exact GEMM parity but not by the merge parity).
-- The end-to-end table is one 20-step run per model on one machine, and the V100 drifts ~5-10 % between runs once
-  warm (a late INT8 run measured 2.249 s against 2.023 cool), so treat the absolute seconds as ±0.1 s and the bench
-  ratios as the comparison. The block files live under `~/moss/models/MOSS-Image/block/` on the V100 and are
-  reproducible with the quantize commands above.
+- The end-to-end table is interleaved and cooled (3 rounds, alternating order, 20 s idle, temp/SM-clock logged), so
+  the medians are comparable within the run; across sessions the GPU clock state can still shift a few percent. The
+  block files live under `~/moss/models/MOSS-Image/block/` on the V100 and are reproducible with the quantize
+  commands above.
 - The earlier full-block analysis's 1.09 % total-dither remerge error is unchanged; re-measuring it needs a block file
   converted from the bf16 DiT.
