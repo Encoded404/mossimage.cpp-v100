@@ -972,9 +972,10 @@ void launch_block(const quant::Int8Operands& p, const __nv_bfloat16* bias, const
   const int n_tiles = static_cast<int>((p.n + kBandN - 1) / kBandN);
   const qd::Problem problem{int(p.m), int(p.n), int(p.k), p.ldx};
   int band_tiles = 1;
-  if (k.band == Knobs::Band::kWave) {
-    band_tiles = default_band(n_tiles, qd::sm_count(), qd::int8_band(problem, kBandN));
-  } else if (k.band == Knobs::Band::kAuto) {
+  // The block path takes the model band everywhere, including up_gate: the row path's `n_tiles >= SM count -> 1`
+  // exception was measured for the row kernel, and the block kernel's slower per-tile rate makes the band's weight
+  // reuse pay even there (B512 at m=8484: four sites 1.118 -> 1.078; up_gate alone 1.178 -> 1.080).
+  if (k.band == Knobs::Band::kWave || k.band == Knobs::Band::kAuto) {
     band_tiles = qd::int8_band(problem, kBandN);
   } else if (k.band == Knobs::Band::kFixed) {
     band_tiles = k.band_tiles;

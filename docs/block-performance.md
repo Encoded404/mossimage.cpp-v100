@@ -12,39 +12,30 @@ block file is produced only by an explicit `--block-*` option. The GEMM table is
 
 ## 1. GEMM, m = 8484, f16 block step
 
-Four-site sum over qkv/o/up_gate/down, ratio to the row GEMM, and the projected step. `post` is the exact per-block
-fold; `pre` is the fp16 pre-scale-B transform.
+Four-site sum over qkv/o/up_gate/down at the block path's default band (the L2 model's band 8), ratio to the row
+GEMM at the same band (31.45 ms over the four). `exact` is the per-block fold, `pre` the fp16 pre-scale-B.
 
-| block | fold | sum ms | ratio | step ms | vs row |
-|---|---|---:|---:|---:|---:|
-| 32 | exact | 48.923 | 1.514 | 2692 | +43.2 % |
-| 32 | pre | 45.261 | 1.401 | 2513 | +33.7 % |
-| 64 | exact | 42.966 | 1.330 | 2401 | +27.7 % |
-| 64 | pre | 39.836 | 1.233 | 2248 | +19.6 % |
-| 128 | exact | 38.713 | 1.198 | 2193 | +16.6 % |
-| 128 | pre | 37.848 | 1.171 | 2150 | +14.4 % |
-| 256 | exact | 36.921 | 1.143 | 2105 | +12.0 % |
-| 256 | pre | 36.939 | 1.143 | 2106 | +12.0 % |
-| 512 | exact | 36.347 | 1.125 | 2077 | +10.5 % |
-| 512 | pre | 36.820 | 1.139 | 2100 | +11.7 % |
+| block | exact ms | exact ratio | pre ms | pre ratio |
+|---|---:|---:|---:|---:|
+| 32 | 47.472 | 1.510 | 44.510 | 1.416 |
+| 64 | 40.713 | 1.295 | 38.844 | 1.235 |
+| 128 | 36.271 | 1.154 | 36.870 | 1.173 |
+| 256 | 34.583 | 1.100 | 36.159 | 1.150 |
+| 512 | 33.891 | 1.078 | 35.636 | 1.133 |
 
-Per-site ratios (qkv / o / up_gate / down) at m = 8484 for the two new sizes:
+The band is the block path's biggest single lever after the width. The shipped `default_band` (band 1 when the N-tile
+count reaches the SM count, i.e. up_gate) was measured on the *row* kernel; on the block path band 8 is faster
+everywhere, and the up_gate outlier disappears: at B512 up_gate 1.178 -> 1.080 and the four sites 1.118 -> 1.078.
+The row path keeps its own rule, but its band-8 up_gate also measured 15.34 -> 14.27 ms here (a separate 3.3 %
+four-site win worth taking). The 64x128 small tile is 5-15 % slower at B64/B128 as well (the 2-CTA fold overlap does
+not pay for the doubled weight traffic), so the tile rule stays.
 
-| block | fold | qkv | o | up_gate | down |
-|---|---|---:|---:|---:|---:|
-| 256 | exact | 1.106 | 1.079 | 1.190 | 1.102 |
-| 256 | pre | 1.137 | 1.101 | 1.148 | 1.157 |
-| 512 | exact | 1.081 | 1.062 | 1.178 | 1.078 |
-| 512 | pre | 1.124 | 1.100 | 1.142 | 1.168 |
+With band 8 the exact fold wins from B128 up; the pre-scale pays only at B32/B64. The DiT therefore selects pre for
+B32/B64 at m >= 1024 and the exact fold for B128+ and below m = 1024.
 
-The SiTU site is the outlier: the pre-scale wins there at every size (1.142 vs 1.178 at B512), while at B256/B512 the
-exact fold wins at qkv/o/down. The wiring follows that: pre for up_gate at m >= 1024 always, pre for the other sites
-only at B32-B128, exact fold at B256/B512 and below m = 1024. With that per-site split the projected four-site ratio
-is **1.123 (+10.2 %) at B256** and **1.108 (+9.1 %) at B512** (computed from the per-site rows above, not a separate
-whole-run measurement).
-
-rel8 is 1-3 points slower than f16 on the same block (B64 1.273 vs 1.233, B128 1.199 vs 1.171, B256 1.165 vs 1.143,
-B512 1.139 vs 1.125) and saves 1.5-0.4 % of bytes, so f16 remains the recommended scale.
+rel8 is 1-3 points slower than f16 on the same block (measured under the earlier band: B64 1.273 vs 1.233, B128
+1.199 vs 1.171, B256 1.165 vs 1.143, B512 1.139 vs 1.125) and saves 1.5-0.4 % of bytes, so f16 remains the
+recommended scale.
 
 ## 2. Storage and base error
 
@@ -88,19 +79,20 @@ policies, not absolute quality.)
 ## 4. What the data recommends
 
 - **Scale: f16, not rel8** — faster and slightly more accurate for 0.3-3 % more bytes.
-- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), +19.6 % step (the previous favourite).
-- **Balanced: B128 f16 pre** — 0.646 %, 1.016 B/elem (+1.4 %), +14.4 % step.
-- **Speed-first: B512 f16 exact with pre on the SiTU site** — 0.739 %, 1.004 B/elem (+0.3 %), +9.1 % step; B256 is
-  +10.2 % at 0.695 % and 1.008 B/elem. The block error is still below the row INT8's 0.875 %.
-- **Exactness option**: set `b_prescale = 0` for everything; that costs 8-10 pp of step at B32/B64 and 2-3 pp at
-  B128, and the pre-scale's own error is below the bf16 store quantum.
+- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.235, +15.7 % end-to-end
+  as shipped (+13.8 % against the row at the same band).
+- **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.154, +10.4 % end-to-end (+9.0 % fair).
+- **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.078, +1.9 % end-to-end (+4.5 % fair); B256 is
+  1.100 at 0.695 %. The block error is below the row INT8's 0.875 % at every size.
+- **Exactness option**: set `b_prescale = 0` for everything; that costs ~3-4 points at B64 and 1-2 at B128, and the
+  pre-scale's own error is below the bf16 store quantum.
 
 Proposed defaults, **not applied** (everything remains opt-in today):
 
 1. `moss-infer quantize`: `--block-size 64 --block-scale f16 --block-range 127` (or `128` / `512` for the other
    points above).
 2. Block base merge: `total-dither` on the file's grid (alpha 0.99-1.0; ~2.4x the requantizing merge).
-3. Pre-scale: SiTU at m >= 1024 for every block, the other sites at m >= 1024 and B <= 128; exact otherwise.
+3. Pre-scale: blocks 32/64 at m >= 1024; the exact fold otherwise.
 4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither.
 
 ## 5. End-to-end on the real DiT (1024x1024, 20 steps)
@@ -110,20 +102,25 @@ the full pipeline with one bundle/TE/VAE, the same prompt, seed and 20 steps (ti
 
 | DiT | mean step s | vs int8 | base error | file | device peak |
 |---|---:|---:|---:|---:|---:|
-| INT8 per-row (`int8_convrot`) | 2.021 | — | 0.875 % | 5.10 GB | 7.33 GiB |
-| block B512 f16 | 2.148 | +6.3 % | 0.739 % | 5.43 GB | 7.35 GiB |
-| block B64 f16 | 2.368 | +17.2 % | 0.593 % | 5.56 GB | 7.47 GiB |
+| INT8 per-row (`int8_convrot`, shipped band) | 2.023 | — | 0.875 % | 5.10 GB | 7.33 GiB |
+| block B512 f16 exact | 2.062 | +1.9 % | 0.739 % | 5.43 GB | 7.35 GiB |
+| block B128 f16 exact | 2.233 | +10.4 % | 0.646 % | 5.48 GB | — |
+| block B64 f16 pre | 2.341 | +15.7 % | 0.593 % | 5.56 GB | 7.47 GiB |
 
-The harness projection holds end to end: the four-site ratios 1.108 (B512) and 1.233 (B64) times the step's GEMM
-share (~0.67 with the faster banded row GEMMs) predict +7.2 % / +15.6 %; the measured +6.3 % / +17.2 % brackets it
-within ~1.5 points. The attention, rotate/quantize and norm kernels are unchanged by the block path, so the whole
-difference is the weight GEMMs. The block base is strictly more accurate than the INT8 row at both sizes.
+The block path's step is the row step plus the four-site GEMM share (~0.58 with the faster banded row GEMMs) times
+the ratio: 1.078 -> +4.5 %, 1.154 -> +9.0 %, 1.235 -> +13.8 %. The measured numbers are ~2-3 points lower only because
+the INT8 baseline still runs the row's band-1 up_gate default; against the row at the same band they match. The
+attention, rotate/quantize and norm kernels are unchanged by the block path, so the whole difference is the weight
+GEMMs. The runs drift ~5-10 % with heat (a late INT8 run measured 2.249 s), which is why the short bench is the
+reliable A/B and the table above is the first, cool run per model.
 
 ## 6. Caveats
 - The block base's merge timings are bounded by the legacy measurements, not directly benched; its quality is from
   `quant::merge_block` and the policy test. The device merge parity is tested at B64 (the kernel's block step is a
   plain `col / block`, exercised at B512 by the exact GEMM parity but not by the merge parity).
-- The end-to-end table is one 20-step run per model on one machine (clocks vary a few percent); the block files live
-  under `~/moss/models/MOSS-Image/block/` on the V100 and are reproducible with the quantize commands above.
+- The end-to-end table is one 20-step run per model on one machine, and the V100 drifts ~5-10 % between runs once
+  warm (a late INT8 run measured 2.249 s against 2.023 cool), so treat the absolute seconds as ±0.1 s and the bench
+  ratios as the comparison. The block files live under `~/moss/models/MOSS-Image/block/` on the V100 and are
+  reproducible with the quantize commands above.
 - The earlier full-block analysis's 1.09 % total-dither remerge error is unchanged; re-measuring it needs a block file
   converted from the bf16 DiT.

@@ -153,10 +153,10 @@ kernels::quant::Int8Operands block_operands(const BlockLinear& w, const std::int
     op.frac_parts = w.parts;
     op.frac_rows = w.parts > 1 ? w.rows : 0;
   }
-  // The pre-scale wins on the 128x128 tile (m >= 1024) up to B128: its TransformB cost is hidden by the long
-  // mainloop and it removes the per-block fold. At B256/B512 the fold is already cheap (1.14/1.13x the row GEMM) and
-  // the transform no longer pays for itself, so those keep the exact policy. The 64x128 small-m tile is exact too.
-  op.b_prescale = (w.spec.block <= 128 && m >= 1024) ? 1 : 0;
+  // The pre-scale wins on the 128x128 tile at B32/B64: its TransformB cost is hidden by the long mainloop and it
+  // removes the per-block fold. At B128 and up the exact fold is already cheap (with the banded order) and the
+  // transform does not pay, so those keep the exact policy. The 64x128 small-m tile is exact too.
+  op.b_prescale = (w.spec.block <= 64 && m >= 1024) ? 1 : 0;
   return op;
 }
 
@@ -605,11 +605,7 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), xq_y, kD, scale,
                                           m, static_cast<int>(kD), stream);
-    // The SiTU epilogue's factor stage is the one site where the pre-scale also wins at B256/B512 (the other sites
-    // keep the exact fold there; block_operands already selects it).
-    kernels::quant::Int8Operands op = block_operands(w.up_gate_blk, xq_y, kD, scale, m);
-    op.b_prescale = m >= 1024 ? 1 : 0;
-    kq::int8_gemm_situ_glu(op, bf_mut(ffn), kF, stream);
+    kq::int8_gemm_situ_glu(block_operands(w.up_gate_blk, xq_y, kD, scale, m), bf_mut(ffn), kF, stream);
   } else {
     kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);
     if (s_up != nullptr) {
