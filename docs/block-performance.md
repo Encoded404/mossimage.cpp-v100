@@ -27,8 +27,10 @@ higher than the ratio column.
 
 The epilogue runs in two row phases over a **half-tile buffer (32 KB instead of 64 KB)**: the same accumulator and
 the same fp32 dequant, so the result is bit-identical (the parity test), and the smaller shared-memory footprint
-leaves more L1. That is worth 4-7 % on the exact fold and 1-6 % on the pre-scale across every width (B512 exact
-33.89 -> 32.87 ms, B128 36.27 -> 35.31, B64 exact 40.71 -> 39.23).
+leaves more L1. The in-session A/B on the B512 exact (nsys, 42+84+42 kernels) is 1.333 -> 1.281 s, -3.9 %, and the
+step 2.069 -> 2.029 s (-1.9 %). Across the widths: the exact fold gains ~3-4 % from B64 up (B512 33.89 -> 32.87 ms,
+B128 36.27 -> 35.31, B64 40.71 -> 39.23), the pre-scale 1-3 %, and the B32 exact loses ~4 % (the extra phase
+barriers at 96 blocks; its pre-scale still wins and is what the DiT selects).
 
 The band is the block path's other big lever after the width. The shipped `default_band` (band 1 when the N-tile
 count reaches the SM count, i.e. up_gate) was measured on the *row* kernel; on the block path band 8 is faster
@@ -86,11 +88,10 @@ policies, not absolute quality.)
 ## 4. What the data recommends
 
 - **Scale: f16, not rel8** — faster and slightly more accurate for 0.3-3 % more bytes.
-- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.235, +15.7 % end-to-end
-  as shipped (+13.8 % against the row at the same band).
-- **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.154, +10.4 % end-to-end (+9.0 % fair).
-- **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.078, +1.9 % end-to-end (+4.5 % fair); B256 is
-  1.100 at 0.695 %. The block error is below the row INT8's 0.875 % at every size.
+- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.170, +15.1 % end-to-end.
+- **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.080, +4.4 % end-to-end.
+- **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.005, +0.5 % end-to-end -- effectively free
+  against the shipped INT8; B256 is 1.028 at 0.695 %. The block error is below the row INT8's 0.875 % at every size.
 - **Exactness option**: set `b_prescale = 0` for everything; that costs ~3-4 points at B64 and 1-2 at B128, and the
   pre-scale's own error is below the bf16 store quantum.
 
@@ -110,16 +111,17 @@ the full pipeline with one bundle/TE/VAE, the same prompt, seed and 20 steps (ti
 | DiT | mean step s | vs int8 | base error | file | device peak |
 |---|---:|---:|---:|---:|---:|
 | INT8 per-row (`int8_convrot`, shipped band) | 2.019 | — | 0.875 % | 5.10 GB | 7.33 GiB |
-| block B512 f16 exact | 2.061 | +2.1 % | 0.739 % | 5.43 GB | 7.35 GiB |
-| block B128 f16 exact | 2.142 | +6.1 % | 0.646 % | 5.48 GB | — |
-| block B64 f16 pre | 2.339 | +15.8 % | 0.593 % | 5.56 GB | 7.47 GiB |
+| block B512 f16 exact | 2.029 | +0.5 % | 0.739 % | 5.43 GB | 7.35 GiB |
+| block B128 f16 exact | 2.107 | +4.4 % | 0.646 % | 5.48 GB | — |
+| block B64 f16 pre | 2.325 | +15.1 % | 0.593 % | 5.56 GB | 7.47 GiB |
 
-These are medians of three interleaved rounds (alternating model order, 10 steps per run, a 20 s idle between
-runs), with the temperature, SM clock and power logged around every run: each started at 66-67 C with the SM at
-135 MHz idle and ran at 1380 MHz / 62 W, 73 C at the end, and the three round means repeated to +/-0.3 %. The
-earlier single-pass 2.233 s for B128 was a hot-run artifact; cooled it is 2.142 s. The step difference is the
-four-site GEMM difference (attention, rotate/quantize and norm kernels are unchanged by the block path), so the
-block base is strictly more accurate than the INT8 row at every size for +2.1 % / +6.1 % / +15.8 % step.
+Measured with the half-tile engine, three runs per model with a 12 s idle between runs and the temperature, SM
+clock and power logged: each started at 65-68 C (SM 135 MHz idle) and ran at 1380 MHz / 57-63 W, 73 C at the end;
+the repeats agree to +/-0.3 %. The half-tile improvement itself was verified as an in-session A/B (full vs half
+kernel, same GPU state, 3 runs each): B512 2.069 -> 2.029 s (-1.9 %), B128 2.146 -> 2.107 s (-1.8 %), B64
+2.339 -> 2.325 s (-0.6 %). The step difference is the four-site GEMM difference (attention, rotate/quantize and
+norm kernels are unchanged), so the block base is strictly more accurate than the INT8 row at every size for
++0.5 % / +4.4 % / +15.1 % step.
 
 The INT8 row still runs the shipped band rule (band 1 for up_gate); at the block path's band 8 its four sites
 measured 32.56 -> 31.45 ms (3.4 %), so the shipped INT8 step can also gain ~2 % without touching the format -- a
