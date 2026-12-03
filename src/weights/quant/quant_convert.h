@@ -32,6 +32,15 @@
 // arrive; the header keeps room for the capture strings as JSON whitespace. Nothing machine- or time-specific is
 // written, so equal inputs (and, for gptq, an equal capture) give equal bytes.
 //
+// int8_block output (ConvertOptions::block, the CLI's --block-* options; docs/block-format.md): the bf16-stored block
+// GEMMs are widened to fp32 (with any LoRA merge), quantized with quantize_convrot_block_rows and written as
+// `<m>.weight` (I8 when value_bits 8, else U8 packed), `<m>.weight_scale` (F16), `<m>.weight_scale_rel` (rel8/rel4),
+// and the optional `<m>.weight_residual` / `.weight_residual_scale`, plus the exact per-module comfy_quant JSON. A
+// fused proj.qkv stores each block-major sidecar part-major ([3*nb, rows]) so the reader can slice q/k/v by whole byte
+// ranges. The metadata adds the informational mossinfer_block entry; the converter version is unchanged. The inputs
+// must be bf16 (or LoRA-merged bf16); stored-quantized and GGUF inputs are refused, and the file-level
+// `_quantization_metadata` is not written (the per-module comfy_quant configs describe the format).
+//
 // Only the DiT is converted. The VAE is out of scope (small, kept bf16); the text encoder is imported as published.
 #pragma once
 
@@ -141,6 +150,9 @@ struct ConvertOptions {
   // Extension point (sensitivity sweep): the spec of each bf16-stored GEMM. Default: bf16 when a keep_bf16 pattern
   // matches, else int8_convrot(group). Must return bf16 or int8_convrot. Not with nvfp4.
   std::function<QuantSpec(const QuantLinear&)> policy;
+  // int8_block output (docs/block-format.md). Only from bf16-stored GEMMs; stored-quantized and GGUF inputs are
+  // refused. Mutually exclusive with int4, nvfp4 and policy. `group` is fixed at 256 (the block format's rotation).
+  std::optional<BlockSpec> block;
   std::optional<Nvfp4Options> nvfp4;          // NVFP4 output (see the file comment); implies fuse_qkv
   std::function<void(std::string_view)> log;  // progress lines (optional)
   // Extra __metadata__ entries written after the converter's own (keys must start with mossinfer_).
@@ -168,6 +180,7 @@ struct OutputError : QuantError {
 struct ConvertStats {
   int quantized = 0;  // bf16 GEMMs quantized here (q/k/v count as three), of which:
   int nvfp4 = 0;      //   to nvfp4
+  int block = 0;      //   to int8_block
   int copied = 0;     // INT8 GEMMs copied
   int decoded = 0;    // W4A8 / W6A8 / W4A4 / scalar-scale GEMMs decoded to INT8
   int kept_bf16 = 0;

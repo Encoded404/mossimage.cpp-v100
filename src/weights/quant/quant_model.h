@@ -59,6 +59,7 @@
 #include "core/tensor.h"
 #include "weights/gguf.h"
 #include "weights/model_index.h"
+#include "weights/quant/block_format.h"
 #include "weights/safetensors.h"
 #include "weights/upload.h"
 
@@ -73,23 +74,54 @@ struct QuantError : std::runtime_error {
 // per-row scale) for the INT4 GEMMs (kernels/quant4); only to_model_index(model, {.native_int4 = true}) gives it.
 // kNvfp4: E2M1 [N, K/2] bytes (hi_first), UE4M3 block scales per 16 along K in the cuBLAS/CUTLASS swizzle and an F32
 // tensor scale (nvfp4_codec.h), for the sm_120a NVFP4 GEMMs (kernels/nvfp4).
-enum class QuantFormat : std::uint8_t { kBF16, kInt8ConvRot, kInt8Plain, kInt4ConvRot, kNvfp4 };
+// kInt8Block: the experimental block-scale INT8 base (block_format.h, docs/block-format.md): I8/U8 codes with a
+// per-block (or per-row) step, an optional fraction and residual plane; the sm_70 block GEMMs consume it as stored.
+enum class QuantFormat : std::uint8_t { kBF16, kInt8ConvRot, kInt8Plain, kInt4ConvRot, kNvfp4, kInt8Block };
 const char* format_name(QuantFormat f);
 
 // How one GEMM's weight is quantized.
 struct QuantSpec {
   QuantFormat format = QuantFormat::kBF16;
   int group = 0;  // kInt8ConvRot / kInt4ConvRot: Hadamard size along K (power of 4); 0 otherwise
+  // kInt8Block only. Appended after `group` (with a default) so `{format, group}` initializers keep working without
+  // -Wmissing-field-initializers; nullopt for every other format.
+  std::optional<BlockSpec> block = std::nullopt;
 
   static QuantSpec bf16() { return {}; }
-  static QuantSpec int8_convrot(int g) { return {QuantFormat::kInt8ConvRot, g}; }
-  static QuantSpec int8_plain() { return {QuantFormat::kInt8Plain, 0}; }
-  static QuantSpec int4_convrot(int g) { return {QuantFormat::kInt4ConvRot, g}; }
-  static QuantSpec nvfp4() { return {QuantFormat::kNvfp4, 0}; }
+  static QuantSpec int8_convrot(int g) {
+    QuantSpec s;
+    s.format = QuantFormat::kInt8ConvRot;
+    s.group = g;
+    return s;
+  }
+  static QuantSpec int8_plain() {
+    QuantSpec s;
+    s.format = QuantFormat::kInt8Plain;
+    return s;
+  }
+  static QuantSpec int4_convrot(int g) {
+    QuantSpec s;
+    s.format = QuantFormat::kInt4ConvRot;
+    s.group = g;
+    return s;
+  }
+  static QuantSpec nvfp4() {
+    QuantSpec s;
+    s.format = QuantFormat::kNvfp4;
+    return s;
+  }
+  static QuantSpec int8_block(BlockSpec b) {
+    QuantSpec s;
+    s.format = QuantFormat::kInt8Block;
+    s.block = b;
+    return s;
+  }
   bool quantized() const { return format != QuantFormat::kBF16; }
   bool operator==(const QuantSpec&) const = default;
 };
-std::string describe(const QuantSpec& s);  // "bf16", "int8_convrot256", "int8_plain", "int4_convrot256", "nvfp4"
+// "bf16", "int8_convrot256", "int8_plain", "int4_convrot256", "nvfp4"; kInt8Block is quant::describe(block), e.g.
+// "int8_block:b64:rel8:8:r0:127:g256" (the block string already names the format).
+std::string describe(const QuantSpec& s);
 
 // How the stored bytes become the spec's weight (+ scale).
 enum class Encoding : std::uint8_t {
@@ -101,6 +133,7 @@ enum class Encoding : std::uint8_t {
   kNvfp4Raw,     // nvfp4: U8 [N, K/2] + swizzled F8_E4M3 block scales + F32 scalar tensor scale, used as stored
   kGguf,         // a GGUF tensor of the ggml type QuantModel::gguf_types names: dequantized to fp32 (weights/gguf.h)
                  // and quantized (or rounded to bf16) by the converter; the spec is bf16, the stored precision unknown
+  kInt8BlockRaw, // int8_block: I8/U8 codes + F16 scales (+ optional fraction/residual planes), used as stored
 };
 const char* encoding_name(Encoding e);
 
@@ -128,9 +161,18 @@ struct QuantLinear {
   bool full_precision_mm = false;  // config asked ComfyUI to run this layer in full precision (informational)
   bool int8_activations = false;   // kW4A4 with linear_dtype "int8": INT8 activations (W4A8 compute), never native INT4
   std::string source_module;    // module name in the file (e.g. "layers.3.proj.qkv")
+  // kInt8Block sidecars (block_format.h). `scale` holds the F16 per-block step [nb, n] for scale f16, else the F16
+  // per-row scale [n] (rel8/rel4/row). A fused qkv's block-major tensors are stored part-major so each q/k/v slice is
+  // one contiguous range: [3*nb, rows] for .weight_scale (f16), .weight_scale_rel (rel8) and .weight_residual_scale.
+  std::optional<weights::IndexedTensor> block_frac;       // rel8: U8 [nb, n]; rel4: U8 [n, ceil(nb/2)] nibbles
+  std::optional<weights::IndexedTensor> residual;         // residual_bits > 0: U8 [n, ceil(k * bits / 8)]
+  std::optional<weights::IndexedTensor> residual_scale;   // residual_bits > 0: F16 [nb, n]
 
-  // Encodings that must be decoded to the INT8 grid before an engine GEMM can use them (nvfp4 is consumed natively).
-  bool needs_decode() const { return encoding != Encoding::kRaw && encoding != Encoding::kNvfp4Raw; }
+  // Encodings that must be decoded to the INT8 grid before an engine GEMM can use them (nvfp4 and int8_block are
+  // consumed natively).
+  bool needs_decode() const {
+    return encoding != Encoding::kRaw && encoding != Encoding::kNvfp4Raw && encoding != Encoding::kInt8BlockRaw;
+  }
 };
 
 struct QuantModel {
@@ -186,9 +228,18 @@ struct QuantWeights {
   QuantSpec spec;
   std::int64_t n = 0, k = 0;
   const void* weight = nullptr;  // bf16 or int8 [n, k] row-major; kInt4ConvRot / kNvfp4: packed [n, k/2] bytes
-  const float* scale = nullptr;  // [n] per-row scale; null for bf16 and kNvfp4
+  const float* scale = nullptr;  // [n] per-row scale; null for bf16, kNvfp4 and kInt8Block
   const std::uint8_t* block_scale = nullptr;  // kNvfp4: swizzled UE4M3 [round_up(n,128) * round_up(k/16,4)] bytes
   float tensor_scale = 0.0f;                  // kNvfp4: the F32 weight_scale_2 (a host value, the GEMM's alpha)
+  // kInt8Block. The F16 step is either [nb, n] block-major (block_scale_kind == kF16) or the [n] row scale
+  // (rel8/rel4/row). nb = k / block. block_frac is present for rel8 ([nb, n]) and rel4 ([n, ceil(nb/2)] nibbles);
+  // residual/residual_scale only with residual_bits > 0. The GEMM contract is in docs/block-format.md.
+  std::optional<BlockSpec> block;
+  const std::uint16_t* block_scale_f16 = nullptr;
+  BlockScale block_scale_kind = BlockScale::kF16;
+  const std::uint8_t* block_frac = nullptr;
+  const std::uint8_t* residual = nullptr;
+  const std::uint16_t* residual_scale = nullptr;
   const void* bias = nullptr;    // [n] in bias_dtype, or null
   DType bias_dtype = DType::kBF16;
   Device device = Device::kCPU;
@@ -200,6 +251,9 @@ struct QuantWeights {
 // quantized, `<module>.weight_scale` (F32 [N]) plus `<module>.bias`. An nvfp4 linear contributes `<module>.weight`
 // (U8 [N, K/2]) and `<module>.weight_scale` (U8, the swizzled block scales, [round_up(N,128), round_up(K/16,4)]); its
 // tensor scale is read here (4 bytes, shared by the parts of a fused qkv) and kept in tensor_scales, not uploaded.
+// An int8_block linear contributes `<module>.weight` (I8, or U8 when packed), `.weight_scale` (F16, the stored
+// [nb, N] block step or [N] row scale), `.weight_scale_rel` and, with residual_bits > 0, `.weight_residual` /
+// `.weight_residual_scale`; nothing goes into tensor_scales.
 struct QuantIndex {
   weights::ModelIndex index;
   std::map<std::string, QuantSpec, std::less<>> specs;  // canonical module name -> spec, bf16 linears included
@@ -233,9 +287,9 @@ QuantWeights view(const QuantIndex& index, const weights::TensorMap& m, std::str
 // ---- CPU decode --------------------------------------------------------------------------------------------
 
 // Rows [row0, row0 + rows) of a quantized linear as the INT8 grid [rows, k] and per-row scales [rows], reading only
-// those rows from disk (any encoding but nvfp4, which has no INT8 grid). Throws QuantError for bf16 and nvfp4 linears,
-// bad ranges or invalid stored values (NaN or negative group scales, non-finite codebook entries, per-row scales that
-// are not finite and > 0).
+// those rows from disk (any encoding but nvfp4 and int8_block, which have no INT8 grid). Throws QuantError for bf16,
+// nvfp4 and int8_block linears, bad ranges or invalid stored values (NaN or negative group scales, non-finite
+// codebook entries, per-row scales that are not finite and > 0).
 void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows, std::int8_t* q,
                  float* scale);
 
@@ -243,7 +297,8 @@ void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row
 void decode_linear(const QuantModel& model, const QuantLinear& l, std::int8_t* q, float* scale, int threads = 0);
 
 // Rows of any linear in the original basis as fp32 (bf16 widened; quantized: decode + un-rotate; nvfp4:
-// dequantize_nvfp4_rows, comfy-kitchen's fp32 dequantization; GGUF: weights::dequantize_gguf_rows).
+// dequantize_nvfp4_rows, comfy-kitchen's fp32 dequantization; int8_block: quant::dequantize_block_rows + un-rotate;
+// GGUF: weights::dequantize_gguf_rows).
 void dequantize_linear_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows,
                             float* out);
 

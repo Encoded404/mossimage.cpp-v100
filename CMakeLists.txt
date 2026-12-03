@@ -159,6 +159,7 @@ set_target_properties(mossinfer_core PROPERTIES POSITION_INDEPENDENT_CODE ON CUD
 # mul+add into FMAs nor applies fast-math. Source options come after CMAKE_CXX_FLAGS on the command line, so these win.
 set(MOSSINFER_STRICT_FP_SOURCES ${CMAKE_SOURCE_DIR}/src/pipeline/rng_torch_compat.cpp ${CMAKE_SOURCE_DIR}/src/weights/gguf.cpp
     ${CMAKE_SOURCE_DIR}/src/weights/quant/quant_codec.cpp ${CMAKE_SOURCE_DIR}/src/weights/quant/quant_convert.cpp
+    ${CMAKE_SOURCE_DIR}/src/weights/quant/block_format.cpp
     ${CMAKE_SOURCE_DIR}/src/weights/quant/nvfp4_codec.cpp ${CMAKE_SOURCE_DIR}/src/weights/quant/nvfp4_recipes.cpp)
 # clang-cl maps /fp:precise to -ffp-contract=on (contraction within an expression), so it also gets the clang flag.
 if(MSVC)

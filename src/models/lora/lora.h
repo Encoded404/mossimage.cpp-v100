@@ -59,6 +59,7 @@
 #include <utility>
 #include <vector>
 
+#include "weights/quant/block_format.h"
 #include "weights/safetensors.h"
 
 namespace mi::lora {
@@ -185,17 +186,23 @@ Placement parse_placement(std::string_view name);  // one of those; std::invalid
 //                 deadband (the same total delta, rounded stochastically).
 // kTotal and kDelta write only integer steps on the row's existing scale; kPristine re-estimates the scale (and is
 // the only one that takes merge_quant_range(). bf16, non-ConvRot, DoRA and non-device modules fall back to kPristine.
-enum class MergeScheme : std::uint8_t { kPristine, kTotal, kDelta, kDeltaDither };
-const char* merge_scheme_name(MergeScheme s);  // "pristine", "total", "delta", "delta-dither"
-MergeScheme merge_scheme();                    // MI_LORA_REMERGE; throws LoraError for an unknown value
+// kTotalDither is kTotal with the fixed merge_dither(): its strength response is linear instead of a deadband. It is
+// the block base's total policy (block_format.h); a legacy per-row INT8 base falls back to the requantizing merge
+// (its total kernel has no dither).
+enum class MergeScheme : std::uint8_t { kPristine, kTotal, kDelta, kDeltaDither, kTotalDither };
+const char* merge_scheme_name(MergeScheme s);  // "pristine", "total", "delta", "delta-dither", "total-dither"
+// MI_LORA_REMERGE; throws LoraError for an unknown value. "full" is an alias for "pristine" (the block format's name
+// for the requantizing policy).
+MergeScheme merge_scheme();
 // MI_LORA_MERGE_RANGE (default 125; 127 is the file grid): the re-quantizing merge's absmax/L. L < 127 coarsens the
 // step by 127/L and moves the values already on the 127 grid off the new one, which dithers the rounded delta (125
 // measured enough to recover the full strength of a merged LoRA, at ~0.1 pp more noise). Only the requantizing merge
-// uses it to set the grid; kTotal only checks it (its base must be the file's 127 grid).
+// uses it to set the grid; kTotal only checks it (its base must be the file's 127 grid). A block base uses its own
+// stored grid instead (quant::BlockSpec::range): MI_LORA_MERGE_RANGE never enters a block merge.
 float merge_quant_range();
 
-// How the base stores a block linear, one value per quant::QuantFormat (merges need kBf16 or kInt8, INT8 ConvRot).
-enum class BaseFormat : std::uint8_t { kBf16, kInt8, kInt8Plain, kInt4, kNvfp4 };
+// How the base stores a block linear, one value per quant::QuantFormat (merges need kBf16, kInt8 ConvRot or kInt8Block).
+enum class BaseFormat : std::uint8_t { kBf16, kInt8, kInt8Plain, kInt4, kNvfp4, kInt8Block };
 
 struct LoadOptions {
   bool strict = false;            // throw LoraError instead of reporting unknown keys or warnings
@@ -304,11 +311,52 @@ int merge_requantize_int8(const LoraStack& stack, std::string_view module, std::
 // Only low-rank additive adapters are taken (DoRA / LoHa / LoKr / full deltas throw a LoraError; callers fall back to
 // merge_requantize_int8). The scale is not written. Returns the number of adapters merged (0: untouched).
 int merge_total_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale, std::int64_t n,
-                     std::int64_t k, int group, int threads = 0);
+                     std::int64_t k, int group, int threads = 0, bool dither = false);
 int merge_delta_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale, std::int64_t n,
                      std::int64_t k, int group, std::span<const float> old_strengths, bool dither, int threads = 0);
 // True when every merged adapter on `module` is additive low rank (the integer re-merges' subset).
 bool integer_merge_supported(const LoraStack& stack, std::string_view module);
+
+// ---- Block base (experimental: quant::BlockSpec / quant::BlockTensor, block_format.h) ------------------------------
+// A block-quantized linear's storage borrowed from its owner (a host staging copy, or a device target's bytes): exactly
+// quant::BlockTensor's arrays without the owning vectors. nb = k / spec.block; the arrays' sizes are the spec's layout.
+struct BlockBase {
+  quant::BlockSpec spec;
+  std::int64_t n = 0, k = 0, nb = 0;
+  void* q = nullptr;               // [n, k] int8 (value_bits 8) or packed [n, ceil(k*bits/8)]
+  void* scale = nullptr;           // raw F16 bits: [nb, n] block steps (f16) or [n] row scale (rel8/rel4/row)
+  void* frac = nullptr;            // rel8 [nb, n] or rel4 [n, ceil(nb/2)] nibbles; null when the spec has none
+  void* residual = nullptr;        // optional residual plane; null when residual_bits == 0
+  void* residual_scale = nullptr;  // F16 [nb, n], with `residual`
+};
+// The borrowing view of an owning tensor (the merge writes through it; a const tensor's view is the same bytes).
+BlockBase block_base(const quant::BlockTensor& t);
+
+// The block merges. Only additive low-rank adapters are taken (the integer-step subset): a DoRA, LoHa, LoKr or bias
+// delta is a LoraError, as on the integer-step paths (a block base cannot express their per-row/per-element rule
+// through quant::merge_block's single total delta).
+//   merge_requantize_block  kPristine / kFull: dequant(pristine) + Σ coef·BA, requantized by quant::merge_block with
+//                           the block refresh policy: MI_LORA_BLOCK_REFRESH keep|refit|headroom (default keep),
+//                           MI_LORA_BLOCK_HEADROOM (default 1) and MI_LORA_BLOCK_CLIP (0 = the spec's limit).
+//   merge_total_block       kTotal / kTotalDither: pristine codes + rne(Σ coef·BA / step_b) (+ the dither); the scale
+//                           is not written and the base grid is the file's (no 127 requirement).
+//   merge_delta_block       kDelta / kDeltaDither: current codes + rne(new / step_b + u) - rne(old / step_b + u), no
+//                           scale write; `old_strengths` per file are the strengths the current rows were merged with.
+// `cur` must have the pristine base's shape and spec (merge_total_block/merge_requantize_block overwrite it with the
+// pristine base first). The total/delta policies cannot rewrite the residual plane (a LoraError; callers fall back to
+// the requantizing one). Returns the number of adapters merged (0: `cur` untouched).
+int merge_requantize_block(const LoraStack& stack, std::string_view module, const quant::BlockTensor& pristine,
+                           quant::BlockTensor& cur, int threads = 0);
+int merge_total_block(const LoraStack& stack, std::string_view module, const quant::BlockTensor& pristine,
+                      quant::BlockTensor& cur, bool dither = false, int threads = 0);
+int merge_delta_block(const LoraStack& stack, std::string_view module, const quant::BlockTensor& pristine,
+                      quant::BlockTensor& cur, std::span<const float> old_strengths, bool dither, int threads = 0);
+
+// The block merges' env knobs, read once per process. Defaults are the block format's own: clip 0 (the spec's 8-bit
+// limit, range or 2^(bits-1)-1), refresh keep (the pristine scale), headroom 1.
+int block_merge_clip();                          // MI_LORA_BLOCK_CLIP
+quant::MergeOptions::Refresh block_merge_refresh();  // MI_LORA_BLOCK_REFRESH: keep | refit | headroom
+float block_merge_headroom();                    // MI_LORA_BLOCK_HEADROOM (>= 1)
 
 // Pristine base weights of the merged modules (LoraStack::merge_modules()), kept on the host so that a strength
 // change can merge again from them: a merge is not invertible (bf16 rounding, INT8 requantization). Usage: keep_*()
@@ -323,6 +371,9 @@ class PristineWeights {
                  const std::uint16_t* bias = nullptr);
   void keep_int8(const std::string& module, const std::int8_t* q, const float* scale, std::int64_t n, std::int64_t k,
                  int group);
+  // A block base: q, the raw scale bytes (F16 bits, never re-derived), frac and the residual plane are kept verbatim.
+  void keep_block(const std::string& module, const BlockBase& b);
+  void keep_block(const std::string& module, const quant::BlockTensor& t);
   bool has(std::string_view module) const;
   void drop(std::string_view module);  // forgets `module`'s copy (no-op when not kept)
   std::size_t host_bytes() const;
@@ -332,23 +383,33 @@ class PristineWeights {
   int remerge_bf16(const LoraStack& stack, std::string_view module, std::uint16_t* dst, std::uint16_t* dst_bias = nullptr,
                    int threads = 0) const;
   int remerge_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, float* scale, int threads = 0) const;
+  // The block policy's remerge into `dst` (the staging copy): restores the pristine arrays, then runs the scheme's
+  // merge (merge_requantize_block / merge_total_block / merge_delta_block). kDelta without the matching old strengths
+  // (or a total/delta on a residual plane) falls back to the requantizing merge, as the INT8 paths do. Throws LoraError
+  // as remerge_bf16.
+  int remerge_block(const LoraStack& stack, std::string_view module, const BlockBase& dst, int threads = 0) const;
+  int remerge_block(const LoraStack& stack, std::string_view module, quant::BlockTensor& dst, int threads = 0) const;
   // dst (and dst_bias, null exactly when the module has no bias) = the pristine bf16 bits of `module`, unmerged (a
   // device merge follows). Throws LoraError as remerge_bf16.
   void restore_bf16(std::string_view module, std::uint16_t* dst, std::uint16_t* dst_bias = nullptr) const;
   // q and scale = the pristine INT8 bits of `module`, unmerged (a device merge follows). Throws LoraError as
   // remerge_int8.
   void restore_int8(std::string_view module, std::int8_t* q, float* scale) const;
+  // The pristine block arrays into `dst` (every array the spec has; no re-derivation of the scale/frac bytes).
+  void restore_block(std::string_view module, const BlockBase& dst) const;
 
  private:
   struct Entry {
+    enum class Kind : std::uint8_t { kBf16, kInt8, kBlock };
     std::int64_t n = 0, k = 0;
     int group = 0;
-    bool int8 = false;
+    Kind kind = Kind::kBf16;
     std::vector<std::uint16_t> w, bias;  // bf16
     std::vector<std::int8_t> q;          // int8
     std::vector<float> scale;
+    quant::BlockTensor block;            // kBlock: owns q/scale/frac/residual/residual_scale
   };
-  const Entry& entry(std::string_view module, bool int8) const;
+  const Entry& entry(std::string_view module, Entry::Kind kind) const;
   std::vector<std::pair<std::string, Entry>> entries_;
 };
 

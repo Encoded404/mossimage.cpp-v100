@@ -7,9 +7,12 @@
 #include <stdexcept>
 #include <utility>
 
+#include <cuda_fp16.h>
+
 #include "core/cuda_check.h"
 #include "kernels/sm75/sm75.h"
 #include "models/moss_dit/moss_dit.h"
+#include "weights/file_reader.h"
 #include "weights/quant/nvfp4_codec.h"
 
 namespace mi::moss_dit {
@@ -39,15 +42,15 @@ std::vector<std::string> fused_qkv(int block) {
 
 constexpr const char* kQkvParts[3] = {"proj.q", "proj.k", "proj.v"};
 
-// The spec of block linear `module` in a quantized index: bf16, INT8 ConvRot G = 256, INT4 ConvRot G = 256 or NVFP4,
-// the four the block runs.
+// The spec of block linear `module` in a quantized index: bf16, INT8 ConvRot G = 256, INT4 ConvRot G = 256, NVFP4 or
+// the block-scaled INT8 format, the five the block runs.
 quant::QuantSpec linear_spec(const quant::QuantIndex& q, const std::string& module) {
   const quant::QuantSpec* s = q.find_spec(module);
   if (s == nullptr) throw std::runtime_error("mi::moss_dit: linear '" + module + "' missing from the DiT file");
   if (*s != quant::QuantSpec::bf16() && *s != quant::QuantSpec::int8_convrot(256) && *s != quant::QuantSpec::int4_convrot(256) &&
-      *s != quant::QuantSpec::nvfp4()) {
+      *s != quant::QuantSpec::nvfp4() && s->format != quant::QuantFormat::kInt8Block) {
     throw std::runtime_error("mi::moss_dit: linear '" + module + "' is stored as " + quant::describe(*s) +
-                             "; the DiT runs bf16, int8_convrot256, int4_convrot256 and nvfp4 linears");
+                             "; the DiT runs bf16, int8_convrot256, int4_convrot256, nvfp4 and int8_block linears");
   }
   return *s;
 }
@@ -97,6 +100,67 @@ float elapsed_ms(cudaEvent_t a, cudaEvent_t b) {
   float ms = 0;
   MI_CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
   return ms;
+}
+
+// The kRow linears' stored F16 [n] row steps, widened to F32 once and kept in the persistent arena for the model's life
+// (the legacy per-row INT8 GEMM's scale). They are tiny (4 bytes per output row), so they stay resident even when the
+// block streams. `module` -> F32 [n] device view.
+void build_row_scale_f32(const quant::QuantIndex& q, runtime::DeviceArena& arena,
+                         std::map<std::string, Tensor>& out) {
+  struct Item {
+    const weights::IndexedTensor* t;
+    std::string module;
+  };
+  std::vector<Item> items;
+  for (const auto& [module, spec] : q.specs) {
+    if (spec.format != quant::QuantFormat::kInt8Block || !spec.block.has_value() ||
+        spec.block->scale != quant::BlockScale::kRow) {
+      continue;
+    }
+    const weights::IndexedTensor* found = nullptr;
+    for (const weights::WeightGroup& g : q.index.groups) {
+      for (const weights::IndexedTensor& t : g.tensors) {
+        if (t.name == module + ".weight_scale") found = &t;
+      }
+    }
+    if (found == nullptr) throw std::runtime_error("mi::moss_dit: kRow linear '" + module + "' has no stored row scale");
+    items.push_back({found, module});
+  }
+  if (items.empty()) return;
+  // q, k, v of one block must be allocated q then k then v, back to back: a fused qkv's F32 row scale is concatenated
+  // by rows, and concat_rows requires the parts contiguous in memory in that order.
+  const auto rank_of = [](const std::string& module) {
+    for (int i = 0; i < 3; ++i) {
+      if (module.ends_with(std::string(".") + kQkvParts[i])) return i;
+    }
+    return module.ends_with(".proj.o") ? 3 : module.ends_with(".proj.ffn_up_gate") ? 4 : 5;
+  };
+  const auto block_of = [](const std::string& module) { return module.substr(0, module.find(".proj.")); };
+  std::sort(items.begin(), items.end(), [&](const Item& a, const Item& b) {
+    const std::string ba = block_of(a.module), bb = block_of(b.module);
+    if (ba != bb) return ba < bb;
+    if (rank_of(a.module) != rank_of(b.module)) return rank_of(a.module) < rank_of(b.module);
+    return a.module < b.module;
+  });
+  std::size_t total = 0;
+  for (const Item& it : items) total += runtime::align_up(static_cast<std::size_t>(4 * it.t->numel()), 16);
+  auto* base = static_cast<std::byte*>(arena.alloc_persistent(total));
+  std::size_t off = 0;
+  std::vector<std::uint16_t> stored;
+  std::vector<float> widened;
+  for (const Item& it : items) {
+    const std::int64_t n = it.t->numel();
+    if (it.t->nbytes != static_cast<std::uint64_t>(n) * sizeof(std::uint16_t)) {
+      throw std::runtime_error("mi::moss_dit: kRow linear '" + it.module + "' has a malformed row scale");
+    }
+    stored.resize(static_cast<std::size_t>(n));
+    weights::FileReader(q.index.file_path(it.t->file)).read_at(it.t->offset, stored.data(), stored.size() * 2);
+    widened.resize(static_cast<std::size_t>(n));
+    for (std::int64_t i = 0; i < n; ++i) widened[static_cast<std::size_t>(i)] = __half2float(__ushort_as_half(stored[static_cast<std::size_t>(i)]));
+    MI_CUDA_CHECK(cudaMemcpy(base + off, widened.data(), widened.size() * sizeof(float), cudaMemcpyHostToDevice));
+    out.emplace(it.module, Tensor::view(base + off, DType::kF32, Device::kCUDA, {n}));
+    off += runtime::align_up(static_cast<std::size_t>(4 * n), 16);
+  }
 }
 
 }  // namespace
@@ -185,13 +249,68 @@ std::vector<std::string> block_front(int block, const quant::QuantIndex* quant) 
   std::vector<std::string> front = fused_qkv(block);
   if (quant == nullptr) return front;
   const std::string p = prefix(block);
-  if (linear_spec(*quant, p + kQkvParts[0]).quantized() && qkv_fused(block, quant)) {
-    for (const char* part : kQkvParts) front.push_back(p + part + ".weight_scale");
+  const quant::QuantSpec first = linear_spec(*quant, p + kQkvParts[0]);
+  if (!first.quantized() || !qkv_fused(block, quant)) return front;
+  // Every part-major block sidecar must be contiguous across q/k/v for block_views' fused concat; the output-row-major
+  // ones (rel4 nibbles, kRow row scale) concatenate as rows too.
+  std::vector<const char*> suffixes = {".weight_scale"};
+  if (first.format == quant::QuantFormat::kInt8Block && first.block.has_value()) {
+    if (first.block->scale == quant::BlockScale::kRel8 || first.block->scale == quant::BlockScale::kRel4) {
+      suffixes.push_back(".weight_scale_rel");
+    }
+    if (first.block->residual_bits > 0) {
+      suffixes.push_back(".weight_residual");
+      suffixes.push_back(".weight_residual_scale");
+    }
+  }
+  for (const char* suffix : suffixes) {
+    for (const char* part : kQkvParts) front.push_back(p + part + suffix);
   }
   return front;
 }
 
-BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex* quant) {
+BlockLinear block_linear(const std::string& module, const quant::QuantWeights& v, const Tensor* row_scale_f32) {
+  if (!v.block.has_value()) throw std::runtime_error("mi::moss_dit: linear '" + module + "' is int8_block without a block spec");
+  const quant::BlockSpec& bs = *v.block;
+  if (bs.value_bits != 8) {
+    throw std::runtime_error("mi::moss_dit: linear '" + module + "' is stored with " + std::to_string(bs.value_bits) +
+                             "-bit packed codes; the block GEMM decodes 8-bit codes only");
+  }
+  BlockLinear l;
+  l.spec = bs;
+  l.n = v.n;
+  l.k = v.k;
+  const std::int64_t nb = l.nb();
+  l.w = Tensor::view(const_cast<void*>(v.weight), DType::kI8, v.device, {l.n, l.k});
+  if (bs.scale == quant::BlockScale::kF16) {
+    l.scale = Tensor::view(const_cast<std::uint16_t*>(v.block_scale_f16), DType::kF16, v.device, {nb, l.n});
+  } else {
+    l.scale = Tensor::view(const_cast<std::uint16_t*>(v.block_scale_f16), DType::kF16, v.device, {l.n});
+  }
+  if (v.block_frac != nullptr) {
+    if (bs.scale == quant::BlockScale::kRel8) {
+      l.frac = Tensor::view(const_cast<std::uint8_t*>(v.block_frac), DType::kU8, v.device, {nb, l.n});
+    } else {
+      l.frac = Tensor::view(const_cast<std::uint8_t*>(v.block_frac), DType::kU8, v.device, {l.n, (nb + 1) / 2});
+    }
+  }
+  if (v.residual != nullptr) {
+    l.residual = Tensor::view(const_cast<std::uint8_t*>(v.residual), DType::kU8, v.device,
+                              {l.n, (l.k * bs.residual_bits + 7) / 8});
+    l.residual_scale = Tensor::view(const_cast<std::uint16_t*>(v.residual_scale), DType::kF16, v.device, {nb, l.n});
+  }
+  if (bs.scale == quant::BlockScale::kRow) {
+    if (row_scale_f32 == nullptr || row_scale_f32->numel() != l.n || row_scale_f32->dtype != DType::kF32) {
+      throw std::runtime_error("mi::moss_dit: linear '" + module +
+                               "' is int8_block scale 'row', which runs the per-row GEMM and needs its F32 row scale");
+    }
+    l.row_scale_f32 = *row_scale_f32;
+  }
+  return l;
+}
+
+BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex* quant,
+                         const std::map<std::string, Tensor>* row_scale_f32) {
   const std::string p = prefix(block);
   BlockTensors b;
   b.norm1 = take(m, p + "norm1.weight", {kDim});
@@ -231,14 +350,31 @@ BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex*
                                     {quant::nvfp4_scale_rows(n), quant::nvfp4_scale_cols(k / quant::kNvfp4Block)}),
                        v.tensor_scale};
   };
+  // A block-scaled linear: the stored code plane and its F16 / U8 sidecars as quant::view validated them. The kRow
+  // row step has no block factor, so the GEMM's legacy per-row path needs it as F32; BlockWeights widens it once.
+  const auto blocklin = [&](const std::string& module, std::int64_t n, std::int64_t k) {
+    const quant::QuantSpec* sp = quant->find_spec(module);
+    if (sp == nullptr || sp->format != quant::QuantFormat::kInt8Block || !sp->block.has_value()) {
+      throw std::runtime_error("mi::moss_dit: linear '" + module + "' is not an int8_block linear with a block spec");
+    }
+    const quant::QuantWeights v = checked(module, *sp, n, k);
+    const Tensor* widened = nullptr;
+    if (v.block->scale == quant::BlockScale::kRow && row_scale_f32 != nullptr) {
+      const auto it = row_scale_f32->find(module);
+      if (it != row_scale_f32->end()) widened = &it->second;
+    }
+    return block_linear(module, v, widened);
+  };
   const auto linear = [&](const char* name, std::int64_t n, std::int64_t k, Tensor& bf16, Int8Linear& q8, Int4Linear& q4,
-                          Nvfp4Linear& f4) {
+                          Nvfp4Linear& f4, BlockLinear& blk) {
     const std::string module = p + name;
     const quant::QuantSpec spec = linear_spec(*quant, module);
     if (spec.format == quant::QuantFormat::kNvfp4) {
       f4 = nvfp4(module, n, k);
     } else if (spec.format == quant::QuantFormat::kInt4ConvRot) {
       q4 = int4(module, n, k);
+    } else if (spec.format == quant::QuantFormat::kInt8Block) {
+      blk = blocklin(module, n, k);
     } else if (spec.quantized()) {
       q8 = int8(module, n, k);
     } else {
@@ -263,6 +399,47 @@ BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex*
     b.qkv_nvfp4 = {concat_rows(w, DType::kU8, kDim, kDim / 2, p + "proj.q/k/v"),
                    concat_rows(s, DType::kU8, s[0].dim(0), s[0].dim(1), p + "proj.q/k/v block scales"),
                    tensor_scale(*quant, p + kQkvParts[0])};
+  } else if (same && q_spec.format == quant::QuantFormat::kInt8Block) {
+    // One block spec for q, k and v: their weights and sidecars were uploaded back to back (block_front). The fused
+    // block linear takes the arrays whole: the f16/rel8/residual-scale sidecars are part-major ([3 * nb, dim]), the
+    // weight, row scale, rel4 nibbles and residual output-row major.
+    std::vector<BlockLinear> parts;
+    for (const char* part : kQkvParts) parts.push_back(blocklin(p + part, kDim, kDim));
+    const quant::BlockSpec& bs = parts[0].spec;
+    const std::int64_t nb = kDim / bs.block;
+    BlockLinear f;
+    f.spec = bs;
+    f.n = 3 * kDim;
+    f.k = kDim;
+    f.parts = 3;
+    f.rows = kDim;
+    std::vector<Tensor> w, scale, frac, residual, residual_scale, row_scale;
+    for (const BlockLinear& l : parts) {
+      w.push_back(l.w);
+      scale.push_back(l.scale);
+      if (l.frac.data != nullptr) frac.push_back(l.frac);
+      if (l.residual.data != nullptr) residual.push_back(l.residual);
+      if (l.residual_scale.data != nullptr) residual_scale.push_back(l.residual_scale);
+      if (l.row_scale_f32.data != nullptr) row_scale.push_back(l.row_scale_f32);
+    }
+    f.w = concat_rows(w, DType::kI8, kDim, kDim, p + "proj.q/k/v");
+    if (bs.scale == quant::BlockScale::kF16) {
+      // The f16 block step is part-major ([3 * nb, dim]); the rel8/rel4/row step is the output-row-major [3 * dim].
+      f.scale = concat_rows(scale, DType::kF16, nb, kDim, p + "proj.q/k/v block steps");
+    } else {
+      f.scale = concat_rows(scale, DType::kF16, kDim, 0, p + "proj.q/k/v row scale");
+    }
+    if (!frac.empty()) {
+      f.frac = bs.scale == quant::BlockScale::kRel8
+                   ? concat_rows(frac, DType::kU8, nb, kDim, p + "proj.q/k/v fractions")
+                   : concat_rows(frac, DType::kU8, kDim, (nb + 1) / 2, p + "proj.q/k/v nibbles");
+    }
+    if (!residual.empty()) {
+      f.residual = concat_rows(residual, DType::kU8, kDim, (kDim * bs.residual_bits + 7) / 8, p + "proj.q/k/v residual");
+      f.residual_scale = concat_rows(residual_scale, DType::kF16, nb, kDim, p + "proj.q/k/v residual scales");
+    }
+    if (!row_scale.empty()) f.row_scale_f32 = concat_rows(row_scale, DType::kF32, kDim, 0, p + "proj.q/k/v row scale");
+    b.qkv_blk = f;
   } else if (same) {
     // One spec for q, k and v: their weights and scales were uploaded back to back (block_front), one fused GEMM.
     const bool four = q_spec.format == quant::QuantFormat::kInt4ConvRot;
@@ -291,12 +468,13 @@ BlockTensors block_views(int block, const TensorMap& m, const quant::QuantIndex*
   } else {
     b.qkv_split = true;
     for (int i = 0; i < 3; ++i) {
-      linear(kQkvParts[i], kDim, kDim, b.qkv_part[i], b.qkv8_part[i], b.qkv4_part[i], b.qkv_nvfp4_part[i]);
+      linear(kQkvParts[i], kDim, kDim, b.qkv_part[i], b.qkv8_part[i], b.qkv4_part[i], b.qkv_nvfp4_part[i],
+             b.qkv_blk_part[i]);
     }
   }
-  linear("proj.o", kDim, kDim, b.o, b.o8, b.o4, b.o_nvfp4);
-  linear("proj.ffn_up_gate", kUpGateDim, kDim, b.up_gate, b.up_gate8, b.up_gate4, b.up_gate_nvfp4);
-  linear("proj.ffn_down", kDim, kFfnDim, b.down, b.down8, b.down4, b.down_nvfp4);
+  linear("proj.o", kDim, kDim, b.o, b.o8, b.o4, b.o_nvfp4, b.o_blk);
+  linear("proj.ffn_up_gate", kUpGateDim, kDim, b.up_gate, b.up_gate8, b.up_gate4, b.up_gate_nvfp4, b.up_gate_blk);
+  linear("proj.ffn_down", kDim, kFfnDim, b.down, b.down8, b.down4, b.down_nvfp4, b.down_blk);
   return b;
 }
 
@@ -382,10 +560,26 @@ std::size_t BlockWeights::block_device_bytes(const weights::ModelIndex& index) {
   return bytes;
 }
 
+std::size_t BlockWeights::row_scale_f32_bytes(const weights::ModelIndex& index) {
+  // F16 [n] .weight_scale tensors are the rel8 / rel4 / row block row steps; only kRow widens one to F32, but the
+  // reservation is per index (no file read here), so rel8 / rel4 files hold the same slack in the persistent arena.
+  std::size_t total = 0;
+  for (const weights::WeightGroup& g : index.groups) {
+    if (g.component != weights::Component::kTransformer) continue;  // the DiT's blocks only (never the TE / VAE)
+    for (const weights::IndexedTensor& t : g.tensors) {
+      if (t.dtype == weights::DType::kF16 && t.shape.size() == 1 &&
+          std::string_view(t.name).ends_with(".weight_scale")) {
+        total += runtime::align_up(static_cast<std::size_t>(4 * t.numel()), 16);
+      }
+    }
+  }
+  return total;
+}
+
 std::size_t BlockWeights::resident_bytes(const weights::ModelIndex& index, const Residency& residency) {
   check_residency(residency);
   const auto mask = resident_mask(residency.resident_blocks);
-  std::size_t total = 0;
+  std::size_t total = row_scale_f32_bytes(index);  // every block's kRow row scales, resident or streamed
   for (int i = 0; i < kNumBlocks; ++i) {
     if (mask.test(static_cast<std::size_t>(i))) total += weights::group_device_bytes(block_group(index, i));
   }
@@ -426,6 +620,7 @@ BlockWeights::BlockWeights(const weights::ModelIndex& index, runtime::DeviceAren
   seq_of_.assign(kNumBlocks, -1);
   resident_.resize(kNumBlocks);
   try {
+    if (quant != nullptr) build_row_scale_f32(*quant, arena_, row_scale_f32_);
     if (residency.streamed()) readers_ = std::make_unique<weights::ReaderCache>(index, residency.direct_io);
     for (int i = 0; i < kNumBlocks; ++i) {
       ordered_.push_back(detail::with_front(block_group(index, i), detail::block_front(i, quant)));
@@ -439,7 +634,8 @@ BlockWeights::BlockWeights(const weights::ModelIndex& index, runtime::DeviceAren
         // every tensor a streamed block needs up front.
         std::vector<weights::UploadPiece> pieces;
         detail::block_views(i, weights::plan_group_upload(ordered_.back(), reinterpret_cast<void*>(std::uintptr_t{1} << 30),
-                                                          block_bytes_, pieces), quant);
+                                                          block_bytes_, pieces),
+                            quant, &row_scale_f32_);
       }
       seq_of_[static_cast<std::size_t>(i)] = static_cast<int>(streamed_.size());
       streamed_.push_back(i);
@@ -541,7 +737,9 @@ std::size_t BlockWeights::host_resident_bytes() const {
   return total;
 }
 
-BlockTensors BlockWeights::make_views(int block, const TensorMap& m) const { return detail::block_views(block, m, quant_); }
+BlockTensors BlockWeights::make_views(int block, const TensorMap& m) const {
+  return detail::block_views(block, m, quant_, &row_scale_f32_);
+}
 
 void BlockWeights::reader_loop(std::size_t r, const std::vector<std::vector<Chunk>>& chunks, Sync& sync) {
   Reader& me = *rd_[r];

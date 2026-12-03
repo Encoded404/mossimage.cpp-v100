@@ -35,7 +35,14 @@ namespace mi::kernels::quant {
 
 // Numerics version of the INT8 ConvRot path (rotation order, quantization, GEMM epilogues): bump on any change to the
 // output bits, reported in the quality object's numerics (pipeline/quality_report.h).
-inline constexpr std::uint32_t kInt8NumericsVersion = 1;
+// 2: the block-scaled (int8_block) GEMM. The legacy per-row path is bit-identical to version 1: its one exact int32
+//    sum of the whole K is unchanged. A block-scaled operand replaces that sum with one exact int32 sum per K block
+//    (32, 64 or 128 values), each multiplied by its block factor in fp32 and added in fp32 in block order:
+//    y = ((sum_b (float)acc_b * f_b) * x_scale) * row_scale (+ bias). Every per-block acc_b is still exact (a block
+//    is far below the 2^24 exact-integer range of fp32), but the sum of the scaled blocks now rounds once per block
+//    instead of the single exact integer being rounded once; that is the one numerics difference. The block path is
+//    sm_70 only and throws everywhere else rather than dropping the block scale.
+inline constexpr std::uint32_t kInt8NumericsVersion = 2;
 
 // Rotation group (every ConvRot file uses 256); rotated inputs need K % kConvRotGroup == 0.
 inline constexpr int kConvRotGroup = 256;
@@ -78,6 +85,30 @@ Int8Tile int8_tile_for(std::int64_t m, std::int64_t n, std::int64_t k);
 // kernels; w int8 [n, k] contiguous with per-output-channel w_scale f32 [n], the stored weight / weight_scale.
 // Layout: 16-byte aligned x_q, w and w_scale; k % 16 == 0 and ldx % 16 == 0. 0 <= m < 2^31, 0 < n < 2^31,
 // 0 < k <= kMaxInt8GemmK.
+//
+// Block-scaled operands (the int8_block format of docs/block-format.md, sm_70 only; the fields after `k`):
+// w_frac carries the per-block factor, and the contract is
+//   y = ((sum_b acc_b * f_b) * x_scale) * row_scale (+ bias),  b over k / block blocks,
+// with
+//   frac_kind 0 (f16):  w_frac F16 [nb, n] block steps, f_b = step_b, row_scale = 1 (w_row_scale must be null);
+//   frac_kind 1 (rel8): w_frac U8 [nb, n] fractions, f_b = idx / 255, row_scale = w_row_scale[col];
+//   frac_kind 2 (rel4): w_frac U8 [n, ceil(nb/2)] packed nibbles (even block in the low nibble), f_b = idx / 15,
+//                       row_scale = w_row_scale[col].
+// nb = k / block. The f16/rel8 arrays are block-major: block b of column c is at b * n + c. w_row_scale is F16 [n]
+// (the row max / range) and is null for f16. value_bits is the code width: the kernel decodes 8-bit two's complement
+// codes, so 8 is the only accepted value (a narrower code plane is packed and has to be unpacked before the call).
+// A fused qkv stores its f16/rel8 block-major sidecars part-major, one contiguous range per q/k/v part; set
+// frac_parts = 3 and frac_rows = rows per part (0 means n / 3) and the kernel indexes part = col / frac_rows,
+// row = col % frac_rows at (part * nb + b) * frac_rows + row. frac_parts = 1 (the default) is the canonical [nb, n]
+// layout. rel4 nibbles and w_row_scale are output-row major in both cases (frac_parts must be 1 for rel4).
+// w_scale is ignored on the block path and must be null (the legacy float per-column scale is not used).
+// b_prescale selects the fold policy (the one accuracy knob of the block path):
+//   0 (default, exact): the per-block int32 partials are exact and each is scaled by f_b in fp32 before the epilogue,
+//      which is the documented y = (sum_b acc_b * f_b) * x_scale * row_scale contract (bit-exact to the reference);
+//   1 (pre-scale): f_b is applied to each weight element in fp16 before the MMA (the mainloop's int8 -> half
+//      conversion multiplies by f_b), so the tensor-core accumulator is already the scaled sum and no per-block fold
+//      runs. One extra fp16 rounding per weight element: the GEMM output's relative error against the exact rational
+//      sum is ~3e-4 (well under a bf16 ULP), while the weight quantization's own base error is unchanged. Faster.
 struct Int8Operands {
   const std::int8_t* x_q = nullptr;
   std::int64_t ldx = 0;
@@ -85,10 +116,20 @@ struct Int8Operands {
   const std::int8_t* w = nullptr;
   const float* w_scale = nullptr;
   std::int64_t m = 0, n = 0, k = 0;
+  // Block-scaled operands (null w_frac selects the legacy per-row path; every field defaults to no block scale).
+  const void* w_frac = nullptr;
+  int block = 0;
+  int frac_kind = 0;
+  const std::uint16_t* w_row_scale = nullptr;
+  int frac_parts = 1;
+  int frac_rows = 0;
+  int value_bits = 8;
+  int b_prescale = 0;
 };
 
 // out[m, n] = bf16((acc * x_scale[r]) * w_scale[c] + bias[c]), bias: bf16 [n] or nullptr. out: bf16, row stride ldo,
-// 16-byte aligned, ldo % 8 == 0, n % 8 == 0; bias 16-byte aligned.
+// 16-byte aligned, ldo % 8 == 0, n % 8 == 0; bias 16-byte aligned. A block-scaled operand (w_frac != nullptr) runs
+// the sm_70 block path described at Int8Operands and throws on every other device.
 void int8_gemm(const Int8Operands& op, const __nv_bfloat16* bias, __nv_bfloat16* out, std::int64_t ldo,
                cudaStream_t stream, Int8Tile tile = Int8Tile::kAuto);
 

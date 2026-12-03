@@ -231,6 +231,10 @@ void inspect_gguf(const fs::path& path, FileInspection& r) {
 void describe_dit_linears(const pipeline::DitFileInfo& dit, FileInspection& r) {
   r.quantization = dit.linears;
   r.note = dit.nvfp4 ? "NVFP4 linears run on compute capability 12.0 only (an RTX 50 GPU)" : "";
+  if (dit.int8_block) {
+    r.note += (r.note.empty() ? "" : "; ") +
+              std::string("int8_block linears run on the sm_70 (Volta) block GEMM only");
+  }
   if (!dit.remarks.empty()) r.note += (r.note.empty() ? "" : "; ") + dit.remarks;
 }
 

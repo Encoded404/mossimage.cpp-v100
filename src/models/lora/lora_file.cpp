@@ -524,28 +524,42 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
                                                           : BaseFormat::kBf16;
         const bool dora = t.dora.has_value();
         const bool branchable = t.kind == AdapterKind::kLowRank && tm->block >= 0 && !t.bias_diff && !dora;
+        const bool block_base = base == BaseFormat::kInt8Block;
         t.side_branch = branchable;
         if (dora && options.placement == Placement::kSideBranch) {
           fail(util::path_utf8(spec.path) + ": lora_placement side_branch: module " + name +
                " has a DoRA (weight-decomposed) adapter, whose magnitude scales the base weight: it is merged at "
                "load (use lora_placement default or merge)");
         }
-        const bool merge = dora || options.placement == Placement::kMerge ||
+        if (branchable && block_base && options.placement == Placement::kSideBranch) {
+          fail(util::path_utf8(spec.path) + ": lora_placement side_branch: module " + name +
+               " is stored int8_block, whose per-block scale is applied inside the block GEMM and has no side-branch "
+               "GEMM; use lora_placement merge or default (the block remerge policies)");
+        }
+        const bool merge = dora || options.placement == Placement::kMerge || (block_base && branchable) ||
                            (options.placement == Placement::kDefault && edit && base == BaseFormat::kBf16);
-        // A DoRA adapter is merged too (never branchable): its base must still take a merge.
+        // A DoRA adapter is merged too (never branchable): its base must still take a merge. A block base takes the
+        // additive low-rank merges only (its policies do not express a DoRA row decomposition, a LoHa/LoKr product or a
+        // bias delta): a DoRA on one is refused here, naming the base.
         if ((branchable || dora) && merge) {
-          if (base != BaseFormat::kBf16 && base != BaseFormat::kInt8) {
+          if (base == BaseFormat::kInt8Block && dora) {
+            fail(util::path_utf8(spec.path) + ": module " + name + " has a DoRA (weight-decomposed) adapter, which is " +
+                 "merged into the base weight, and is stored int8_block (a block base takes additive low-rank merges "
+                 "only); use a bf16 or INT8 ConvRot DiT, or lora_placement side_branch on a model whose block base the "
+                 "adapter does not need to change");
+          }
+          if (base != BaseFormat::kBf16 && base != BaseFormat::kInt8 && base != BaseFormat::kInt8Block) {
             const char* stored = base == BaseFormat::kInt8Plain ? "int8_plain (INT8 without ConvRot)"
                                  : base == BaseFormat::kInt4    ? "int4_convrot"
                                                                 : "nvfp4";
             if (dora) {
               fail(util::path_utf8(spec.path) + ": module " + name + " has a DoRA (weight-decomposed) adapter, which is " +
                    "merged into the base weight, and is stored " + stored +
-                   " (merges need bf16 or INT8 ConvRot); use a bf16 or INT8 ConvRot DiT");
+                   " (merges need bf16, INT8 ConvRot or an int8_block base); use a bf16 or INT8 ConvRot DiT");
             }
             fail(util::path_utf8(spec.path) + ": lora_placement merge: module " + name + " is stored " + stored +
-                 ", which cannot take a merge (merges need bf16 or INT8 ConvRot; use lora_placement default or "
-                 "side_branch)");
+                 ", which cannot take a merge (merges need bf16, INT8 ConvRot or an int8_block base; use "
+                 "lora_placement default or side_branch)");
           }
           t.side_branch = false;
         }

@@ -28,6 +28,8 @@ constexpr const char* kUsage =
     "         [--fuse-qkv] [--keep-bf16 <pattern,...>] [--lora <file> [--lora-scale <s>]]... [--group <G>]\n"
     "         [--comfy-attention-config] [--threads <n>]\n"
     "         [--format int8|int4|nvfp4] [--recipe rtn|mse|gptq|gptq-mse] [--keep <preset|units>] [--calib-model <bundle_dir>]\n"
+    "         [--block-size 32|64|128] [--block-scale f16|rel8|rel4|row]\n"
+    "         [--block-bits 8|6|5|4] [--block-residual 0|2|4] [--block-range 127|125]\n"
     "  --keep-bf16    comma-separated globs over GEMM names, e.g. 'layers.*.proj.ffn_down,layers.0.*'\n"
     "  --lora         kohya (diffusion_model.<m>.lora_{down,up}.weight + alpha), PEFT (lora_A/lora_B) or moss-edit-lora\n"
     "                 (bare <m>.lora_A / .lora_B, alphas in adapter_config) LoRA,\n"
@@ -44,7 +46,11 @@ constexpr const char* kUsage =
     "  --calib-model  the bundle (tokenizer, text encoder) gptq* calibrate with; default: the input's bundle when the\n"
     "                 input is a bundle or its transformer directory (required for a single-file input)\n"
     "  --hessians-out <file>  gptq*: capture the calibration Hessians (GPU) into <file> and stop (no -o)\n"
-    "  --hessians <file>      gptq*: take the Hessians from such a file instead of capturing (CPU only)\n";
+    "  --hessians <file>      gptq*: take the Hessians from such a file instead of capturing (CPU only)\n"
+    "  --block-*      int8_block output (docs/block-format.md; --format int8, bf16 sources only): any of these enables\n"
+    "                 it. --block-size 32|64|128 (default 64) values per scale; --block-scale f16 (block step),\n"
+    "                 rel8/rel4 (row max + fraction) or row (default f16); --block-bits 8 (default), 6, 5 or 4;\n"
+    "                 --block-residual 0 (default), 2 or 4; --block-range 127 (default) or 125 (8-bit only)\n";
 
 // The bundle a diffusers input belongs to: the directory itself when it has a transformer/ subdirectory, else its
 // parent when the input is that transformer directory. Empty for a single file or anything else.
@@ -94,6 +100,10 @@ int cmd_quantize(const std::vector<std::string>& args) {
   };
   std::string format = "int8", recipe_arg, keep_arg;
   std::filesystem::path calib_model, hessians_out, hessians_in;
+  // int8_block: only enabled by at least one --block-* option (no default changes).
+  bool block_any = false;
+  int block_size = 64, block_bits = 8, block_residual = 0, block_range = 127;
+  std::string block_scale = "f16";
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
     const bool has_value = i + 1 < args.size();
@@ -130,6 +140,30 @@ int cmd_quantize(const std::vector<std::string>& args) {
       const auto v = parse_number<int>(args[++i]);
       if (!v) return bad_value(a, args[i], "an integer");
       options.group = *v;
+    } else if (a == "--block-size" && has_value) {
+      const auto v = parse_number<int>(args[++i]);
+      if (!v || (*v != 32 && *v != 64 && *v != 128)) return bad_value(a, args[i], "32, 64 or 128");
+      block_size = *v;
+      block_any = true;
+    } else if (a == "--block-scale" && has_value) {
+      block_scale = args[++i];
+      if (!quant::parse_block_scale(block_scale)) return bad_value(a, block_scale, "f16, rel8, rel4 or row");
+      block_any = true;
+    } else if (a == "--block-bits" && has_value) {
+      const auto v = parse_number<int>(args[++i]);
+      if (!v || (*v != 8 && *v != 6 && *v != 5 && *v != 4)) return bad_value(a, args[i], "8, 6, 5 or 4");
+      block_bits = *v;
+      block_any = true;
+    } else if (a == "--block-residual" && has_value) {
+      const auto v = parse_number<int>(args[++i]);
+      if (!v || (*v != 0 && *v != 2 && *v != 4)) return bad_value(a, args[i], "0, 2 or 4");
+      block_residual = *v;
+      block_any = true;
+    } else if (a == "--block-range" && has_value) {
+      const auto v = parse_number<int>(args[++i]);
+      if (!v || (*v != 127 && *v != 125)) return bad_value(a, args[i], "127 or 125");
+      block_range = *v;
+      block_any = true;
     } else if (a == "--threads" && has_value) {
       const auto v = parse_number<int>(args[++i]);
       if (!v || *v < 0) return bad_value(a, args[i], "a non-negative integer");
@@ -148,6 +182,35 @@ int cmd_quantize(const std::vector<std::string>& args) {
   if (format == "int8" && (!recipe_arg.empty() || !keep_arg.empty() || !calib_model.empty() || !hessians_out.empty() || !hessians_in.empty())) {
     std::cerr << "moss-infer quantize: --recipe, --keep, --calib-model and --hessians[-out] need --format nvfp4 or int4\n" << kUsage;
     return 2;
+  }
+  if (block_any) {
+    if (format != "int8") {
+      std::cerr << "moss-infer quantize: the --block-* options write int8_block from bf16 weights: they need --format int8\n" << kUsage;
+      return 2;
+    }
+    quant::BlockSpec spec;
+    spec.block = block_size;
+    const auto scale = quant::parse_block_scale(block_scale);
+    if (!scale) return bad_value("--block-scale", block_scale, "f16, rel8, rel4 or row");
+    spec.scale = *scale;
+    spec.value_bits = block_bits;
+    spec.residual_bits = block_residual;
+    spec.range = static_cast<float>(block_range);
+    spec.group = options.group;
+    if (block_range == 125 && block_bits != 8) {
+      std::cerr << "moss-infer quantize: --block-range 125 is the legacy 8-bit grid; it needs --block-bits 8\n" << kUsage;
+      return 2;
+    }
+    if (spec.group != 256) {
+      std::cerr << "moss-infer quantize: int8_block rotates in 256-column groups; --group must be 256 (or unset)\n" << kUsage;
+      return 2;
+    }
+    std::string why;
+    if (!quant::valid_block_spec(spec, &why)) {
+      std::cerr << "moss-infer quantize: --block-*: " << why << "\n" << kUsage;
+      return 2;
+    }
+    options.block = spec;
   }
   if (format == "int4") {
     options.int4 = true;
@@ -216,6 +279,7 @@ int cmd_quantize(const std::vector<std::string>& args) {
   std::cout << "wrote " << util::path_utf8(output) << " (" << st.bytes_written << " bytes) in " << st.seconds << " s: " << st.quantized
             << " GEMMs quantized";
   if (options.nvfp4) std::cout << " (" << st.nvfp4 << " nvfp4, recipe " << quant::recipe_name(options.nvfp4->recipe) << ")";
+  if (options.block) std::cout << " (" << st.block << " " << quant::describe(*options.block) << ")";
   std::cout << ", " << st.copied << " copied, " << st.decoded << " decoded, " << st.kept_bf16 << " kept bf16";
   if (st.lora_modules > 0) std::cout << ", LoRA merged into " << st.lora_modules;
   std::cout << "\n";

@@ -90,4 +90,21 @@ struct KernelFacts {
 std::vector<KernelFacts> int8_kernel_facts();
 std::vector<KernelFacts> attention_kernel_facts();
 
+// The block-scaled INT8 kernel's tile (a separate 8-warp instantiation; see quant::Int8Operands for the operand
+// contract), and a test support entry that proves col_of (the accumulator iterator's column map the block fold uses)
+// against the iterator's own store of a ramp fragment:
+//   cols:   [kInt8BlockThreads * kInt8BlockAccumElements] int, per thread the column of each accumulator element;
+//   stored: [kInt8BlockTileM, lds] float, the same fragments stored through MmaVoltaTensorOpAccumulatorTileIterator,
+//           each element tagged (warp * 32 + lane) * kInt8BlockAccumElements + idx. lds >= kInt8BlockTileN.
+inline constexpr int kInt8BlockTileM = 128;
+inline constexpr int kInt8BlockTileN = 128;
+inline constexpr int kInt8BlockThreads = 256;
+inline constexpr int kInt8BlockAccumElements = 64;
+void int8_block_col_map(int* cols, float* stored, std::int64_t lds, cudaStream_t stream);
+
+// Test support: the exact per-block MMA partials of the tile at (m0, n0) = (0, 0), before any block factor is applied.
+// partials is [nb][kInt8BlockTileM][lds] floats (each an exact integer), nb = k / block, lds >= kInt8BlockTileN.
+// Runs one CTA: use m, n <= the tile for a cheap reference.
+void int8_block_partials(const quant::Int8Operands& op, float* partials, std::int64_t lds, cudaStream_t stream);
+
 }  // namespace mi::kernels::sm70

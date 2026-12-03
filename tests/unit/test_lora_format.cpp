@@ -359,7 +359,9 @@ TEST(LoraMerge, RequantizeInt8ConvRot) {
   add_merged_rows(s, "layers.3.proj.ffn_down", 0, n, deq.data());
   std::vector<std::int8_t> want_q(q.size());
   std::vector<float> want_s(sc.size());
-  ASSERT_TRUE(quant::quantize_convrot_rows(deq.data(), n, k, 256, want_q.data(), want_s.data()));
+  // The merge requantizes on merge_quant_range() (125 by default), not the quantizer's 127 default: the reference
+  // must use the same grid or it compares two different scales.
+  ASSERT_TRUE(quant::quantize_convrot_rows(deq.data(), n, k, 256, want_q.data(), want_s.data(), merge_quant_range()));
   std::vector<std::int8_t> got_q = q;
   std::vector<float> got_s = sc;
   EXPECT_EQ(merge_requantize_int8(s, "layers.3.proj.ffn_down", got_q.data(), got_s.data(), n, k, 256, 4), 1);
@@ -633,6 +635,57 @@ TEST(LoraFormat, PlacementPerModule) {
   EXPECT_EQ(mi::lora::parse_placement("side_branch"), Placement::kSideBranch);
   EXPECT_STREQ(mi::lora::placement_name(Placement::kDefault), "default");
   EXPECT_THROW(mi::lora::parse_placement("auto"), std::invalid_argument);
+}
+
+// A block base (int8_block) is a first-class merge base: a plain low-rank adapter stays on the side branch under the
+// default placement, merges under merge (with the requantization warning, as INT8 ConvRot), and a DoRA adapter (which
+// the block policies cannot express) is refused naming the base.
+TEST(LoraFormat, BlockBasePlacement) {
+  TempDir dir("lora_block_place");
+  write_st(dir.path() / "plain.safetensors",
+           low_rank("transformer.layers.0.proj.q", ".lora_A.weight", ".lora_B.weight", kD, kD, 4, 21));
+  const auto base = [](std::string_view m) {
+    return m.starts_with("layers.0.") ? mi::lora::BaseFormat::kInt8Block : mi::lora::BaseFormat::kBf16;
+  };
+  const auto open = [&](const char* file, mi::lora::Placement p) {
+    LoadOptions o;
+    o.placement = p;
+    o.base_format = base;
+    return open1(dir.path() / file, 1.0f, o);
+  };
+  using mi::lora::Placement;
+  {
+    const LoraStack s = open("plain.safetensors", Placement::kDefault);
+    EXPECT_FALSE(s.adapters_of("layers.0.proj.q").at(0)->side_branch);
+    EXPECT_EQ(s.merge_modules(), std::vector<std::string>{"layers.0.proj.q"});
+    EXPECT_TRUE(s.reports()[0].warnings.empty());
+  }
+  {
+    const LoraStack s = open("plain.safetensors", Placement::kMerge);
+    EXPECT_FALSE(s.adapters_of("layers.0.proj.q").at(0)->side_branch);
+    EXPECT_EQ(s.merge_modules(), std::vector<std::string>{"layers.0.proj.q"});
+    EXPECT_TRUE(s.reports()[0].warnings.empty());
+  }
+  // A block base has no side-branch GEMM (the block scale lives in the block GEMM): the placement is refused.
+  try {
+    open("plain.safetensors", Placement::kSideBranch);
+    ADD_FAILURE() << "a side-branch adapter on an int8_block base should be refused";
+  } catch (const LoraError& e) {
+    EXPECT_NE(std::string(e.what()).find("int8_block"), std::string::npos) << e.what();
+  }
+  // A DoRA adapter on the block base: refused with the block base named.
+  std::vector<StTensor> dora_block = low_rank("transformer.layers.0.proj.q", ".lora_A.weight", ".lora_B.weight", kD, kD, 4, 24);
+  std::vector<float> mag = randn(kD, 25, 0.1f);
+  for (float& v : mag) v = std::fabs(v) + 1.0f;
+  dora_block.push_back({"transformer.layers.0.proj.q.dora_scale", DType::kF32, {kD}, mag});
+  write_st(dir.path() / "dora_block.safetensors", dora_block);
+  try {
+    open("dora_block.safetensors", Placement::kMerge);
+    ADD_FAILURE() << "a DoRA adapter merged into an int8_block base should be refused";
+  } catch (const LoraError& e) {
+    EXPECT_NE(std::string(e.what()).find("int8_block"), std::string::npos) << e.what();
+  }
+  EXPECT_STREQ(mi::lora::merge_scheme_name(mi::lora::MergeScheme::kTotalDither), "total-dither");
 }
 
 // PristineWeights: a strength change re-merges from the kept base weights; strength 0 restores them bit for bit.

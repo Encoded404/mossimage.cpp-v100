@@ -10,7 +10,9 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <random>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -29,6 +31,7 @@
 #include "models/lora/side_branch.h"
 #include "test_lora_util.h"
 #include "test_util.h"
+#include "weights/quant/block_format.h"
 #include "weights/quant/quant_codec.h"
 
 namespace mi::lora {
@@ -813,6 +816,156 @@ TEST(LoraKernels, DeviceInt8MergeEqualsHostMerge) {
     EXPECT_EQ(dq.get<std::int8_t>(), q);
     EXPECT_EQ(ds.get<float>(), scale);
   }
+}
+
+
+// A block base's device total / total-dither / delta / delta-dither / full merges give the host merges' bits: q, scale
+// and frac exactly. rel8 (the production candidate) carries the total/delta policies and f16 the requantizing one; the
+// same three adapters as the INT8 parity test (ranks 8, 40 and 5, a fused-qkv row offset, an alpha), the weight on the
+// device and in pinned host memory with a chunked scratch.
+TEST(LoraKernels, DeviceBlockMergeEqualsHostBlockMerge) {
+  REQUIRE_GPU();
+  constexpr std::int64_t kD = 3072;
+  mi::testing::TempDir dir("lora_device_merge_block");
+  const auto low_rank = [](const std::string& p, std::int64_t n, std::int64_t k, std::int64_t r, std::uint32_t seed,
+                           float alpha) {
+    std::vector<StTensor> t{{p + ".lora_down.weight", DType::kBF16, {r, k}, randn(static_cast<std::size_t>(r * k), seed, 0.3f)},
+                            {p + ".lora_up.weight", DType::kF32, {n, r}, randn(static_cast<std::size_t>(n * r), seed + 1, 0.3f)}};
+    if (alpha >= 0) t.push_back({p + ".alpha", DType::kF32, {}, {alpha}});
+    return t;
+  };
+  std::vector<StTensor> a = low_rank("diffusion_model.layers.3.proj.qkv", 3 * kD, kD, 8, 11, 3.0f);
+  for (auto& x : low_rank("diffusion_model.layers.3.proj.k", kD, kD, 40, 13, -1)) a.push_back(x);
+  write_st(dir.path() / "a.safetensors", a);
+  write_st(dir.path() / "b.safetensors", low_rank("diffusion_model.layers.3.proj.k", kD, kD, 5, 17, 2.0f));
+  const LoraSpec specs[] = {{dir.path() / "a.safetensors", 0.7f}, {dir.path() / "b.safetensors", -1.3f}};
+  LoadOptions opt;
+  opt.placement = Placement::kMerge;
+  opt.int8_block_gemms = true;
+  LoraStack s(specs, moss_dit_targets(), opt);
+  const std::string module = "layers.3.proj.k";
+  ASSERT_EQ(s.adapters_of(module).size(), 3u);
+
+  const std::vector<float> w = randn(static_cast<std::size_t>(kD * kD), 19, 0.5f);
+  const auto make_spec = [](quant::BlockScale scale) {
+    quant::BlockSpec spec;
+    spec.block = 64;
+    spec.scale = scale;
+    spec.value_bits = 8;
+    spec.residual_bits = 0;
+    spec.range = 127.0f;
+    spec.group = 256;
+    return spec;
+  };
+  const auto parity = [&](const quant::BlockSpec& spec) {
+    ASSERT_TRUE(quant::valid_block_spec(spec));
+    ASSERT_TRUE(device_mergeable_block(s, module, spec));
+    quant::BlockTensor pristine;
+    ASSERT_TRUE(quant::quantize_convrot_block_rows(w.data(), kD, kD, spec, pristine));
+    const std::vector<float> old_strengths = {0.7f, -1.3f};
+    const std::size_t full = device_merge_block_full_scratch(s, module, spec, false);
+    const std::size_t full_delta = device_merge_block_delta_full_scratch(s, module, spec, false, old_strengths);
+    DeviceBuffer scratch(std::max(full, full_delta));
+    const std::size_t full_bytes = std::max(full, full_delta);
+    const auto device = [&](quant::BlockTensor& host, bool dither, int mode, std::span<const float> old) {
+      Dev dq(host.q, mi::DType::kI8, {kD, kD});
+      Dev ds(host.scale, mi::DType::kF16, {static_cast<std::int64_t>(host.scale.size())});
+      Dev df(host.frac.empty() ? std::vector<std::uint8_t>{0} : host.frac, mi::DType::kU8,
+             {static_cast<std::int64_t>(host.frac.empty() ? 1 : host.frac.size())});
+      auto* const q = static_cast<std::int8_t*>(dq.t.data);
+      const auto* const sc = reinterpret_cast<const std::uint16_t*>(ds.t.data);
+      const auto* const frac = host.frac.empty() ? nullptr : static_cast<const std::uint8_t*>(df.t.data);
+      if (mode == 0) {
+        merge_block_total_device(s, module, q, sc, frac, spec, dither, false, scratch.get(), full_bytes, nullptr);
+      } else if (mode == 1) {
+        merge_block_delta_device(s, module, q, sc, frac, spec, old, dither, false, scratch.get(), full_bytes, nullptr);
+      } else {
+        merge_block_full_device(s, module, q, sc, frac, spec, false, scratch.get(), full_bytes, nullptr);
+      }
+      return std::make_tuple(dq.get<std::int8_t>(), ds.get<std::uint16_t>(),
+                             host.frac.empty() ? std::vector<std::uint8_t>{} : df.get<std::uint8_t>());
+    };
+    // total, plain and dithered
+    for (const bool dither : {false, true}) {
+      quant::BlockTensor want = pristine;
+      ASSERT_EQ(merge_total_block(s, module, pristine, want, dither), 3);
+      quant::BlockTensor got = pristine;
+      const auto [q, sc, fr] = device(got, dither, 0, {});
+      EXPECT_EQ(q, want.q) << quant::describe(spec) << " total dither=" << dither;
+      EXPECT_EQ(sc, want.scale) << quant::describe(spec) << " total dither=" << dither;
+      EXPECT_EQ(fr, want.frac) << quant::describe(spec) << " total dither=" << dither;
+    }
+    // delta from a state the previous policy merged at strength 0.7 / -1.3, to 0.35 / -0.65
+    quant::BlockTensor cur = pristine;
+    ASSERT_EQ(merge_requantize_block(s, module, pristine, cur), 3);
+    s.set_strength(0, 0.35f);
+    s.set_strength(1, -0.65f);
+    for (const bool dither : {false, true}) {
+      quant::BlockTensor want = cur;
+      ASSERT_EQ(merge_delta_block(s, module, pristine, want, old_strengths, dither), 3);
+      quant::BlockTensor got = cur;
+      const auto [q, sc, fr] = device(got, dither, 1, old_strengths);
+      EXPECT_EQ(q, want.q) << quant::describe(spec) << " delta dither=" << dither;
+      EXPECT_EQ(sc, want.scale) << quant::describe(spec) << " delta dither=" << dither;
+      EXPECT_EQ(fr, want.frac) << quant::describe(spec) << " delta dither=" << dither;
+    }
+    s.set_strength(0, 0.7f);
+    s.set_strength(1, -1.3f);
+    // full (refresh keep): the requantizing policy on the pristine base. A refit/headroom env is a host-only policy.
+    if (block_merge_refresh() == quant::MergeOptions::Refresh::kKeep) {
+    quant::BlockTensor want = pristine;
+    ASSERT_EQ(merge_requantize_block(s, module, pristine, want), 3);
+    quant::BlockTensor got = pristine;
+    const auto [q, sc, fr] = device(got, false, 2, {});
+    EXPECT_EQ(q, want.q) << quant::describe(spec) << " full";
+    EXPECT_EQ(sc, want.scale) << quant::describe(spec) << " full";
+    EXPECT_EQ(fr, want.frac) << quant::describe(spec) << " full";
+    }
+    // Pinned host memory, chunks of about 100 rows.
+    {
+      const std::size_t small = device_merge_block_min_scratch(s, module, spec, true) +
+                                static_cast<std::size_t>(100) * (53 * 4 + static_cast<std::size_t>(kD) + 96 + 48);
+      std::int8_t* pinned_q = nullptr;
+      std::uint16_t* pinned_s = nullptr;
+      std::uint8_t* pinned_f = nullptr;
+      MI_CUDA_CHECK(cudaMallocHost(&pinned_q, pristine.q.size()));
+      MI_CUDA_CHECK(cudaMallocHost(&pinned_s, pristine.scale.size() * 2));
+      if (!pristine.frac.empty()) MI_CUDA_CHECK(cudaMallocHost(&pinned_f, pristine.frac.size()));
+      std::copy(pristine.q.begin(), pristine.q.end(), pinned_q);
+      std::copy(pristine.scale.begin(), pristine.scale.end(), pinned_s);
+      if (pinned_f != nullptr) std::copy(pristine.frac.begin(), pristine.frac.end(), pinned_f);
+      quant::BlockTensor want_total = pristine;
+      ASSERT_EQ(merge_total_block(s, module, pristine, want_total, false), 3);
+      DeviceBuffer sb(small);
+      EXPECT_EQ(merge_block_total_device(s, module, pinned_q, pinned_s, pinned_f, spec, false, true, sb.get(), small,
+                                         nullptr),
+                3);
+      EXPECT_TRUE(std::equal(want_total.q.begin(), want_total.q.end(), pinned_q));
+      EXPECT_TRUE(std::equal(pristine.scale.begin(), pristine.scale.end(), pinned_s));  // never written
+      if (pinned_f != nullptr) {
+        EXPECT_TRUE(std::equal(pristine.frac.begin(), pristine.frac.end(), pinned_f));
+      }
+      MI_CUDA_CHECK(cudaFreeHost(pinned_q));
+      MI_CUDA_CHECK(cudaFreeHost(pinned_s));
+      if (pinned_f != nullptr) MI_CUDA_CHECK(cudaFreeHost(pinned_f));
+    }
+    // Strength 0 everywhere: nothing to merge, every byte untouched.
+    s.set_strength(0, 0.0f);
+    s.set_strength(1, 0.0f);
+    {
+      Dev dq(pristine.q, mi::DType::kI8, {kD, kD});
+      Dev ds(pristine.scale, mi::DType::kF16, {static_cast<std::int64_t>(pristine.scale.size())});
+      EXPECT_EQ(merge_block_total_device(s, module, static_cast<std::int8_t*>(dq.t.data),
+                                         reinterpret_cast<const std::uint16_t*>(ds.t.data), nullptr, spec, false, false,
+                                         scratch.get(), full, nullptr),
+                0);
+      EXPECT_EQ(dq.get<std::int8_t>(), pristine.q);
+    }
+    s.set_strength(0, 0.7f);
+    s.set_strength(1, -1.3f);
+  };
+  parity(make_spec(quant::BlockScale::kRel8));
+  parity(make_spec(quant::BlockScale::kF16));
 }
 
 }  // namespace

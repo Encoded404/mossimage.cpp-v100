@@ -226,6 +226,7 @@ const char* merge_scheme_name(MergeScheme s) {
     case MergeScheme::kTotal: return "total";
     case MergeScheme::kDelta: return "delta";
     case MergeScheme::kDeltaDither: return "delta-dither";
+    case MergeScheme::kTotalDither: return "total-dither";
   }
   return "pristine";
 }
@@ -233,11 +234,16 @@ const char* merge_scheme_name(MergeScheme s) {
 MergeScheme merge_scheme() {
   static const MergeScheme scheme = [] {
     const char* const v = std::getenv("MI_LORA_REMERGE");
-    if (v == nullptr || *v == '\0' || std::string(v) == "pristine") return MergeScheme::kPristine;
+    if (v == nullptr || *v == '\0' || std::string(v) == "pristine" || std::string(v) == "full") {
+      return MergeScheme::kPristine;
+    }
     if (std::string(v) == "total") return MergeScheme::kTotal;
+    if (std::string(v) == "total-dither") return MergeScheme::kTotalDither;
     if (std::string(v) == "delta") return MergeScheme::kDelta;
     if (std::string(v) == "delta-dither") return MergeScheme::kDeltaDither;
-    throw LoraError("mi::lora: MI_LORA_REMERGE must be pristine, total, delta or delta-dither, got '" + std::string(v) + "'");
+    throw LoraError(
+        "mi::lora: MI_LORA_REMERGE must be pristine (or full), total, total-dither, delta or delta-dither, got '" +
+        std::string(v) + "'");
   }();
   return scheme;
 }
@@ -249,6 +255,46 @@ float merge_quant_range() {
     return r;
   }();
   return range;
+}
+
+int block_merge_clip() {
+  static const int clip = [] {
+    const char* const v = std::getenv("MI_LORA_BLOCK_CLIP");
+    if (v == nullptr || *v == '\0') return 0;
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < 0 || n > 127) {
+      throw LoraError("mi::lora: MI_LORA_BLOCK_CLIP must be an integer in [0, 127] (0 = the spec's limit), got '" +
+                      std::string(v) + "'");
+    }
+    return static_cast<int>(n);
+  }();
+  return clip;
+}
+
+quant::MergeOptions::Refresh block_merge_refresh() {
+  static const quant::MergeOptions::Refresh refresh = [] {
+    const char* const v = std::getenv("MI_LORA_BLOCK_REFRESH");
+    if (v == nullptr || *v == '\0' || std::string(v) == "keep") return quant::MergeOptions::Refresh::kKeep;
+    if (std::string(v) == "refit") return quant::MergeOptions::Refresh::kRefit;
+    if (std::string(v) == "headroom") return quant::MergeOptions::Refresh::kHeadroom;
+    throw LoraError("mi::lora: MI_LORA_BLOCK_REFRESH must be keep, refit or headroom, got '" + std::string(v) + "'");
+  }();
+  return refresh;
+}
+
+float block_merge_headroom() {
+  static const float headroom = [] {
+    const char* const v = std::getenv("MI_LORA_BLOCK_HEADROOM");
+    if (v == nullptr || *v == '\0') return 1.0f;
+    char* end = nullptr;
+    const double d = std::strtod(v, &end);
+    if (end == v || *end != '\0' || !std::isfinite(d) || !(d >= 1.0)) {
+      throw LoraError("mi::lora: MI_LORA_BLOCK_HEADROOM must be a number >= 1, got '" + std::string(v) + "'");
+    }
+    return static_cast<float>(d);
+  }();
+  return headroom;
 }
 
 namespace {
@@ -280,6 +326,92 @@ void add_low_rank_delta(const LoraStack& stack, std::string_view module, std::in
       quant::lora_merge_row(buf + i * a->k, a->k, up.data() + i * a->rank, down.data(), a->rank, coef, acc.data());
     }
   }
+}
+
+// ---- block base (quant::BlockTensor) ---------------------------------------------------------------------------
+
+// The adapters a block merge takes: the integer-step subset (additive low rank, no bias delta). DoRA is non-linear in
+// the strength and would need the row decomposition per adapter, which a block base's single total delta cannot carry.
+void check_block_merge(const LoraStack& stack, std::string_view module) {
+  for (const Adapter* a : stack.adapters_of(module)) {
+    if (a->side_branch) continue;
+    if (a->dora.has_value() || a->bias_diff || a->kind != AdapterKind::kLowRank) {
+      fail("'" + std::string(module) +
+           "' has an adapter a block base does not take (DoRA, a bias delta, or not low rank)");
+    }
+  }
+}
+
+// The merge's absolute code limit (quant::merge_block's rule): the spec's grid, capped by the storage's range.
+int block_clip_limit(const quant::BlockSpec& spec, int clip) {
+  const int storage_max = spec.value_bits == 8 ? 127 : (1 << (spec.value_bits - 1)) - 1;
+  const int requested = clip == 0 ? (spec.value_bits == 8 ? static_cast<int>(spec.range) : storage_max) : clip;
+  return std::min(requested, storage_max);
+}
+
+// A block tensor's code at (row, col), for value_bits 8 or the packed low-bit-first two's-complement layout
+// (quant::BlockTensor's storage; the merge needs to add integer steps to it).
+int block_code(const quant::BlockTensor& t, std::int64_t row, std::int64_t col) {
+  if (t.spec.value_bits == 8) return static_cast<int>(t.q[static_cast<std::size_t>(row * t.k + col)]);
+  const std::int64_t row_bytes = (t.k * t.spec.value_bits + 7) / 8;
+  const auto* const base = reinterpret_cast<const std::uint8_t*>(t.q.data()) + row * row_bytes;
+  const std::int64_t bit = col * t.spec.value_bits;
+  const std::int64_t byte = bit >> 3;
+  const int shift = static_cast<int>(bit & 7);
+  std::uint32_t value = base[byte];
+  if (shift + t.spec.value_bits > 8) value |= static_cast<std::uint32_t>(base[byte + 1]) << 8;
+  const int bits = t.spec.value_bits;
+  value = (value >> static_cast<unsigned>(shift)) & ((1u << static_cast<unsigned>(bits)) - 1u);
+  return (value & (1u << static_cast<unsigned>(bits - 1))) != 0
+             ? static_cast<int>(value) - (1 << bits)
+             : static_cast<int>(value);
+}
+
+void set_block_code(quant::BlockTensor& t, std::int64_t row, std::int64_t col, int code) {
+  if (t.spec.value_bits == 8) {
+    t.q[static_cast<std::size_t>(row * t.k + col)] = static_cast<std::int8_t>(code);
+    return;
+  }
+  const std::int64_t row_bytes = (t.k * t.spec.value_bits + 7) / 8;
+  auto* const base = reinterpret_cast<std::uint8_t*>(t.q.data()) + row * row_bytes;
+  const std::int64_t bit = col * t.spec.value_bits;
+  const std::int64_t byte = bit >> 3;
+  const int shift = static_cast<int>(bit & 7);
+  const int bits = t.spec.value_bits;
+  const std::uint32_t mask = ((1u << static_cast<unsigned>(bits)) - 1u) << static_cast<unsigned>(shift);
+  std::uint32_t value = base[byte];
+  if (shift + bits > 8) value |= static_cast<std::uint32_t>(base[byte + 1]) << 8;
+  value = (value & ~mask) | ((static_cast<std::uint32_t>(code) << static_cast<unsigned>(shift)) & mask);
+  base[byte] = static_cast<std::uint8_t>(value & 0xFFu);
+  if (shift + bits > 8) base[byte + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+}
+
+// quant::merge_block's rounded integer step (nearbyint, bounded before the int conversion).
+int rounded_block_step(float scaled) {
+  return static_cast<int>(std::clamp(std::nearbyint(scaled), -1.0e9f, 1.0e9f));
+}
+
+// The stack's additive low-rank delta with per-file `strengths`, rotated into the code basis (block-major over rows).
+void rotated_low_rank_delta(const LoraStack& stack, std::string_view module, std::int64_t n, std::int64_t k, int group,
+                            const float* strengths, std::vector<float>& out, int threads) {
+  out.assign(static_cast<std::size_t>(n * k), 0.0f);
+  quant::parallel_for(n, threads, [&](std::int64_t begin, std::int64_t end) {
+    std::vector<float> buf(static_cast<std::size_t>(kDeltaRowBlock * k));
+    std::vector<float> rot(static_cast<std::size_t>(kDeltaRowBlock * k));
+    for (std::int64_t r0 = begin; r0 < end; r0 += kDeltaRowBlock) {
+      const std::int64_t rows = std::min(kDeltaRowBlock, end - r0);
+      std::fill(buf.begin(), buf.begin() + rows * k, 0.0f);
+      add_low_rank_delta(stack, module, r0, rows, strengths, buf.data());
+      quant::convrot_rows(buf.data(), rows, k, group, rot.data());
+      std::copy(rot.begin(), rot.begin() + rows * k, out.begin() + r0 * k);
+    }
+  });
+}
+
+std::vector<float> current_strengths(const LoraStack& stack) {
+  std::vector<float> s(static_cast<std::size_t>(stack.files()));
+  for (int i = 0; i < stack.files(); ++i) s[static_cast<std::size_t>(i)] = stack.strength(i);
+  return s;
 }
 
 }  // namespace
@@ -369,7 +501,7 @@ bool integer_merge_supported(const LoraStack& stack, std::string_view module) {
 }
 
 int merge_total_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, const float* scale,
-                     std::int64_t n, std::int64_t k, int group, int threads) {
+                     std::int64_t n, std::int64_t k, int group, int threads, bool dither) {
   target(stack, module, n, k);
   if (group != 0 && (!quant::valid_convrot_group(group) || k % group != 0)) {
     fail("invalid ConvRot group " + std::to_string(group) + " for '" + std::string(module) + "'");
@@ -401,8 +533,9 @@ int merge_total_int8(const LoraStack& stack, std::string_view module, std::int8_
         const float s = scale[r0 + i];
         if (!(std::isfinite(s) && s > 0.0f)) fail("'" + std::string(module) + "' has an invalid scale");
         for (std::int64_t c = 0; c < k; ++c) {
-          const std::int64_t at = (r0 + i) * k + c;
-          const int step = static_cast<int>(std::nearbyint(src[i * k + c] / s));
+          const int64_t at = (r0 + i) * k + c;
+          const float u = dither ? merge_dither(static_cast<int>(r0 + i), static_cast<int>(c)) : 0.0f;
+          const int step = static_cast<int>(std::nearbyint(src[i * k + c] / s + u));
           const int v = std::clamp(static_cast<int>(q[at]) + step, -128, 127);
           q[at] = static_cast<std::int8_t>(v);
         }
@@ -471,6 +604,131 @@ int merge_delta_int8(const LoraStack& stack, std::string_view module, std::int8_
   return adapters;
 }
 
+BlockBase block_base(const quant::BlockTensor& t) {
+  BlockBase b;
+  b.spec = t.spec;
+  b.n = t.n;
+  b.k = t.k;
+  b.nb = t.nb;
+  b.q = const_cast<std::int8_t*>(t.q.data());
+  b.scale = const_cast<std::uint16_t*>(t.scale.data());
+  b.frac = t.frac.empty() ? nullptr : const_cast<std::uint8_t*>(t.frac.data());
+  b.residual = t.residual.empty() ? nullptr : const_cast<std::uint8_t*>(t.residual.data());
+  b.residual_scale = t.residual_scale.empty() ? nullptr : const_cast<std::uint16_t*>(t.residual_scale.data());
+  return b;
+}
+
+int merge_requantize_block(const LoraStack& stack, std::string_view module, const quant::BlockTensor& pristine,
+                           quant::BlockTensor& cur, int threads) {
+  target(stack, module, pristine.n, pristine.k);
+  check_block_merge(stack, module);
+  const std::vector<Prepared> ps = prepare(stack, module, false);
+  cur = pristine;
+  if (ps.empty()) return 0;
+  std::vector<float> rot;
+  const std::vector<float> strengths = current_strengths(stack);
+  rotated_low_rank_delta(stack, module, pristine.n, pristine.k, pristine.spec.group, strengths.data(), rot, threads);
+  quant::MergeOptions options;
+  options.mode = quant::MergeOptions::Mode::kFull;
+  options.strength = 1.0f;  // the coefficients (strengths included) are in the delta already
+  options.clip = block_merge_clip();
+  options.refresh = block_merge_refresh();
+  options.headroom = block_merge_headroom();
+  bool ok = false;
+  quant::merge_block(pristine, cur, rot.data(), options, &ok);
+  if (!ok) fail("merged weight of '" + std::string(module) + "' is not finite");
+  return static_cast<int>(ps.size());
+}
+
+int merge_total_block(const LoraStack& stack, std::string_view module, const quant::BlockTensor& pristine,
+                      quant::BlockTensor& cur, bool dither, int threads) {
+  target(stack, module, pristine.n, pristine.k);
+  check_block_merge(stack, module);
+  const std::vector<Prepared> ps = prepare(stack, module, false);
+  if (pristine.spec.residual_bits != 0) fail("'" + std::string(module) + "' has a residual plane: the total block merge cannot rewrite it");
+  cur = pristine;
+  if (ps.empty()) return 0;
+  std::vector<float> rot;
+  const std::vector<float> strengths = current_strengths(stack);
+  rotated_low_rank_delta(stack, module, pristine.n, pristine.k, pristine.spec.group, strengths.data(), rot, threads);
+  quant::MergeOptions options;
+  options.mode = dither ? quant::MergeOptions::Mode::kTotalDither : quant::MergeOptions::Mode::kTotal;
+  options.strength = 1.0f;
+  options.clip = block_merge_clip();
+  bool ok = false;
+  quant::merge_block(pristine, cur, rot.data(), options, &ok);
+  if (!ok) fail("merged weight of '" + std::string(module) + "' is not finite");
+  return static_cast<int>(ps.size());
+}
+
+int merge_delta_block(const LoraStack& stack, std::string_view module, const quant::BlockTensor& pristine,
+                      quant::BlockTensor& cur, std::span<const float> old_strengths, bool dither, int threads) {
+  target(stack, module, pristine.n, pristine.k);
+  check_block_merge(stack, module);
+  if (old_strengths.size() != static_cast<std::size_t>(stack.files())) {
+    fail("merge_delta_block: expected " + std::to_string(stack.files()) + " old strengths, got " +
+         std::to_string(old_strengths.size()));
+  }
+  if (cur.spec != pristine.spec || cur.n != pristine.n || cur.k != pristine.k) {
+    fail("merge_delta_block: '" + std::string(module) + "' has a different spec/shape than its pristine copy");
+  }
+  if (pristine.spec.residual_bits != 0) fail("'" + std::string(module) + "' has a residual plane: the delta block merge cannot rewrite it");
+  const std::vector<float> cur_strengths = current_strengths(stack);
+  int adapters = 0;
+  for (const Adapter* a : stack.adapters_of(module)) {
+    if (a->side_branch || a->dora.has_value() || a->kind != AdapterKind::kLowRank || a->bias_diff) continue;
+    const float alpha = static_cast<float>(a->alpha_scale);
+    if (cur_strengths[static_cast<std::size_t>(a->lora)] * alpha != 0.0f ||
+        old_strengths[static_cast<std::size_t>(a->lora)] * alpha != 0.0f) {
+      ++adapters;
+    }
+  }
+  if (adapters == 0) return 0;
+  std::vector<float> rnew, rold;
+  rotated_low_rank_delta(stack, module, cur.n, cur.k, cur.spec.group, cur_strengths.data(), rnew, threads);
+  rotated_low_rank_delta(stack, module, cur.n, cur.k, cur.spec.group, old_strengths.data(), rold, threads);
+  std::vector<float> steps;
+  quant::block_steps(cur, steps);
+  const int limit = block_clip_limit(cur.spec, block_merge_clip());
+  quant::parallel_for(cur.n, threads, [&](std::int64_t begin, std::int64_t end) {
+    for (std::int64_t r = begin; r < end; ++r) {
+      for (std::int64_t b = 0; b < cur.nb; ++b) {
+        const float step = steps[static_cast<std::size_t>(b * cur.n + r)];
+        const std::int64_t first = b * cur.spec.block;
+        const std::int64_t last = first + cur.spec.block;
+        for (std::int64_t c = first; c < last; ++c) {
+          const float u = dither ? merge_dither(static_cast<int>(r), static_cast<int>(c)) : 0.0f;
+          const std::int64_t at = r * cur.k + c;
+          int step_code = 0;
+          if (step > 0.0f && std::isfinite(step)) {  // a zero/non-finite step has no representable update
+            step_code = rounded_block_step(rnew[static_cast<std::size_t>(at)] / step + u) -
+                        rounded_block_step(rold[static_cast<std::size_t>(at)] / step + u);
+          }
+          const int value = std::clamp(block_code(cur, r, c) + step_code, -limit, limit);
+          set_block_code(cur, r, c, value);
+        }
+      }
+    }
+  });
+  return adapters;
+}
+
+namespace {
+
+// The scheme PristineWeights::remerge_block runs: the total policies where the block takes them (no residual plane),
+// else the requantizing one. kDelta is not a load-time policy here (it needs the old strengths, which remerge_lora_modules
+// carries), so it falls back to the requantizing merge as the INT8 paths do.
+int block_remerge(const LoraStack& stack, std::string_view module, const quant::BlockTensor& pristine,
+                  quant::BlockTensor& cur, int threads) {
+  const MergeScheme scheme = merge_scheme();
+  if ((scheme == MergeScheme::kTotal || scheme == MergeScheme::kTotalDither) && pristine.spec.residual_bits == 0) {
+    return merge_total_block(stack, module, pristine, cur, scheme == MergeScheme::kTotalDither, threads);
+  }
+  return merge_requantize_block(stack, module, pristine, cur, threads);
+}
+
+}  // namespace
+
 void PristineWeights::keep_bf16(const std::string& module, const std::uint16_t* w, std::int64_t n, std::int64_t k,
                                 const std::uint16_t* bias) {
   if (has(module)) fail("pristine weights of '" + module + "' already kept");
@@ -478,6 +736,7 @@ void PristineWeights::keep_bf16(const std::string& module, const std::uint16_t* 
   Entry e;
   e.n = n;
   e.k = k;
+  e.kind = Entry::Kind::kBf16;
   e.w.assign(w, w + n * k);
   if (bias != nullptr) e.bias.assign(bias, bias + n);
   entries_.emplace_back(module, std::move(e));
@@ -491,10 +750,51 @@ void PristineWeights::keep_int8(const std::string& module, const std::int8_t* q,
   e.n = n;
   e.k = k;
   e.group = group;
-  e.int8 = true;
+  e.kind = Entry::Kind::kInt8;
   e.q.assign(q, q + n * k);
   e.scale.assign(scale, scale + n);
   entries_.emplace_back(module, std::move(e));
+}
+
+void PristineWeights::keep_block(const std::string& module, const BlockBase& b) {
+  if (has(module)) fail("pristine weights of '" + module + "' already kept");
+  std::string why;
+  if (!quant::valid_block_spec(b.spec, &why)) fail("keep_block: " + why);
+  if (b.q == nullptr || b.scale == nullptr || b.n <= 0 || b.k <= 0 || b.nb != b.k / b.spec.block) {
+    fail("keep_block: empty or inconsistent block weight for '" + module + "'");
+  }
+  Entry e;
+  e.n = b.n;
+  e.k = b.k;
+  e.group = b.spec.group;
+  e.kind = Entry::Kind::kBlock;
+  e.block.spec = b.spec;
+  e.block.n = b.n;
+  e.block.k = b.k;
+  e.block.nb = b.nb;
+  e.block.q.assign(static_cast<const std::int8_t*>(b.q),
+                   static_cast<const std::int8_t*>(b.q) + e.block.q_bytes());
+  e.block.scale.assign(static_cast<const std::uint16_t*>(b.scale),
+                       static_cast<const std::uint16_t*>(b.scale) + e.block.scale_count());
+  if (e.block.frac_bytes() > 0) {
+    if (b.frac == nullptr) fail("keep_block: missing frac bytes for '" + module + "'");
+    e.block.frac.assign(static_cast<const std::uint8_t*>(b.frac),
+                        static_cast<const std::uint8_t*>(b.frac) + e.block.frac_bytes());
+  }
+  const std::int64_t residual_bytes =
+      b.spec.residual_bits == 0 ? 0 : (b.n * ((b.k * b.spec.residual_bits + 7) / 8));
+  if (residual_bytes > 0) {
+    if (b.residual == nullptr || b.residual_scale == nullptr) fail("keep_block: missing residual plane for '" + module + "'");
+    e.block.residual.assign(static_cast<const std::uint8_t*>(b.residual),
+                            static_cast<const std::uint8_t*>(b.residual) + residual_bytes);
+    e.block.residual_scale.assign(static_cast<const std::uint16_t*>(b.residual_scale),
+                                  static_cast<const std::uint16_t*>(b.residual_scale) + b.nb * b.n);
+  }
+  entries_.emplace_back(module, std::move(e));
+}
+
+void PristineWeights::keep_block(const std::string& module, const quant::BlockTensor& t) {
+  keep_block(module, block_base(t));
 }
 
 bool PristineWeights::has(std::string_view module) const {
@@ -505,30 +805,41 @@ void PristineWeights::drop(std::string_view module) {
   std::erase_if(entries_, [&](const auto& e) { return e.first == module; });
 }
 
+namespace {
+std::size_t block_bytes(const quant::BlockTensor& t) {
+  return t.q.size() + t.scale.size() * 2 + t.frac.size() + t.residual.size() + t.residual_scale.size() * 2;
+}
+}  // namespace
+
 std::size_t PristineWeights::host_bytes() const {
   std::size_t b = 0;
-  for (const auto& [m, e] : entries_) b += e.w.size() * 2 + e.bias.size() * 2 + e.q.size() + e.scale.size() * 4;
+  for (const auto& [m, e] : entries_) {
+    b += e.w.size() * 2 + e.bias.size() * 2 + e.q.size() + e.scale.size() * 4 + block_bytes(e.block);
+  }
   return b;
 }
 
 std::size_t PristineWeights::host_bytes(std::string_view module) const {
   for (const auto& [m, e] : entries_) {
-    if (m == module) return e.w.size() * 2 + e.bias.size() * 2 + e.q.size() + e.scale.size() * 4;
+    if (m == module) return e.w.size() * 2 + e.bias.size() * 2 + e.q.size() + e.scale.size() * 4 + block_bytes(e.block);
   }
   return 0;
 }
 
-const PristineWeights::Entry& PristineWeights::entry(std::string_view module, bool int8) const {
+const PristineWeights::Entry& PristineWeights::entry(std::string_view module, Entry::Kind kind) const {
   for (const auto& [m, e] : entries_) {
     if (m != module) continue;
-    if (e.int8 != int8) fail("pristine weights of '" + std::string(module) + "' were kept as " + (e.int8 ? "INT8" : "bf16"));
+    if (e.kind != kind) {
+      const char* const kept = e.kind == Entry::Kind::kBf16 ? "bf16" : e.kind == Entry::Kind::kInt8 ? "INT8" : "a block base";
+      fail("pristine weights of '" + std::string(module) + "' were kept as " + kept);
+    }
     return e;
   }
   fail("no pristine weights kept for '" + std::string(module) + "'");
 }
 
 void PristineWeights::restore_bf16(std::string_view module, std::uint16_t* dst, std::uint16_t* dst_bias) const {
-  const Entry& e = entry(module, false);
+  const Entry& e = entry(module, Entry::Kind::kBf16);
   if (dst == nullptr || (dst_bias != nullptr) != !e.bias.empty()) fail("restore_bf16: destination does not match '" + std::string(module) + "'");
   std::copy(e.w.begin(), e.w.end(), dst);
   if (dst_bias != nullptr) std::copy(e.bias.begin(), e.bias.end(), dst_bias);
@@ -536,14 +847,14 @@ void PristineWeights::restore_bf16(std::string_view module, std::uint16_t* dst, 
 
 int PristineWeights::remerge_bf16(const LoraStack& stack, std::string_view module, std::uint16_t* dst,
                                   std::uint16_t* dst_bias, int threads) const {
-  const Entry& e = entry(module, false);
+  const Entry& e = entry(module, Entry::Kind::kBf16);
   if (dst == nullptr || (dst_bias != nullptr) != !e.bias.empty()) fail("remerge_bf16: destination does not match '" + std::string(module) + "'");
   restore_bf16(module, dst, dst_bias);
   return merge_bf16(stack, module, dst, e.n, e.k, dst_bias, threads);
 }
 
 void PristineWeights::restore_int8(std::string_view module, std::int8_t* q, float* scale) const {
-  const Entry& e = entry(module, true);
+  const Entry& e = entry(module, Entry::Kind::kInt8);
   if (q == nullptr || scale == nullptr) fail("restore_int8: null destination for '" + std::string(module) + "'");
   std::copy(e.q.begin(), e.q.end(), q);
   std::copy(e.scale.begin(), e.scale.end(), scale);
@@ -551,11 +862,64 @@ void PristineWeights::restore_int8(std::string_view module, std::int8_t* q, floa
 
 int PristineWeights::remerge_int8(const LoraStack& stack, std::string_view module, std::int8_t* q, float* scale,
                                   int threads) const {
-  const Entry& e = entry(module, true);
+  const Entry& e = entry(module, Entry::Kind::kInt8);
   if (q == nullptr || scale == nullptr) fail("remerge_int8: null destination for '" + std::string(module) + "'");
   std::copy(e.q.begin(), e.q.end(), q);
   std::copy(e.scale.begin(), e.scale.end(), scale);
   return merge_requantize_int8(stack, module, q, scale, e.n, e.k, e.group, threads);
+}
+
+void PristineWeights::restore_block(std::string_view module, const BlockBase& dst) const {
+  const Entry& e = entry(module, Entry::Kind::kBlock);
+  const quant::BlockTensor& t = e.block;
+  if (dst.spec != t.spec || dst.n != t.n || dst.k != t.k || dst.nb != t.nb) {
+    fail("restore_block: destination does not match '" + std::string(module) + "'");
+  }
+  if (dst.q == nullptr || dst.scale == nullptr ||
+      (t.frac_bytes() > 0 && dst.frac == nullptr) ||
+      (t.spec.residual_bits > 0 && (dst.residual == nullptr || dst.residual_scale == nullptr))) {
+    fail("restore_block: null destination for '" + std::string(module) + "'");
+  }
+  std::copy(t.q.begin(), t.q.end(), static_cast<std::int8_t*>(dst.q));
+  std::copy(t.scale.begin(), t.scale.end(), static_cast<std::uint16_t*>(dst.scale));
+  if (!t.frac.empty()) std::copy(t.frac.begin(), t.frac.end(), static_cast<std::uint8_t*>(dst.frac));
+  if (!t.residual.empty()) std::copy(t.residual.begin(), t.residual.end(), static_cast<std::uint8_t*>(dst.residual));
+  if (!t.residual_scale.empty()) {
+    std::copy(t.residual_scale.begin(), t.residual_scale.end(), static_cast<std::uint16_t*>(dst.residual_scale));
+  }
+}
+
+int PristineWeights::remerge_block(const LoraStack& stack, std::string_view module, quant::BlockTensor& dst,
+                                   int threads) const {
+  const Entry& e = entry(module, Entry::Kind::kBlock);
+  if (dst.spec != e.block.spec || dst.n != e.block.n || dst.k != e.block.k || dst.nb != e.block.nb) {
+    fail("remerge_block: destination does not match '" + std::string(module) + "'");
+  }
+  return block_remerge(stack, module, e.block, dst, threads);
+}
+
+int PristineWeights::remerge_block(const LoraStack& stack, std::string_view module, const BlockBase& dst,
+                                   int threads) const {
+  const Entry& e = entry(module, Entry::Kind::kBlock);
+  const quant::BlockTensor& t = e.block;
+  if (dst.spec != t.spec || dst.n != t.n || dst.k != t.k || dst.nb != t.nb) {
+    fail("remerge_block: destination does not match '" + std::string(module) + "'");
+  }
+  if (dst.q == nullptr || dst.scale == nullptr || (t.frac_bytes() > 0 && dst.frac == nullptr) ||
+      (t.spec.residual_bits > 0 && (dst.residual == nullptr || dst.residual_scale == nullptr))) {
+    fail("remerge_block: null destination for '" + std::string(module) + "'");
+  }
+  quant::BlockTensor cur = t;  // the current rows (a delta policy starts from them; restore copies the base over)
+  const int adapters = block_remerge(stack, module, t, cur, threads);
+  BlockBase out = dst;
+  std::copy(cur.q.begin(), cur.q.end(), static_cast<std::int8_t*>(out.q));
+  std::copy(cur.scale.begin(), cur.scale.end(), static_cast<std::uint16_t*>(out.scale));
+  if (!cur.frac.empty()) std::copy(cur.frac.begin(), cur.frac.end(), static_cast<std::uint8_t*>(out.frac));
+  if (!cur.residual.empty()) std::copy(cur.residual.begin(), cur.residual.end(), static_cast<std::uint8_t*>(out.residual));
+  if (!cur.residual_scale.empty()) {
+    std::copy(cur.residual_scale.begin(), cur.residual_scale.end(), static_cast<std::uint16_t*>(out.residual_scale));
+  }
+  return adapters;
 }
 
 }  // namespace mi::lora

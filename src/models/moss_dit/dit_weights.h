@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -99,10 +100,37 @@ struct Nvfp4Linear {
   std::int64_t k() const { return 2 * w.dim(1); }
 };
 
+// A block-scaled INT8 linear (the int8_block format of docs/block-format.md) as its GEMM consumes it. `w` is the
+// stored code plane: I8 [n, k] at 8 value bits, or the packed U8 [n, ceil(k * value_bits / 8)] plane below 8 (which the
+// GEMM refuses: it decodes 8-bit codes only). `scale` is F16 either the [nb, n] block step (scale f16) or the [n] row
+// step (rel8 / rel4 / row); `frac` is the rel8 U8 [nb, n] or rel4 U8 [n, ceil(nb/2)] plane; the residual planes are
+// stored beside the base (the GEMM ignores them; the merges rewrite them). `row_scale_f32` is the kRow case's F16 row
+// step widened to F32 [n]: kRow has no block factor, so it runs the legacy per-row INT8 GEMM, whose scale is float.
+//
+// A fused qkv stores one BlockLinear for the whole [3 * n, k] weight: `parts` = 3 and `rows` = n (the per-part output
+// rows). Its f16/rel8/residual-scale sidecars are the file's part-major arrays ([parts * nb, rows]), its row scale,
+// rel4 nibbles and residual output-row major; the GEMM takes the arrays whole (Int8Operands::frac_parts / frac_rows)
+// rather than expanding them.
+struct BlockLinear {
+  Tensor w;
+  Tensor scale;
+  Tensor frac;
+  Tensor residual;
+  Tensor residual_scale;
+  Tensor row_scale_f32;
+  quant::BlockSpec spec;
+  std::int64_t n = 0, k = 0;
+  int parts = 1;  // fused qkv: 3
+  int rows = 0;   // fused qkv: output rows per part (0 = n / parts)
+  bool empty() const { return w.data == nullptr; }
+  std::int64_t nb() const { return spec.block > 0 ? k / spec.block : 0; }
+};
+
 // Weight views of one block (P:126-148): norms, fused q/k/v, o, fused up/gate and down projections. Each linear is
-// exactly one of bf16 (the Tensor), INT8 ConvRot (the Int8Linear), INT4 ConvRot (the Int4Linear) or NVFP4 (the
-// Nvfp4Linear). q, k and v share one GEMM: fused (qkv / qkv8 / qkv4 / qkv_nvfp4) when they share a precision (NVFP4:
-// and a tensor scale, as the parts of a file's fused proj.qkv do); otherwise qkv_split holds each part.
+// exactly one of bf16 (the Tensor), INT8 ConvRot (the Int8Linear), INT4 ConvRot (the Int4Linear), NVFP4 (the
+// Nvfp4Linear) or block-scaled INT8 (the BlockLinear). q, k and v share one GEMM: fused (qkv / qkv8 / qkv4 /
+// qkv_nvfp4 / qkv_blk) when they share a precision (NVFP4: and a tensor scale, as the parts of a file's fused proj.qkv
+// do); otherwise qkv_split holds each part.
 struct BlockTensors {
   Tensor norm1, norm2, q_norm, k_norm;
   Tensor qkv;  // proj.q/k/v fused along N: [3 * dim, dim]
@@ -112,11 +140,14 @@ struct BlockTensors {
   // qkv_nvfp4: [3 * dim, dim / 2] with the three parts' block scales back to back (whole 128-row tiles: the fused
   // matrix's swizzled scales)
   Nvfp4Linear qkv_nvfp4, o_nvfp4, up_gate_nvfp4, down_nvfp4;
+  // Block-scaled INT8 linears (docs/block-format.md). qkv_blk: [3 * dim, dim] with part-major sidecars.
+  BlockLinear qkv_blk, o_blk, up_gate_blk, down_blk;
   bool qkv_split = false;
   Tensor qkv_part[3];                    // qkv_split: bf16 q, k, v (empty where quantized)
   Int8Linear qkv8_part[3];               // qkv_split: INT8 q, k, v (empty elsewhere)
   Int4Linear qkv4_part[3];               // qkv_split: INT4 q, k, v (empty elsewhere)
   Nvfp4Linear qkv_nvfp4_part[3];         // qkv_split: NVFP4 q, k, v (empty elsewhere)
+  BlockLinear qkv_blk_part[3];           // qkv_split: block-scaled q, k, v (empty elsewhere)
 
   // Some linear of the block is INT4.
   bool int4() const {
@@ -128,9 +159,14 @@ struct BlockTensors {
     return !qkv_nvfp4.empty() || !o_nvfp4.empty() || !up_gate_nvfp4.empty() || !down_nvfp4.empty() ||
            !qkv_nvfp4_part[0].empty() || !qkv_nvfp4_part[1].empty() || !qkv_nvfp4_part[2].empty();
   }
-  // Some linear of the block is INT8, INT4 or NVFP4.
+  // Some linear of the block is block-scaled INT8.
+  bool block() const {
+    return !qkv_blk.empty() || !o_blk.empty() || !up_gate_blk.empty() || !down_blk.empty() || !qkv_blk_part[0].empty() ||
+           !qkv_blk_part[1].empty() || !qkv_blk_part[2].empty();
+  }
+  // Some linear of the block is INT8 ConvRot, INT4 ConvRot, NVFP4 or block-scaled INT8.
   bool quantized() const {
-    return int4() || nvfp4() || !qkv8.empty() || !o8.empty() || !up_gate8.empty() || !down8.empty() ||
+    return int4() || nvfp4() || block() || !qkv8.empty() || !o8.empty() || !up_gate8.empty() || !down8.empty() ||
            !qkv8_part[0].empty() || !qkv8_part[1].empty() || !qkv8_part[2].empty();
   }
 };
@@ -165,14 +201,22 @@ Tensor fuse(const weights::TensorMap& m, const std::vector<std::string>& names, 
 // Whether q, k and v of block `block` run as one GEMM: the same spec (NVFP4: and the same tensor scale). Always for
 // the bundle's bf16 layout (quant == nullptr).
 bool qkv_fused(int block, const quant::QuantIndex* quant);
-// The upload order of block `block`'s group: q, k, v weights (and, when q/k/v share a quantized spec, their scales;
-// NVFP4: their block scales) first, so the fused QKV weight (and scale) is contiguous.
+// The upload order of block `block`'s group: q, k, v weights (and, when q/k/v share a quantized spec, their sidecars
+// part by part; NVFP4: their block scales) first, so the fused QKV weight and each f16/rel8/residual block sidecar are
+// contiguous across the parts. A block linear's rel4 nibbles and kRow row scale are output-row major, so their q/k/v
+// slices are contiguous as rows too.
 std::vector<std::string> block_front(int block, const quant::QuantIndex* quant);
+// The BlockLinear of one int8_block linear from its validated quant::view view: the stored code plane, the F16 block /
+// row step, the frac and residual planes, and (kRow only) the widened F32 row scale `row_scale_f32`. block_views builds
+// every block linear through it; exposed for the converter -> loader -> view -> operands test.
+BlockLinear block_linear(const std::string& module, const quant::QuantWeights& v, const Tensor* row_scale_f32 = nullptr);
 // The views of block `block` out of its uploaded group `m` (any device layout of it: resident or a stream buffer).
 // quant == nullptr: the bundle's bf16 layout. Otherwise every linear goes through quant::view with the spec it is
-// stored as, which must be bf16, INT8 ConvRot G = 256, INT4 ConvRot G = 256 or NVFP4 (std::runtime_error naming the
-// linear otherwise).
-BlockTensors block_views(int block, const weights::TensorMap& m, const quant::QuantIndex* quant);
+// stored as, which must be bf16, INT8 ConvRot G = 256, INT4 ConvRot G = 256, NVFP4 or int8_block (std::runtime_error
+// naming the linear otherwise). `row_scale_f32` is the kRow linears' widened row scale (module -> F32 [n], kept by
+// BlockWeights); a kRow linear without one is refused.
+BlockTensors block_views(int block, const weights::TensorMap& m, const quant::QuantIndex* quant,
+                         const std::map<std::string, Tensor>* row_scale_f32 = nullptr);
 }  // namespace detail
 
 class BlockWeights {
@@ -180,8 +224,13 @@ class BlockWeights {
   // Uploads one weight group into persistent arena memory (the model's loader: cancel checks, stats).
   using Upload = std::function<weights::TensorMap(const weights::WeightGroup&)>;
 
-  // Device bytes of one block group (all blocks have the same layout): the streaming unit.
+  // Device bytes of one block group (all blocks have the same layout): the streaming unit. A block-format file's
+  // sidecars are group tensors, so they are counted here (and by host_bytes) like the weights.
   static std::size_t block_device_bytes(const weights::ModelIndex& index);
+  // Persistent device bytes of the kRow linears' F32 row scales (the stored F16 row step widened for the legacy per-row
+  // GEMM; every block's, resident or streamed, since the scale is tiny and never changes). Reserved for every F16 [n]
+  // .weight_scale tensor of `index`: only kRow allocates them, rel8/rel4 reserve the same bytes unused.
+  static std::size_t row_scale_f32_bytes(const weights::ModelIndex& index);
   // Persistent arena bytes of the resident blocks.
   static std::size_t resident_bytes(const weights::ModelIndex& index, const Residency& residency);
   // Arena stack bytes a streaming forward() adds (min(buffers, streamed blocks) device block buffers); 0 when every
@@ -288,6 +337,8 @@ class BlockWeights {
   std::size_t block_bytes_ = 0;
   std::vector<weights::WeightGroup> ordered_;  // per block, fused tensors first
   std::vector<BlockTensors> resident_;         // per block (empty views when streamed)
+  // kRow linears: the stored F16 row step widened to F32 [n] (module -> device tensor), resident across forwards.
+  std::map<std::string, Tensor> row_scale_f32_;
   std::vector<int> streamed_;                  // streamed block indices, ascending (the sequence)
   std::vector<int> seq_of_;                    // block -> sequence index, -1 when resident
   std::vector<weights::HostGroup> host_;       // kHostPinned: per sequence index

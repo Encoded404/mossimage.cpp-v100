@@ -181,7 +181,10 @@ struct ModelShapes {
   // P6: precision of the block linears and the parameter count (cost model: an INT8 DiT's bytes are no FLOP count).
   Precision dit_precision = Precision::kBf16;
   std::size_t dit_params = 0;
-  double dit_int8_fraction = 1.0;  // kInt8: the INT8 share of the block GEMM FLOPs (< 1 for a mixed file)
+  double dit_int8_fraction = 1.0;  // kInt8: the per-row INT8 ConvRot share of the block GEMM FLOPs (< 1 for a mixed file)
+  // The block-scaled INT8 (int8_block) share of the block GEMM FLOPs; costed at its own measured rate, below the
+  // per-row INT8 speedup (kInt8BlockGemmSpeedFactor). The remainder of the kInt8 precision is bf16.
+  double dit_int8_block_fraction = 0.0;
   // kInt4: the INT4 share (the INT8 share is then dit_int8_fraction, capped at the rest; the remainder is bf16).
   double dit_int4_fraction = 1.0;
   // kNvfp4: the NVFP4 share (the INT8 keep-list share is then dit_int8_fraction, capped at the rest; the remainder is
@@ -261,6 +264,13 @@ struct Workspaces {
 // step split out. That is native INT8 tensor-core work; a device that runs its INT8 GEMMs on fp16 tensor cores (compute
 // capability 7.x) overrides it with Capabilities::int8_gemm_speedup, which only changes estimates, never a result.
 inline constexpr double kInt8GemmSpeedup = 2.7;
+// Block-scaled INT8 (int8_block, docs/block-format.md): the per-block fold costs one fp32 FMA per accumulator element per
+// block on top of the same tensor-core work, so the block GEMM is slower than the per-row INT8 GEMM at every site.
+// Measured on the V100 (8484-row DiT shapes, time relative to the per-row INT8 GEMM, docs/block-format.md's table):
+// the optimized block path is B64 pre-scale at m >= 1024 1.22x (qkv/o 1.23, up_gate 1.20, down 1.27), B128 exact
+// 1.19x, B32 pre 1.37x, and the small-m 64x128 exact path 0.96-1.58x. The production mix (B64 pre at m >= 1024,
+// exact otherwise) is priced at 1.22; TODO: refine per block size once the shapes carry it.
+inline constexpr double kInt8BlockGemmSpeedFactor = 1.0 / 1.22;
 
 // What the engine build implements; the planner only chooses among these.
 struct Capabilities {
@@ -281,6 +291,10 @@ struct Capabilities {
   // The INT8 ConvRot GEMMs' speedup over the bf16 ones (kInt8GemmSpeedup). On compute capability 7.x both run fp16
   // tensor cores and the INT8 path only reads fewer weight bytes, so it is priced at parity there (docs/sm70.md).
   double int8_gemm_speedup = kInt8GemmSpeedup;
+  // The block-scaled INT8 GEMMs' speed relative to the per-row INT8 ones (kInt8BlockGemmSpeedFactor: the optimized
+  // B64 pre-scale factor, 1 / 1.22). It multiplies int8_gemm_speedup for the block share, so the planner never assumes the full row
+  // INT8 speedup for an int8_block DiT. TODO: update with the optimized block kernel's measurement.
+  double int8_block_gemm_speed = kInt8BlockGemmSpeedFactor;
   // P5 CUDA graphs of a wholly resident (or parked) DiT: device memory they hold outside the arena (0: none).
   std::size_t dit_graph_bytes = 0;
   std::size_t dit_ring_bytes = 0;  // P4 pinned host staging of the file source (its readers' rings)

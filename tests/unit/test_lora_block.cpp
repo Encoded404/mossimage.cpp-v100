@@ -40,6 +40,7 @@
 #include "test_lora_util.h"
 #include "test_util.h"
 #include "util/npy.h"
+#include "weights/quant/block_format.h"
 #include "weights/quant/quant_codec.h"
 #include "weights/quant/quant_model.h"
 
@@ -934,6 +935,213 @@ TEST(LoraBlock, MergeSchemeBench) {
                 (2.0 * static_cast<double>(n * k) / (ms * 1e-3)) / 1e9, std::sqrt(err2) / norm(exact),
                 dd > 0 ? dot / dd : 0.0, static_cast<double>(changed) / static_cast<double>(gq.size()));
     std::fflush(stdout);
+  }
+}
+
+
+// The block base's host merge policies (block_format.h / lora.h): total, total-dither, delta, delta-dither and the
+// requantizing pristine one, on a synthetic 3072x3072 block linear, with the alpha and effect error against the exact
+// W + strength·Δ (the bench's metrics). CPU only: no device is needed for the host reference.
+TEST(LoraBlock, BlockMergePoliciesHostAlphaAndError) {
+  constexpr std::int64_t kDim = 3072;
+  constexpr int kGroup = 256;
+  mi::testing::TempDir dir("lora_block_policy");
+  const std::string module = "layers.3.proj.k";
+  const auto low_rank = [&](const std::string& p, std::int64_t n, std::int64_t k, std::int64_t r, std::uint32_t seed,
+                            float alpha) {
+    std::vector<tl::StTensor> t{{p + ".lora_down.weight", weights::DType::kBF16, {r, k}, tl::randn(static_cast<std::size_t>(r * k), seed, 0.1f)},
+                                {p + ".lora_up.weight", weights::DType::kF32, {n, r}, tl::randn(static_cast<std::size_t>(n * r), seed + 1, 0.1f)}};
+    if (alpha >= 0) t.push_back({p + ".alpha", weights::DType::kF32, {}, {alpha}});
+    return t;
+  };
+  tl::write_st(dir.path() / "block_lora.safetensors",
+               low_rank("diffusion_model.layers.3.proj.k", kDim, kDim, 16, 41, 16.0f));
+  const LoraSpec spec_lora{dir.path() / "block_lora.safetensors", 1.0f};
+  LoadOptions opt;
+  opt.placement = Placement::kMerge;
+  opt.base_format = [](std::string_view) { return BaseFormat::kInt8Block; };
+  LoraStack stack(std::span<const LoraSpec>(&spec_lora, 1), moss_dit_targets(), opt);
+  ASSERT_EQ(stack.merge_modules(), std::vector<std::string>{module});
+  ASSERT_FALSE(stack.adapters_of(module).at(0)->side_branch);
+
+  quant::BlockSpec spec;
+  spec.block = 64;
+  spec.scale = quant::BlockScale::kRel8;
+  spec.value_bits = 8;
+  spec.residual_bits = 0;
+  spec.range = 127.0f;
+  spec.group = kGroup;
+  ASSERT_TRUE(quant::valid_block_spec(spec));
+  const std::vector<float> w = tl::randn(static_cast<std::size_t>(kDim * kDim), 71, 0.4f);
+  quant::BlockTensor pristine;
+  ASSERT_TRUE(quant::quantize_convrot_block_rows(w.data(), kDim, kDim, spec, pristine));
+
+  std::vector<float> base(static_cast<std::size_t>(kDim * kDim));
+  quant::dequantize_block_rows(pristine, 0, kDim, base.data());
+  std::vector<float> delta(static_cast<std::size_t>(kDim * kDim), 0.0f);
+  ASSERT_EQ(add_merged_rows(stack, module, 0, kDim, delta.data()), 1);
+  std::vector<float> rot(static_cast<std::size_t>(kDim * kDim));
+  quant::convrot_rows(delta.data(), kDim, kDim, kGroup, rot.data());
+
+  // The effect of a merge: alpha (projection on the exact delta) and its relative error, both on got - base.
+  const auto score = [&](const quant::BlockTensor& t, const std::vector<float>& ideal_delta, const char* what,
+                         double* alpha, double* err) {
+    std::vector<float> got(static_cast<std::size_t>(kDim * kDim));
+    quant::dequantize_block_rows(t, 0, kDim, got.data());
+    double dot = 0, dd = 0, e2 = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const double effect = static_cast<double>(got[i]) - base[i];
+      dot += effect * ideal_delta[i];
+      dd += static_cast<double>(ideal_delta[i]) * ideal_delta[i];
+      const double e = effect - ideal_delta[i];
+      e2 += e * e;
+    }
+    *alpha = dd > 0 ? dot / dd : 0.0;
+    *err = dd > 0 ? std::sqrt(e2 / dd) : 0.0;
+    std::printf("[lora] block %s range=%g: alpha=%.4f err=%.5f\n", what, spec.range, *alpha, *err);
+    for (std::int64_t i = 0; i < kDim * kDim; ++i) {
+      EXPECT_LE(std::abs(static_cast<int>(t.q[static_cast<std::size_t>(i)])), static_cast<int>(spec.range)) << what;
+    }
+  };
+  double alpha = 0, err = 0;
+  {
+    quant::BlockTensor total = pristine;
+    ASSERT_EQ(merge_total_block(stack, module, pristine, total, false), 1);
+    score(total, rot, "total", &alpha, &err);
+    EXPECT_GE(alpha, 0.9);
+    EXPECT_LE(err, 0.25);
+  }
+  {
+    quant::BlockTensor total = pristine;
+    ASSERT_EQ(merge_total_block(stack, module, pristine, total, true), 1);
+    score(total, rot, "total-dither", &alpha, &err);
+    EXPECT_GE(alpha, 0.9);
+    EXPECT_LE(err, 0.25);
+  }
+  // A low strength: the plain total's deadband loses part of the effect, the dither keeps the strength linear.
+  stack.set_strength(0, 0.004f);
+  std::vector<float> low(rot.size());
+  for (std::size_t i = 0; i < rot.size(); ++i) low[i] = 0.004f * rot[i];
+  double alpha_plain = 0, alpha_dither = 0;
+  {
+    quant::BlockTensor total = pristine;
+    ASSERT_EQ(merge_total_block(stack, module, pristine, total, false), 1);
+    score(total, low, "total@0.004", &alpha_plain, &err);
+  }
+  {
+    quant::BlockTensor total = pristine;
+    ASSERT_EQ(merge_total_block(stack, module, pristine, total, true), 1);
+    score(total, low, "total-dither@0.004", &alpha_dither, &err);
+    EXPECT_GE(alpha_dither, 0.8);
+  }
+  EXPECT_GE(alpha_dither, alpha_plain);
+  std::printf("[lora] block total at 0.004: alpha plain %.4f, dithered %.4f\n", alpha_plain, alpha_dither);
+
+  // Delta: the rows a strength-1 merge left, then a strength-0.5 update.
+  stack.set_strength(0, 1.0f);
+  quant::BlockTensor cur = pristine;
+  ASSERT_EQ(merge_requantize_block(stack, module, pristine, cur), 1);
+  std::vector<float> half(rot.size());
+  for (std::size_t i = 0; i < rot.size(); ++i) half[i] = 0.5f * rot[i];
+  stack.set_strength(0, 0.5f);
+  const std::vector<float> old = {1.0f};
+  for (const bool dither : {false, true}) {
+    quant::BlockTensor from_delta = cur;
+    ASSERT_EQ(merge_delta_block(stack, module, pristine, from_delta, old, dither), 1);
+    std::vector<float> got(static_cast<std::size_t>(kDim * kDim));
+    quant::dequantize_block_rows(from_delta, 0, kDim, got.data());
+    double dot = 0, dd = 0, e2 = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      // The delta path starts from the strength-1 rows: its effect is measured against the 0.5 delta alone.
+      const double effect = static_cast<double>(got[i]) - base[i];
+      dot += effect * half[i];
+      dd += static_cast<double>(half[i]) * half[i];
+      const double e = effect - half[i];  // got = base + half + the delta's rounding
+      e2 += e * e;
+    }
+    const double a = dd > 0 ? dot / dd : 0.0;
+    const double er = dd > 0 ? std::sqrt(e2 / dd) : 0.0;
+    std::printf("[lora] block delta%s: alpha=%.4f err=%.5f\n", dither ? "-dither" : "", a, er);
+    EXPECT_GE(a, 0.85);
+    EXPECT_LE(er, 0.35);  // a dithered delta of ~1.5 steps: its rounding is deliberately noisy
+  }
+  // With one file the multi-file delta reduces to quant::merge_block's kDelta (old_strength 1, strength 0.5): the
+  // same bytes, so the manual delta (which the device kernel mirrors) stays the codec's policy.
+  {
+    quant::MergeOptions o;
+    o.mode = quant::MergeOptions::Mode::kDelta;
+    o.strength = 0.5f;
+    o.old_strength = 1.0f;
+    quant::BlockTensor want = cur;
+    bool ok = false;
+    quant::merge_block(pristine, want, rot.data(), o, &ok);
+    ASSERT_TRUE(ok);
+    quant::BlockTensor got = cur;
+    ASSERT_EQ(merge_delta_block(stack, module, pristine, got, old, false), 1);
+    EXPECT_EQ(got.q, want.q);
+    EXPECT_EQ(got.scale, want.scale);
+    EXPECT_EQ(got.frac, want.frac);
+  }
+  // Requantizing (pristine) policy at strength 1.
+  stack.set_strength(0, 1.0f);
+  {
+    quant::BlockTensor full = pristine;
+    ASSERT_EQ(merge_requantize_block(stack, module, pristine, full), 1);
+    score(full, rot, "pristine", &alpha, &err);
+    EXPECT_GE(alpha, 0.9);
+    EXPECT_LE(err, 0.25);
+  }
+  // PristineWeights: the stored bytes are restored exactly, a remerge reproduces the merge, strength 0 restores.
+  {
+    PristineWeights pw;
+    pw.keep_block(module, pristine);
+    EXPECT_EQ(pw.host_bytes(module), pw.host_bytes());
+    EXPECT_GT(pw.host_bytes(module), 0u);
+    quant::BlockTensor restored = pristine;
+    std::fill(restored.q.begin(), restored.q.end(), 0);
+    const BlockBase view = block_base(restored);
+    pw.restore_block(module, view);
+    EXPECT_EQ(restored.q, pristine.q);
+    EXPECT_EQ(restored.scale, pristine.scale);
+    EXPECT_EQ(restored.frac, pristine.frac);
+    quant::BlockTensor want = pristine;
+    ASSERT_EQ(merge_requantize_block(stack, module, pristine, want), 1);
+    quant::BlockTensor got = pristine;
+    ASSERT_EQ(pw.remerge_block(stack, module, got), 1);
+    EXPECT_EQ(got.q, want.q);
+    EXPECT_EQ(got.scale, want.scale);
+    stack.set_strength(0, 0.0f);
+    ASSERT_EQ(pw.remerge_block(stack, module, got), 0);
+    EXPECT_EQ(got.q, pristine.q);
+    stack.set_strength(0, 1.0f);
+  }
+  // A residual plane: only the requantizing policy may rewrite it.
+  {
+    quant::BlockSpec rs = spec;
+    rs.residual_bits = 2;
+    quant::BlockTensor residual;
+    ASSERT_TRUE(quant::quantize_convrot_block_rows(w.data(), kDim, kDim, rs, residual));
+    quant::BlockTensor total = residual;
+    EXPECT_THROW(merge_total_block(stack, module, residual, total, false), LoraError);
+    quant::BlockTensor from_delta = residual;
+    EXPECT_THROW(merge_delta_block(stack, module, residual, from_delta, old, false), LoraError);
+    quant::BlockTensor full = residual;
+    EXPECT_EQ(merge_requantize_block(stack, module, residual, full), 1);
+  }
+  // A LoHa adapter on a block base is refused by the block policies (additive low rank only).
+  {
+    const std::string h = "diffusion_model.layers.3.proj.k";
+    std::vector<tl::StTensor> t{
+        {h + ".hada_w1_a", weights::DType::kF16, {kDim, 2}, tl::randn(static_cast<std::size_t>(kDim * 2), 1, 0.02f)},
+        {h + ".hada_w1_b", weights::DType::kF16, {2, kDim}, tl::randn(static_cast<std::size_t>(kDim * 2), 2, 0.02f)},
+        {h + ".hada_w2_a", weights::DType::kF16, {kDim, 2}, tl::randn(static_cast<std::size_t>(kDim * 2), 3, 0.02f)},
+        {h + ".hada_w2_b", weights::DType::kF16, {2, kDim}, tl::randn(static_cast<std::size_t>(kDim * 2), 4, 0.02f)}};
+    tl::write_st(dir.path() / "block_loha.safetensors", t);
+    const LoraSpec loha{dir.path() / "block_loha.safetensors", 1.0f};
+    LoraStack hs(std::span<const LoraSpec>(&loha, 1), moss_dit_targets(), opt);
+    quant::BlockTensor total = pristine;
+    EXPECT_THROW(merge_total_block(hs, module, pristine, total, false), LoraError);
+    EXPECT_THROW(merge_requantize_block(hs, module, pristine, total), LoraError);
   }
 }
 

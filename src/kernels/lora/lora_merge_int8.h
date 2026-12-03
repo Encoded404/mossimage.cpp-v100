@@ -61,4 +61,33 @@ void merge_delta_int8_convrot256(std::int8_t* q, const float* scale, int row0, s
 // only so a caller can warm it outside a capture.
 void merge_requantize_int8_init(cudaStream_t stream);
 
+// ---- Block base (quant::BlockTensor, block_format.h) ---------------------------------------------------------------
+// The block merges of quant::merge_block, on an 8-bit block base (value_bits == 8; a packed base stays on the host).
+// One CTA per row, 256 threads, the same rank-sum order and rotation as merge_delta_int8_kernel, and the step read per
+// element from the stored scale: f16 -> scale[b*n + row]; rel8 -> scale[row] * (frac[b*n + row] / 255); rel4 ->
+// scale[row] * (nibble / 15); row -> scale[row]. `scale` is the raw F16 array (std::uint16_t bits), nb = k / block.
+// The scale/frac/residual planes are never written (no scale write); only q changes.
+enum class BlockStepKind : int { kF16 = 0, kRel8 = 1, kRel4 = 2, kRow = 3 };  // quant::BlockScale's order
+
+// kTotal: q = clamp(q + rint(delta / step_b + u)); kDelta: q = clamp(q + rint(new / step_b + u) - rint(old / step_b +
+// u)). `dither` adds merge_dither(row0 + row, col) to both roundings. kFull (the requantizing policy, refresh keep): the
+// element is dequantized (q * step_b), the total delta added, and re-quantized on the same step: rint(value / step_b).
+// A non-finite value sets *bad; the row is written all the same. No allocation; launches on `stream`.
+// All arrays are chunk-local: q, scale and frac hold the n rows starting at the caller's row0, and `row0` is only the
+// absolute row the dither names (a chunked host copy rebases the arrays; a device target passes one whole chunk).
+void merge_block_total_convrot256(std::int8_t* q, const std::uint16_t* scale, const std::uint8_t* frac, int row0,
+                                  std::int64_t n, std::int64_t k, int block, BlockStepKind step_kind, int clip,
+                                  const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
+                                  const int* bounds, const float* coef, int adapters, bool dither, int* bad,
+                                  cudaStream_t stream);
+void merge_block_delta_convrot256(std::int8_t* q, const std::uint16_t* scale, const std::uint8_t* frac, int row0,
+                                  std::int64_t n, std::int64_t k, int block, BlockStepKind step_kind, int clip,
+                                  const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
+                                  const int* bounds, const float* coef, const float* coef_old, int adapters, bool dither,
+                                  int* bad, cudaStream_t stream);
+void merge_block_full_convrot256(std::int8_t* q, const std::uint16_t* scale, const std::uint8_t* frac, int row0,
+                                 std::int64_t n, std::int64_t k, int block, BlockStepKind step_kind, int clip,
+                                 const float* up, std::int64_t ldu, const float* down, std::int64_t ldd,
+                                 const int* bounds, const float* coef, int adapters, int* bad, cudaStream_t stream);
+
 }  // namespace mi::kernels::lora

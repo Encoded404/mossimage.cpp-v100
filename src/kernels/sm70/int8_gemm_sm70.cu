@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cuda_fp16.h>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -182,6 +183,11 @@ __device__ __forceinline__ void run_epilogue(const float* buffer, quant::Int8Ope
 
 using Sm70SmallTile = qd::TileCfg<64, 128, 32, 32, 64, 2>;
 using Sm70LargeTile = qd::TileCfg<128, 128, 32, 32, 64, 2>;
+// The block-scaled GEMM's tiles: separate instantiations so the shipped kernel's register allocation is untouched.
+// 128x128x32 is the 8-warp prefill tile; 64x128x32 is the 4-warp short-m tile (the per-row path's same m >= 1024
+// cutoff). Both use 32x64 warps, which is what col_of below is written for.
+using Sm70BlockTile = qd::TileCfg<128, 128, 32, 32, 64, 2>;
+using Sm70BlockSmallTile = qd::TileCfg<64, 128, 32, 32, 64, 2>;
 using Sm70Instr = cutlass::gemm::GemmShape<8, 8, 4>;
 
 // The shipped mainloop. It uses CUTLASS's Volta shared-memory swizzle and pipelined register loads. Global iterators
@@ -251,6 +257,88 @@ struct ExactMma : Base {
   }
 };
 
+// The block-scaled mainloop: the shipped ExactMma's exact-int fold, split at the scale-block boundaries. One
+// `prologue()` fetches the first tile of the whole K; every scale block then calls `gemm_iters(steps, ...)` with
+// steps = block / kK (1, 2 or 4). A block's fp32 MMA partial is an exact integer (32 values of at most 128 * 127, so
+// |partial| <= 2^21 << 2^24), so it is folded straight into the float accumulator with one FMA per element:
+// accum += partial * f_b. The reference's separate int32 conversion would cost two extra converts and a multiply per
+// element per block; the value is identical because the partial is already integral, and the FMA is strictly more
+// accurate than the separate multiply and add.
+//
+// The pipeline needs one structural adjustment because a call can end in the middle of K: MmaPipelined::gemm_iters
+// primes two warp-level k-groups in registers, and its trailing `++` leaves the shared-memory read iterators one
+// k-group past the end of the iteration (the shipped single call never re-enters). Here a call ends at the last
+// k-group of the block's last tile, so the last warp-fragment load and its increment are dropped: the next call's
+// priming load then finds k-group 0 of the next block's first tile exactly where a continuous single loop would leave
+// it. That keeps A/B global traffic identical to the unsplit loop (no tile is fetched twice), and the two-stage
+// shared-memory ring is advanced exactly once per iteration.
+template <class Base>
+struct BlockMma : Base {
+  using typename Base::FragmentC;
+  using typename Base::IteratorA;
+  using typename Base::IteratorB;
+  CUTLASS_DEVICE BlockMma(typename Base::SharedStorage& s, int t, int w, int l)
+      : Base(s, t, w, l) {}
+
+  CUTLASS_DEVICE void gemm_iters(int steps, FragmentC& accum, IteratorA& a, IteratorB& b, bool tail) {
+    using WarpFragmentA = typename Base::Operator::FragmentA;
+    using WarpFragmentB = typename Base::Operator::FragmentB;
+
+    WarpFragmentA warp_frag_A[2];
+    WarpFragmentB warp_frag_B[2];
+
+    // Priming: k-group 0 of the tile this block starts on (the prologue wrote it for the first block, the previous
+    // call's prefetch for the others).
+    this->warp_tile_iterator_A_.set_kgroup_index(0);
+    this->warp_tile_iterator_A_.load(warp_frag_A[0]);
+    ++this->warp_tile_iterator_A_;
+    this->warp_tile_iterator_B_.set_kgroup_index(0);
+    this->warp_tile_iterator_B_.load(warp_frag_B[0]);
+    ++this->warp_tile_iterator_B_;
+
+    typename Base::FragmentA tb_frag_A;
+    typename Base::FragmentB tb_frag_B;
+
+    CUTLASS_GEMM_LOOP
+    for (; steps > 0; --steps) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int warp_mma_k = 0; warp_mma_k < Base::kWarpGemmIterations; ++warp_mma_k) {
+        const bool block_end = steps == 1 && warp_mma_k == Base::kWarpGemmIterations - 1;
+        if (warp_mma_k == Base::kWarpGemmIterations - 1) {
+          // Write fragments to shared memory, wait for the prefetch, advance the ring.
+          this->smem_iterator_A_.store(this->transform_A_(tb_frag_A));
+          this->smem_iterator_B_.store(this->transform_B_(tb_frag_B));
+          this->gmem_wait();
+          this->advance_smem_stages();
+        }
+        if (!block_end) {
+          this->warp_tile_iterator_A_.set_kgroup_index((warp_mma_k + 1) % Base::kWarpGemmIterations);
+          this->warp_tile_iterator_B_.set_kgroup_index((warp_mma_k + 1) % Base::kWarpGemmIterations);
+          this->warp_tile_iterator_A_.load(warp_frag_A[(warp_mma_k + 1) % 2]);
+          this->warp_tile_iterator_B_.load(warp_frag_B[(warp_mma_k + 1) % 2]);
+          ++this->warp_tile_iterator_A_;
+          ++this->warp_tile_iterator_B_;
+        }
+        if (warp_mma_k == 0) {
+          tb_frag_A.clear();
+          tb_frag_B.clear();
+          // Only the last prefetch of the whole K is out of bounds. The shipped loop clears the predicate mask for
+          // that one load; a block boundary in the middle of K prefetches the next block's first tile instead.
+          if (tail && steps == 1) {
+            a.clear_mask();
+            b.clear_mask();
+          }
+          a.load(tb_frag_A);
+          ++a;
+          b.load(tb_frag_B);
+          ++b;
+        }
+        this->warp_mma(accum, warp_frag_A[warp_mma_k % 2], warp_frag_B[warp_mma_k % 2], accum);
+      }
+    }
+  }
+};
+
 // The 16-warp mainloop: the folded int32 sums are read back, added and written through the accumulator tile iterator,
 // so no accumulator-sized fragment is live across the pipelined MMA. The values are exactly the shipped ones (an int32
 // sum of 1024-product partials, rounded once by the epilogue), stored as int bits in a float buffer because that is the
@@ -310,6 +398,22 @@ struct FoldedStorage {
   float sums[Tile::Threadblock::kM * Tile::Threadblock::kN];  // int32 bits
 };
 
+// The block-scaled kernel's shared memory: the mainloop stages unioned with the epilogue's float tile (the mainloop's
+// shared memory is dead once its last barrier has passed), plus the per-block factors. The factors are double
+// buffered so block b+1's stage load can overlap block b's mainloop without a barrier: the mainloop's own stage
+// barrier publishes it before the fold reads it, and buffer b&1 was last read two blocks ago, before a barrier every
+// thread has since passed. `row_scale` is the F16 row scale of the tile's columns in fp32, loaded once per CTA after
+// the mainloop; for SiTU its layout is [hidden 64 | gate 64] (the tile's weight rows, not the permuted GEMM columns).
+template <class Mma, typename Tile>
+struct BlockStorage {
+  union Data {
+    typename Mma::SharedStorage mainloop;
+    float result[Tile::Threadblock::kM * Tile::Threadblock::kN];
+  } data;
+  float block_scale[2][Tile::Threadblock::kN];
+  float row_scale[Tile::Threadblock::kN];
+};
+
 enum class Mainloop { kRegisters, kShared };
 
 // One tile of the GEMM: the CUTLASS mainloop's types, its shared-memory layout and the epilogue's staging buffer.
@@ -335,6 +439,374 @@ struct Kernel {
                                            RegistersStorage<Mma, Tile>>;
   static constexpr int kThreads = (Tile::Threadblock::kM / Tile::Warp::kM) * (Tile::Threadblock::kN / Tile::Warp::kN) * 32;
 };
+
+constexpr int kBlockBM = Sm70BlockTile::Threadblock::kM;
+constexpr int kBlockBN = Sm70BlockTile::Threadblock::kN;
+constexpr int kBlockK = Sm70BlockTile::Threadblock::kK;
+constexpr int kBlockWarpM = Sm70BlockTile::Warp::kM;
+constexpr int kBlockWarpN = Sm70BlockTile::Warp::kN;
+constexpr int kBlockWarps = (kBlockBM / kBlockWarpM) * (kBlockBN / kBlockWarpN);
+constexpr int kBlockThreads = kBlockWarps * 32;
+static_assert(kBlockBM == kInt8BlockTileM && kBlockBN == kInt8BlockTileN, "the block tile's shape is published in sm70.h");
+static_assert(kBlockThreads == kInt8BlockThreads, "the block kernel is the 8-warp 128x128x32 tile");
+
+template <class IteratorB, Epilogue E>
+struct PreScaleB;  // defined below; BlockKernel needs its name for the pre-scale pipelined type
+
+// The block-scaled kernel's types: the shipped mainloop's CUTLASS types with the BlockMma mainloop and BlockStorage.
+template <Epilogue E, typename Tile>
+struct BlockKernel {
+  using Core = typename Kernel<E, Tile>::Core;
+  using IteratorA = typename Kernel<E, Tile>::IteratorA;
+  using IteratorB = typename Kernel<E, Tile>::IteratorB;
+  using Pipelined = typename Kernel<E, Tile>::Pipelined;
+  using IteratorC = typename Core::MmaTensorOp::IteratorC;
+  // The same mainloop with the fp16 pre-scale transform in place of the int8 -> half converter (p.b_prescale).
+  using PipelinedPre = cutlass::gemm::threadblock::MmaPipelined<
+      typename Core::Shape, IteratorA, typename Core::SmemIteratorA, IteratorB, typename Core::SmemIteratorB,
+      float, qd::RowMajor, typename Core::MmaPolicy, typename Pipelined::TransformA, PreScaleB<IteratorB, E>>;
+  using Mma = BlockMma<Pipelined>;
+  using SharedStorage = BlockStorage<Mma, Tile>;
+  static constexpr int kThreads = (Tile::Threadblock::kM / Tile::Warp::kM) * (Tile::Threadblock::kN / Tile::Warp::kN) * 32;
+};
+
+using BlockIteratorC = typename BlockKernel<Epilogue::kPlain, Sm70BlockTile>::IteratorC;
+
+// Column, in the (BN-wide) block tile, of accumulator fragment element `idx` of `lane` in block warp `warp`: warp_n *
+// kWarpN + the lane's base column + the fragment's (tile_n, mma_n, p, n) offsets. This mirrors the
+// MmaVoltaTensorOpAccumulatorTileIterator layout exactly (mma_tensor_op_tile_iterator_sm70.h): the lane base is
+// quad[1]*8 + lane_in_quad[1] and the fragment walks (tile_n, mma_n, mma_m, p, m, n) from its innermost index, with
+// columns tile_n*32 + mma_n*4 + p*16 + n. tests/unit/test_quant_block_gemm.cpp proves the 128x128 instantiation
+// against the iterator's own store of a ramp fragment (int8_block_col_map).
+template <class IteratorC, int kBM, int kBN, int kWarpM, int kWarpN>
+__device__ __forceinline__ int col_of_impl(int idx, int lane, int warp) {
+  static_assert(kBN == 128 && kWarpM == 32 && kWarpN == 64 && (kBM == 64 || kBM == 128),
+                "col_of is written for the 32x64-warp block tiles (64x128 and 128x128)");
+  static_assert(IteratorC::Shape::kRow == kWarpM && IteratorC::Shape::kColumn == kWarpN,
+                "the accumulator iterator must be the warp tile");
+  static_assert(IteratorC::Fragment::kElements == 64, "one lane holds 64 accumulator elements");
+  static_assert(IteratorC::InstructionShape::kM == 16 && IteratorC::InstructionShape::kN == 16,
+                "Volta's accumulator iterator assumes the 16x16x4 (four 8x8x4) instruction");
+  static_assert(IteratorC::Policy::MmaIterations::kRow == 2 && IteratorC::Policy::MmaIterations::kColumn == 2,
+                "two 16x16 instructions per 32x32 interleaved tile");
+  static_assert(IteratorC::Policy::TileIterations::kRow == 1 && IteratorC::Policy::TileIterations::kColumn == 2,
+                "a 32x64 warp is two interleaved tiles along N");
+  constexpr int kMmaN = IteratorC::Policy::MmaIterations::kColumn;
+  constexpr int kTileM = IteratorC::Policy::TileIterations::kRow;
+  int rest = idx >> 3;  // kElementsPerMma: p, m, n then mma_m, mma_n, tile_m, tile_n
+  rest /= IteratorC::Policy::MmaIterations::kRow;
+  const int mma_n = rest % kMmaN;
+  rest /= kMmaN;
+  const int tile_n = rest / kTileM;
+  const int p = (idx >> 2) & 1;
+  const int n = idx & 1;
+  const int quad = lane >> 2, lane_in_quad = lane & 3;
+  const int n_base = ((quad >> 1) & 1) * 8 + (lane_in_quad & 2);
+  const int warp_n = warp / (kBM / kWarpM);
+  return warp_n * kWarpN + tile_n * 32 + mma_n * 4 + p * 16 + n_base + n;
+}
+
+// The 128x128 instantiation (the debug map and the large-tile kernel).
+__device__ __forceinline__ int col_of(int idx, int lane, int warp) {
+  return col_of_impl<BlockIteratorC, kBlockBM, kBlockBN, kBlockWarpM, kBlockWarpN>(idx, lane, warp);
+}
+
+// f_b of a weight row for block b: the F16 block step, the rel8 fraction / 255, or the rel4 nibble / 15. Compact form
+// so the pre-scale transform can hold it in a few registers. `col` is the weight row (SiTU's permuted GEMM columns
+// pass through up_gate_row first).
+struct BlockFactors {
+  const void* frac = nullptr;
+  int kind = 0, block = 32, parts = 1, rows = 0, n = 0, nb = 0;
+
+  __device__ __forceinline__ float at(int b, int col) const {
+    if (kind == 0 || kind == 1) {
+      std::int64_t idx;
+      if (parts == 1) {
+        idx = static_cast<std::int64_t>(b) * n + col;
+      } else {
+        // A fused qkv's sidecars are part-major ([parts * nb, rows]); a 128-column tile normally sits inside one part,
+        // so the stage load stays a contiguous run.
+        const std::int64_t pr = rows > 0 ? rows : n / parts;
+        const std::int64_t part = col / pr;
+        idx = (part * nb + b) * pr + (col - part * pr);
+      }
+      if (kind == 0) {
+        return __half2float(__ushort_as_half(static_cast<const std::uint16_t*>(frac)[idx]));
+      }
+      return __fdiv_rn(static_cast<float>(static_cast<const std::uint8_t*>(frac)[idx]), 255.0f);
+    }
+    // rel4: U8 [n, ceil(nb/2)] nibbles, even block in the low nibble, output-row major.
+    const std::int64_t stride = (nb + 1) / 2;
+    const std::uint8_t byte = static_cast<const std::uint8_t*>(frac)[static_cast<std::int64_t>(col) * stride + (b >> 1)];
+    return __fdiv_rn(static_cast<float>((byte >> ((b & 1) * 4)) & 0xF), 15.0f);
+  }
+};
+
+__device__ __forceinline__ BlockFactors block_factors(const quant::Int8Operands& p) {
+  BlockFactors f;
+  f.frac = p.w_frac;
+  f.kind = p.frac_kind;
+  f.block = p.block;
+  f.parts = p.frac_parts;
+  f.rows = p.frac_rows;
+  f.n = static_cast<int>(p.n);
+  f.nb = static_cast<int>(p.k / p.block);
+  return f;
+}
+
+// One block's factors for the tile's columns: one coalesced load for the tile (two 64-column runs for SiTU, whose
+// weight rows are the tile's hidden and gate halves), converted once here rather than per accumulator element.
+template <Epilogue E>
+__device__ __forceinline__ void load_block_scale(const quant::Int8Operands& p, float* scale, int b, int n0, int tid) {
+  if (tid >= kBlockBN) return;
+  const BlockFactors factors = block_factors(p);
+  if constexpr (E == Epilogue::kSitu) {
+    // The tile load reads the weight-row halves contiguously (two coalesced 64-value runs); the factor is then stored
+    // under its *logical GEMM column* (the inverse of up_gate_row's half/row split), so the fold indexes the array
+    // directly and can load neighbouring columns as one float2.
+    constexpr int kHalf = kBlockBN / 2;
+    const int half = tid < kHalf ? 0 : 1;
+    const int h = tid - half * kHalf;
+    const int col = (half == 0 ? n0 / 2 : n0 / 2 + int(p.n / 2)) + h;
+    const int logical = (h / 4) * 8 + (h % 4) + 4 * half;
+    scale[logical] = col < p.n ? factors.at(b, col) : 0.0f;
+  } else {
+    const int col = n0 + tid;
+    scale[tid] = col < p.n ? factors.at(b, col) : 0.0f;
+  }
+}
+
+// The tile's F16 row scale in fp32, once per CTA (the epilogue would otherwise re-read and re-convert it per output
+// row). Layout matches load_block_scale: [hidden 64 | gate 64] for SiTU, the 128 weight rows otherwise.
+template <Epilogue E>
+__device__ __forceinline__ void load_row_scale(const quant::Int8Operands& p, float* row_scale, int n0, int tid) {
+  if (tid >= kBlockBN) return;
+  if (p.w_row_scale == nullptr) {  // f16 block steps: row_scale = 1
+    row_scale[tid] = 1.0f;
+    return;
+  }
+  if constexpr (E == Epilogue::kSitu) {
+    constexpr int kHalf = kBlockBN / 2;
+    const int half = tid < kHalf ? 0 : 1;
+    const int h = tid - half * kHalf;
+    const int col = (half == 0 ? n0 / 2 : n0 / 2 + int(p.n / 2)) + h;
+    row_scale[tid] = col < p.n ? __half2float(__ushort_as_half(p.w_row_scale[col])) : 0.0f;
+  } else {
+    const int col = n0 + tid;
+    row_scale[tid] = col < p.n ? __half2float(__ushort_as_half(p.w_row_scale[col])) : 0.0f;
+  }
+}
+
+// The shipped epilogue with the block path's row scale (F16, already fp32 in shared memory) and the accumulator
+// already carrying sum_b acc_b * f_b. Everything else is run_epilogue's arithmetic, bit for bit (the same dequant
+// order, the same kExact/kFused gated-residual choice, the same SiTU tables).
+template <Epilogue E, int kBM, int kBN, bool kExact = true>
+__device__ __forceinline__ void run_block_epilogue(const float* buffer, const float* row_scale, quant::Int8Operands p,
+                                                   const __nv_bfloat16* bias, const __nv_bfloat16* gate,
+                                                   __nv_bfloat16* out, std::int64_t ldo,
+                                                   qd::SituFactorTables tables, int m0, int n0, int tid, int kThreads) {
+  constexpr int kOutN = E == Epilogue::kSitu ? kBN / 2 : kBN;
+  for (int i = tid; i < kBM * kOutN; i += kThreads) {
+    const int row = i / kOutN, c = i % kOutN;
+    const int r = m0 + row, col = (E == Epilogue::kSitu ? n0 / 2 : n0) + c;
+    if (r >= p.m || col >= (E == Epilogue::kSitu ? p.n / 2 : p.n)) continue;
+    const float xs = p.x_scale[r];
+    float value;
+    if constexpr (E == Epilogue::kSitu) {
+      constexpr int g = fused::detail::kUpGateGroup;
+      const int hc = (c / g) * (2 * g) + c % g;
+      const float h = rbf(dequant(buffer[row * kBN + hc], xs, row_scale[c], 0.f));
+      const float gt = rbf(dequant(buffer[row * kBN + hc + g], xs, row_scale[kBN / 2 + c], 0.f));
+      value = qd::mul(qd::bf16_entry(tables.hidden, qd::bf16_index(h)),
+                      qd::bf16_entry(tables.gate, qd::bf16_index(gt)));
+    } else {
+      value = dequant(buffer[row * kBN + c], xs, row_scale[c], bias ? __bfloat162float(bias[col]) : 0.f);
+      if constexpr (E == Epilogue::kResidual) {
+        if constexpr (kExact) {
+          value = add(__bfloat162float(out[r * ldo + col]), rbf(mul(rbf(value), __bfloat162float(gate[col]))));
+        } else {
+          value = add(__bfloat162float(out[r * ldo + col]), mul(value, __bfloat162float(gate[col])));
+        }
+      }
+    }
+    out[r * ldo + col] = __float2bfloat16_rn(value);
+  }
+}
+
+// The block-scaled kernel: one prologue for the whole K, then one gemm_iters per scale block, the exact per-block
+// partial folded with one FMA per element, and the shipped epilogue. The block factor loads double-buffer into
+// shared memory, so the mainloop's own stage barrier publishes them and no per-block __syncthreads is added.
+template <Epilogue E, typename Tile = Sm70BlockTile, bool kExact = true>
+__global__ void int8_block_kernel(quant::Int8Operands p,
+                                  typename BlockKernel<E, Tile>::IteratorA::Params pa,
+                                  typename BlockKernel<E, Tile>::IteratorB::Params pb,
+                                  const __nv_bfloat16* bias, const __nv_bfloat16* gate, __nv_bfloat16* out,
+                                  std::int64_t ldo, qd::SituFactorTables tables, int band) {
+  using K = BlockKernel<E, Tile>;
+  using FragmentC = typename K::Mma::FragmentC;
+  constexpr int BM = Tile::Threadblock::kM, BN = Tile::Threadblock::kN, kThreads = K::kThreads;
+  static_assert(BN == kBlockBN && Tile::Warp::kM == kBlockWarpM && Tile::Warp::kN == kBlockWarpN,
+                "the block path's factor/row-scale stages are BN = 128 wide with 32x64 warps");
+  extern __shared__ __align__(16) char buffer[];
+  auto& storage = *reinterpret_cast<typename K::SharedStorage*>(buffer);
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  int m0 = 0, n0 = 0;
+  tile_origin(band, BM, BN, m0, n0);
+  typename K::IteratorA a(pa, const_cast<std::int8_t*>(p.x_q), {int(p.m), int(p.k)}, tid, {m0, 0});
+  typename K::IteratorB b(pb, const_cast<std::int8_t*>(p.w), {int(p.k), int(p.n)}, tid, {0, n0});
+  typename K::Mma mma(storage.data.mainloop, tid, warp, lane);
+  const int steps = int(p.block) / Tile::Threadblock::kK;  // 32 -> 1, 64 -> 2, 128 -> 4
+  const int nb = int(p.k / p.block);
+  FragmentC accum;
+  accum.clear();
+  int total = nb * steps;
+  mma.prologue(a, b, total);
+  mma.gmem_wait();
+  for (int blk = 0; blk < nb; ++blk) {
+    float* scale = storage.block_scale[blk & 1];
+    // Loaded before the mainloop: its stage barrier publishes the factors before the fold reads them, and this buffer
+    // was last read two blocks back, before a barrier every thread has since passed.
+    load_block_scale<E>(p, scale, blk, n0, tid);
+    FragmentC partial;
+    partial.clear();
+    mma.gemm_iters(steps, partial, a, b, blk + 1 == nb);
+    CUTLASS_PRAGMA_UNROLL
+    for (int chunk = 0; chunk < FragmentC::kElements; chunk += 8) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int p2 = 0; p2 < 2; ++p2) {
+        // Columns n = 0 and n = 1 are adjacent and both even-aligned; one 64-bit shared-memory load feeds the four
+        // FMAs of an (m, n) 2x2 group, and the m = 0/m = 1 partners share their column's factor.
+        const int i0 = chunk + (p2 << 2);
+        const float2 f = *reinterpret_cast<const float2*>(
+            scale + col_of_impl<typename K::IteratorC, BM, BN, Tile::Warp::kM, Tile::Warp::kN>(i0, lane, warp));
+        accum[i0] = __fmaf_rn(partial[i0], f.x, accum[i0]);
+        accum[i0 + 2] = __fmaf_rn(partial[i0 + 2], f.x, accum[i0 + 2]);
+        accum[i0 + 1] = __fmaf_rn(partial[i0 + 1], f.y, accum[i0 + 1]);
+        accum[i0 + 3] = __fmaf_rn(partial[i0 + 3], f.y, accum[i0 + 3]);
+      }
+    }
+  }
+  // Every shared-memory access of the mainloop is behind its last barrier by the time the loop returns; the result
+  // buffer can therefore take the union's storage, and the row scale loads alongside it.
+  typename K::IteratorC c({storage.data.result, qd::RowMajor(BN)}, lane);
+  c.add_tile_offset({warp % (BM / Tile::Warp::kM), warp / (BM / Tile::Warp::kM)});
+  c.store(accum);
+  load_row_scale<E>(p, storage.row_scale, n0, tid);
+  __syncthreads();
+  run_block_epilogue<E, BM, BN, kExact>(storage.data.result, storage.row_scale, p, bias, gate, out, ldo, tables, m0,
+                                        n0, tid, kThreads);
+}
+
+// This thread's first B-tile column, from the global B iterator's thread map (the map's warps tile the strided/N
+// dimension first, then the contiguous/K one; see PitchLinearWarpRakedThreadMap::initial_offset).
+template <class IteratorB>
+__device__ __forceinline__ int prescale_n_base(int tid) {
+  using Map = typename IteratorB::ThreadMap;
+  using Arrangement = typename Map::Detail::WarpThreadArrangement;
+  constexpr int kWarpSize = Map::Detail::kWarpSize;
+  constexpr int kWarpsContiguous = Map::Detail::kWarpsContiguous;
+  constexpr int kStridedPerWarp = Arrangement::kStrided * Map::Iterations::kStrided;
+  return kStridedPerWarp * ((tid / kWarpSize) / kWarpsContiguous) + (tid % kWarpSize) / Arrangement::kContiguous;
+}
+
+// The pre-scale-B mainloop transform: the int8 -> half conversion of the staged weight fragment is multiplied by the
+// block's f_b in fp16, so the tensor-core accumulator already holds sum_b f_b * dot_b and no per-block fold is needed.
+// Each thread's fragment covers ThreadMap::Iterations::kCount * kElementsPerAccess elements in kElementsPerAccess-long
+// contiguous K runs; run `s` sits at tile column n_base + s * Delta::kStrided (the global iterator's own thread map, so
+// this follows the fused-qkv PermuteB too: the factor is looked up by weight row up_gate_row(n0 + col, F) for SiTU).
+// One fp16 rounding per weight element replaces the exact fold; tests/unit/test_quant_block_gemm.cpp measures it.
+template <class IteratorB, Epilogue E>
+struct PreScaleB {
+  using Fragment = typename IteratorB::Fragment;
+  using Output = cutlass::Array<cutlass::half_t, Fragment::kElements>;
+  using ThreadMap = typename IteratorB::ThreadMap;
+  static constexpr int kEPA = ThreadMap::kElementsPerAccess;
+  static constexpr int kRuns = ThreadMap::Iterations::kCount;
+  static_assert(ThreadMap::Iterations::kContiguous == 1,
+                "the fragment's run order is s * kElementsPerAccess; this map has one contiguous iteration");
+
+  BlockFactors factors;
+  int n0 = 0;
+  int steps = 1;   // k-tiles per scale block
+  int n_base = 0;  // this thread's first tile column, from the global B iterator's thread map
+  int calls = 0;   // k-tiles staged so far, so the block index follows the mainloop
+  int cached = -1;
+  float f[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+
+  CUTLASS_DEVICE Output operator()(Fragment const& src) {
+    // MmaPipelined calls transform_B once in its prologue and once per k-tile, so the last (masked, never consumed)
+    // staging call has calls == nb*steps; clamp the lookup so it cannot read past the factor plane.
+    const int staged = calls / steps;
+    const int blk = staged < factors.nb ? staged : factors.nb - 1;
+    if (blk != cached) {
+      cached = blk;
+      CUTLASS_PRAGMA_UNROLL
+      for (int s = 0; s < kRuns; ++s) {
+        const int col = n_base + ThreadMap::Delta::kStrided * s;
+        const int logical = n0 + col;
+        int row = logical;
+        if constexpr (E == Epilogue::kSitu) row = qd::up_gate_row(logical, factors.n / 2);
+        f[s] = logical < factors.n ? factors.at(blk, row) : 1.0f;
+      }
+    }
+    ++calls;
+    // The int8 -> half conversion is the shipped transform; the block step is one half2 multiply per element pair.
+    using Converter = cutlass::NumericArrayConverter<cutlass::half_t, std::int8_t, Fragment::kElements>;
+    const cutlass::Array<cutlass::half_t, Fragment::kElements> converted = Converter()(src);
+    Output dst;
+    CUTLASS_PRAGMA_UNROLL
+    for (int s = 0; s < kRuns; ++s) {
+      const __half2 f2 = __half2half2(__float2half_rn(f[s]));
+      CUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < kEPA; j += 2) {
+        const cutlass::half_t h0 = converted[s * kEPA + j];
+        const cutlass::half_t h1 = converted[s * kEPA + j + 1];
+        const __half2 pair = __hmul2(__halves2half2(reinterpret_cast<const __half&>(h0),
+                                                    reinterpret_cast<const __half&>(h1)), f2);
+        dst[s * kEPA + j] = cutlass::half_t(__low2half(pair));
+        dst[s * kEPA + j + 1] = cutlass::half_t(__high2half(pair));
+      }
+    }
+    return dst;
+  }
+};
+
+// The pre-scale kernel: the shipped mainloop (one prologue + gemm_iters for the whole K, one accumulator, no fold)
+// with the transform above. Everything after the mainloop is the exact path's epilogue.
+template <Epilogue E, typename Tile = Sm70BlockTile, bool kExact = true>
+__global__ void int8_block_prescale_kernel(quant::Int8Operands p,
+                                           typename BlockKernel<E, Tile>::IteratorA::Params pa,
+                                           typename BlockKernel<E, Tile>::IteratorB::Params pb,
+                                           const __nv_bfloat16* bias, const __nv_bfloat16* gate, __nv_bfloat16* out,
+                                           std::int64_t ldo, qd::SituFactorTables tables, int band) {
+  using K = BlockKernel<E, Tile>;
+  using FragmentC = typename K::Mma::FragmentC;
+  constexpr int BM = Tile::Threadblock::kM, BN = Tile::Threadblock::kN, kThreads = K::kThreads;
+  static_assert(BN == kBlockBN && Tile::Warp::kM == kBlockWarpM && Tile::Warp::kN == kBlockWarpN,
+                "the block path's row-scale stage is BN = 128 wide with 32x64 warps");
+  extern __shared__ __align__(16) char buffer[];
+  auto& storage = *reinterpret_cast<typename K::SharedStorage*>(buffer);
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  int m0 = 0, n0 = 0;
+  tile_origin(band, BM, BN, m0, n0);
+  typename K::IteratorA a(pa, const_cast<std::int8_t*>(p.x_q), {int(p.m), int(p.k)}, tid, {m0, 0});
+  typename K::IteratorB b(pb, const_cast<std::int8_t*>(p.w), {int(p.k), int(p.n)}, tid, {0, n0});
+  typename K::PipelinedPre mma(storage.data.mainloop, tid, warp, lane, typename K::PipelinedPre::TransformA(),
+                               PreScaleB<typename K::IteratorB, E>{block_factors(p), n0,
+                                                                   int(p.block) / Tile::Threadblock::kK,
+                                                                   prescale_n_base<typename K::IteratorB>(tid)});
+  FragmentC accum, zero;
+  zero.clear();
+  mma((int(p.k) + Tile::Threadblock::kK - 1) / Tile::Threadblock::kK, accum, a, b, zero);
+  __syncthreads();
+  typename K::IteratorC c({storage.data.result, qd::RowMajor(BN)}, lane);
+  c.add_tile_offset({warp % (BM / Tile::Warp::kM), warp / (BM / Tile::Warp::kM)});
+  c.store(accum);
+  load_row_scale<E>(p, storage.row_scale, n0, tid);
+  __syncthreads();
+  run_block_epilogue<E, BM, BN, kExact>(storage.data.result, storage.row_scale, p, bias, gate, out, ldo, tables, m0,
+                                        n0, tid, kThreads);
+}
 
 // The shipped kernel: 8 warps (or 4, for the 64-row tile), fp32 partial sums in the union's result buffer.
 template <Epilogue E, typename Tile, bool kPrefetch, bool kExact = true>
@@ -472,6 +944,98 @@ void launch(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_
   launch_tile<E, Sm70LargeTile, kExact>(p, bias, gate, out, ldo, band, k.l2_prefetch, stream);
 }
 
+// One block-path tile launch: the exact per-block fold or the fp16 pre-scale mainloop, same epilogue.
+template <Epilogue E, typename Tile, bool kExact = true>
+void launch_block_tile(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
+                       __nv_bfloat16* out, std::int64_t ldo, int band, cudaStream_t stream) {
+  using K = BlockKernel<E, Tile>;
+  constexpr int kBM = Tile::Threadblock::kM, kBN = Tile::Threadblock::kN;
+  const dim3 grid(static_cast<unsigned>((p.m + kBM - 1) / kBM), static_cast<unsigned>((p.n + kBN - 1) / kBN));
+  const typename K::IteratorA::Params pa{qd::RowMajor(p.ldx)};
+  const typename K::IteratorB::Params pb{qd::ColumnMajor(p.k)};
+  qd::SituFactorTables tables{};
+  if constexpr (E == Epilogue::kSitu) tables = situ_tables(stream);
+  constexpr int bytes = sizeof(typename K::SharedStorage);
+  auto kernel = p.b_prescale ? &int8_block_prescale_kernel<E, Tile, kExact> : &int8_block_kernel<E, Tile, kExact>;
+  set_max_dynamic_smem<bytes>(kernel);
+  kernel<<<grid, K::kThreads, bytes, stream>>>(p, pa, pb, bias, gate, out, ldo, tables, band);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+// The block-scaled GEMM's band (the shipped L2 model) and its tile rule: the same m >= 1024 cutoff as the per-row path
+// (MI_SM70_INT8_TILE overrides it), so short text/boundary shapes get the 4-warp 64x128 tile and prefill the 8-warp
+// 128x128 one. The 16-warp wide variant and the L2-prefetch knob are not built for the block path.
+template <Epilogue E, bool kExact = true>
+void launch_block(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_bfloat16* gate,
+                  __nv_bfloat16* out, std::int64_t ldo, cudaStream_t stream) {
+  const Knobs& k = knobs();
+  const int n_tiles = static_cast<int>((p.n + kBandN - 1) / kBandN);
+  const qd::Problem problem{int(p.m), int(p.n), int(p.k), p.ldx};
+  int band_tiles = 1;
+  if (k.band == Knobs::Band::kWave) {
+    band_tiles = default_band(n_tiles, qd::sm_count(), qd::int8_band(problem, kBandN));
+  } else if (k.band == Knobs::Band::kAuto) {
+    band_tiles = qd::int8_band(problem, kBandN);
+  } else if (k.band == Knobs::Band::kFixed) {
+    band_tiles = k.band_tiles;
+  }
+  const int band = std::max(1, std::min(band_tiles, n_tiles));
+  const bool large = k.tile == Knobs::Tile::kLarge || (k.tile == Knobs::Tile::kAuto && p.m >= 1024);
+  if (!large) {
+    launch_block_tile<E, Sm70BlockSmallTile, kExact>(p, bias, gate, out, ldo, band, stream);
+    return;
+  }
+  launch_block_tile<E, Sm70BlockTile, kExact>(p, bias, gate, out, ldo, band, stream);
+}
+
+// --- Test support: the accumulator layout proof ---------------------------------------------------------------
+
+__global__ void int8_block_col_map_kernel(int* cols, float* stored, std::int64_t lds) {
+  using K = BlockKernel<Epilogue::kPlain, Sm70BlockTile>;
+  using FragmentC = typename K::Mma::FragmentC;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  FragmentC fragment;
+  CUTLASS_PRAGMA_UNROLL
+  for (int i = 0; i < FragmentC::kElements; ++i) {
+    // A per-element tag, unique and exactly representable: (warp * 32 + lane) * kElements + i.
+    fragment[i] = static_cast<float>((warp * 32 + lane) * FragmentC::kElements + i);
+    cols[(warp * 32 + lane) * FragmentC::kElements + i] = col_of(i, lane, warp);
+  }
+  typename K::IteratorC c({stored, qd::RowMajor(lds)}, lane);
+  c.add_tile_offset({warp % (kBlockBM / kBlockWarpM), warp / (kBlockBM / kBlockWarpM)});
+  c.store(fragment);
+}
+
+// Test support: the per-block MMA partials of the (0,0) tile, before any factor. The same mainloop the kernel uses,
+// so a mismatch with the host int dot locates a block-boundary bug in the pipeline directly.
+__global__ void int8_block_partials_kernel(quant::Int8Operands p,
+                                           typename BlockKernel<Epilogue::kPlain, Sm70BlockTile>::IteratorA::Params pa,
+                                           typename BlockKernel<Epilogue::kPlain, Sm70BlockTile>::IteratorB::Params pb,
+                                           float* partials, std::int64_t lds) {
+  using K = BlockKernel<Epilogue::kPlain, Sm70BlockTile>;
+  using FragmentC = typename K::Mma::FragmentC;
+  extern __shared__ __align__(16) char buffer[];
+  auto& storage = *reinterpret_cast<typename K::SharedStorage*>(buffer);
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  typename K::IteratorA a(pa, const_cast<std::int8_t*>(p.x_q), {int(p.m), int(p.k)}, tid, {0, 0});
+  typename K::IteratorB b(pb, const_cast<std::int8_t*>(p.w), {int(p.k), int(p.n)}, tid, {0, 0});
+  typename K::Mma mma(storage.data.mainloop, tid, warp, lane);
+  const int steps = int(p.block) / kBlockK;
+  const int nb = int(p.k / p.block);
+  int total = nb * steps;
+  mma.prologue(a, b, total);
+  mma.gmem_wait();
+  typename K::IteratorC c({partials, qd::RowMajor(lds)}, lane);
+  c.add_tile_offset({warp % (kBlockBM / kBlockWarpM), warp / (kBlockBM / kBlockWarpM)});
+  for (int blk = 0; blk < nb; ++blk) {
+    FragmentC partial;
+    partial.clear();
+    mma.gemm_iters(steps, partial, a, b, blk + 1 == nb);
+    c.store(partial);
+    c.add_pointer_offset(kBlockBM * lds);
+  }
+}
+
 }  // namespace
 
 const char* int8_tile_name(std::int64_t m) {
@@ -487,6 +1051,10 @@ void int8_gemm(const quant::Int8Operands& op, const __nv_bfloat16* bias, __nv_bf
   qd::check_output(name, "out", out, ldo, p.n);
   qd::check_vector(name, "bias", bias, /*optional=*/true);
   if (p.m == 0) return;
+  if (op.w_frac != nullptr) {
+    launch_block<Epilogue::kPlain>(op, bias, nullptr, out, ldo, stream);
+    return;
+  }
   launch<Epilogue::kPlain>(op, bias, nullptr, out, ldo, stream);
 }
 
@@ -499,6 +1067,14 @@ void int8_gemm_gated_residual(const quant::Int8Operands& op, const __nv_bfloat16
   qd::check_vector(name, "bias", bias, /*optional=*/true);
   qd::check_vector(name, "gate", gate, /*optional=*/false);
   if (p.m == 0) return;
+  if (op.w_frac != nullptr) {
+    if (quant::resolved_rounding(rounding) == quant::EpilogueRounding::kExact) {
+      launch_block<Epilogue::kResidual, true>(op, bias, gate, residual, ldr, stream);
+    } else {
+      launch_block<Epilogue::kResidual, false>(op, bias, gate, residual, ldr, stream);
+    }
+    return;
+  }
   if (quant::resolved_rounding(rounding) == quant::EpilogueRounding::kExact) {
     launch<Epilogue::kResidual, true>(op, bias, gate, residual, ldr, stream);
   } else {
@@ -517,7 +1093,38 @@ void int8_gemm_situ_glu(const quant::Int8Operands& op, __nv_bfloat16* out, std::
                                     std::to_string(ldo));
   }
   if (p.m == 0) return;
+  if (op.w_frac != nullptr) {
+    if (op.frac_parts != 1) {
+      kernels::detail::fail(name, "the SiTU block path needs canonical [nb, n] sidecars (frac_parts = 1)");
+    }
+    launch_block<Epilogue::kSitu>(op, nullptr, nullptr, out, ldo, stream);
+    return;
+  }
   launch<Epilogue::kSitu>(op, nullptr, nullptr, out, ldo, stream);
+}
+
+void int8_block_col_map(int* cols, float* stored, std::int64_t lds, cudaStream_t stream) {
+  if (cols == nullptr || stored == nullptr || lds < kInt8BlockTileN) {
+    kernels::detail::fail("sm70::int8_block_col_map",
+                          "needs non-null cols and stored buffers and lds >= " + std::to_string(kInt8BlockTileN));
+  }
+  int8_block_col_map_kernel<<<1, kInt8BlockThreads, 0, stream>>>(cols, stored, lds);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+void int8_block_partials(const quant::Int8Operands& op, float* partials, std::int64_t lds, cudaStream_t stream) {
+  if (partials == nullptr || lds < kInt8BlockTileN) {
+    kernels::detail::fail("sm70::int8_block_partials",
+                          "needs a non-null buffer and lds >= " + std::to_string(kInt8BlockTileN));
+  }
+  using K = BlockKernel<Epilogue::kPlain, Sm70BlockTile>;
+  const typename K::IteratorA::Params pa{qd::RowMajor(op.ldx)};
+  const typename K::IteratorB::Params pb{qd::ColumnMajor(op.k)};
+  constexpr int bytes = sizeof(typename K::SharedStorage);
+  auto kernel = &int8_block_partials_kernel;
+  set_max_dynamic_smem<bytes>(kernel);
+  kernel<<<1, K::kThreads, bytes, stream>>>(op, pa, pb, partials, lds);
+  MI_CUDA_CHECK_LAUNCH();
 }
 
 namespace {
@@ -532,11 +1139,33 @@ void append_int8_facts(std::vector<KernelFacts>& out, const char* name) {
                  static_cast<int>(sizeof(typename Kernel<E, Tile>::SharedStorage))});
 }
 
+// The block-scaled instantiations: two tiles x two fold policies, one kernel per epilogue.
+template <Epilogue E, typename Tile, bool kPreScale>
+void append_int8_block_facts(std::vector<KernelFacts>& out, const char* name) {
+  cudaFuncAttributes a{};
+  auto kernel = kPreScale ? &int8_block_prescale_kernel<E, Tile> : &int8_block_kernel<E, Tile>;
+  MI_CUDA_CHECK(cudaFuncGetAttributes(&a, kernel));
+  out.push_back({name, BlockKernel<E, Tile>::kThreads, a.numRegs, static_cast<int>(a.localSizeBytes),
+                 static_cast<int>(sizeof(typename BlockKernel<E, Tile>::SharedStorage))});
+}
+
 }  // namespace
 
 std::vector<KernelFacts> int8_kernel_facts() {
   std::vector<KernelFacts> out;
   if (!volta()) return out;
+  append_int8_block_facts<Epilogue::kPlain, Sm70BlockTile, false>(out, "int8 block plain 128x128");
+  append_int8_block_facts<Epilogue::kResidual, Sm70BlockTile, false>(out, "int8 block residual 128x128");
+  append_int8_block_facts<Epilogue::kSitu, Sm70BlockTile, false>(out, "int8 block situ 128x128");
+  append_int8_block_facts<Epilogue::kPlain, Sm70BlockTile, true>(out, "int8 block pre plain 128x128");
+  append_int8_block_facts<Epilogue::kResidual, Sm70BlockTile, true>(out, "int8 block pre residual 128x128");
+  append_int8_block_facts<Epilogue::kSitu, Sm70BlockTile, true>(out, "int8 block pre situ 128x128");
+  append_int8_block_facts<Epilogue::kPlain, Sm70BlockSmallTile, false>(out, "int8 block plain 64x128");
+  append_int8_block_facts<Epilogue::kResidual, Sm70BlockSmallTile, false>(out, "int8 block residual 64x128");
+  append_int8_block_facts<Epilogue::kSitu, Sm70BlockSmallTile, false>(out, "int8 block situ 64x128");
+  append_int8_block_facts<Epilogue::kPlain, Sm70BlockSmallTile, true>(out, "int8 block pre plain 64x128");
+  append_int8_block_facts<Epilogue::kResidual, Sm70BlockSmallTile, true>(out, "int8 block pre residual 64x128");
+  append_int8_block_facts<Epilogue::kSitu, Sm70BlockSmallTile, true>(out, "int8 block pre situ 64x128");
   append_int8_facts<Epilogue::kPlain, Sm70LargeTile>(out, "int8 plain 128x128");
   append_int8_facts<Epilogue::kResidual, Sm70LargeTile>(out, "int8 residual 128x128");
   append_int8_facts<Epilogue::kSitu, Sm70LargeTile>(out, "int8 situ 128x128");

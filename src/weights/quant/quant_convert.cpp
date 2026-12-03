@@ -24,6 +24,7 @@
 #include "util/xxh64.h"
 #include "weights/file_reader.h"
 #include "weights/model_index.h"
+#include "weights/quant/block_format.h"
 #include "weights/quant/nvfp4_codec.h"
 #include "weights/quant/quant_codec.h"
 #include "weights/safetensors.h"
@@ -372,8 +373,10 @@ struct OutModule {
   QuantSpec spec;
   std::int64_t n = 0, k = 0;
   bool int4 = false;  // convrot_w4a4 output: packed [n, k/2] + per-row scale, described by _quantization_metadata
-  // Indices into the tensor list (scale/scale_2/config/bias: SIZE_MAX if absent; scale_2: nvfp4 only).
+  // Indices into the tensor list (scale/scale_2/config/bias/block sidecars: SIZE_MAX if absent; scale_2: nvfp4 only;
+  // scale_rel/residual/residual_scale: int8_block only).
   std::size_t weight = 0, scale = 0, scale_2 = 0, config = 0, bias = 0;
+  std::size_t scale_rel = 0, residual = 0, residual_scale = 0;
 };
 
 // An nvfp4 module's tensors: packed [n, k/2], swizzled block scales, tensor scale.
@@ -389,6 +392,13 @@ std::string comfy_quant_json(const QuantSpec& s) {
     return "{\"format\": \"int8_tensorwise\", \"convrot\": true, \"convrot_groupsize\": " + std::to_string(s.group) + "}";
   }
   if (s.format == QuantFormat::kNvfp4) return "{\"format\": \"nvfp4\"}";
+  if (s.format == QuantFormat::kInt8Block) {
+    // docs/block-format.md's exact metadata: compact, this key order.
+    const BlockSpec& b = *s.block;
+    return "{\"format\":\"int8_block\",\"block_size\":" + std::to_string(b.block) + ",\"scale\":\"" + block_scale_name(b.scale) +
+           "\",\"value_bits\":" + std::to_string(b.value_bits) + ",\"residual_bits\":" + std::to_string(b.residual_bits) +
+           ",\"range\":" + std::to_string(static_cast<int>(b.range)) + "}";
+  }
   return "{\"format\": \"int8_tensorwise\"}";
 }
 
@@ -718,8 +728,21 @@ void check_output_path(const fs::path& input, const fs::path& output, const Quan
 // The output modules and their specs: one per GEMM, or the fused proj.qkv; throws for every misuse of the options.
 std::vector<OutModule> plan_modules(const QuantModel& model, const ConvertOptions& options, const LoraMap& loras) {
   const Nvfp4Options* fp4 = options.nvfp4 ? &*options.nvfp4 : nullptr;
-  if (!model.gguf_types.empty() && fp4 != nullptr) fail("NVFP4 output is converted from bf16 weights, not from a GGUF file");
+  const bool block_out = options.block.has_value();
+  if (!model.gguf_types.empty() && (fp4 != nullptr || block_out)) fail("NVFP4 and int8_block output are converted from bf16 weights, not from a GGUF file");
   const bool fuse_qkv = options.fuse_qkv || fp4 != nullptr;
+  auto check_block = [&](const QuantSpec& s, const QuantLinear& l) {
+    if (!s.block) fail("internal: int8_block spec without a BlockSpec");
+    std::string why;
+    if (!valid_block_spec(*s.block, &why)) fail("int8_block for '" + l.name + "': " + why);
+    if (s.block->group != 256) fail("int8_block rotates in 256-column groups; got " + std::to_string(s.block->group));
+    if (l.k % s.block->block != 0) {
+      fail("'" + l.name + "': K=" + std::to_string(l.k) + " is not a multiple of block_size " + std::to_string(s.block->block));
+    }
+    if (l.k % s.block->group != 0) {
+      fail("'" + l.name + "': K=" + std::to_string(l.k) + " is not a multiple of the ConvRot group " + std::to_string(s.block->group));
+    }
+  };
   auto spec_of = [&](const QuantLinear& l) -> QuantSpec {
     const bool keep = std::any_of(options.keep_bf16.begin(), options.keep_bf16.end(), [&](const std::string& p) { return glob_match(p, l.name); });
     if (l.spec.format == QuantFormat::kNvfp4) {
@@ -731,6 +754,12 @@ std::vector<OutModule> plan_modules(const QuantModel& model, const ConvertOption
       if (loras.count(l.name)) fail("a LoRA targets '" + l.name + "', which the input stores quantized; merge into the bf16 weights instead");
       if (fp4 != nullptr) fail("'" + l.name + "' is stored " + describe(l.spec) + "; NVFP4 output is converted from the bf16 weights");
       if (options.int4) fail("'" + l.name + "' is stored " + describe(l.spec) + "; INT4 output is converted from the bf16 weights");
+      if (block_out) fail("'" + l.name + "' is stored " + describe(l.spec) + "; int8_block output is converted from the bf16 weights");
+      // A block-encoded linear has no usable INT8 grid: decoding and requantizing it would compound two roundings.
+      if (l.spec.format == QuantFormat::kInt8Block) {
+        fail("'" + l.name + "' is stored as int8_block; an INT8 conversion would requantize the block codes (convert from the "
+             "bf16 weights instead)");
+      }
       return l.spec;
     }
     if (fp4 != nullptr) {
@@ -741,7 +770,17 @@ std::vector<OutModule> plan_modules(const QuantModel& model, const ConvertOption
       if (l.k % options.group != 0) fail("--keep: '" + u->module + "' has K=" + std::to_string(l.k) + ", not a multiple of the ConvRot group " + std::to_string(options.group));
       return QuantSpec::int8_convrot(options.group);
     }
+    if (block_out) {
+      if (keep) return QuantSpec::bf16();
+      const QuantSpec s = QuantSpec::int8_block(*options.block);
+      check_block(s, l);
+      return s;
+    }
     QuantSpec s = options.policy ? options.policy(l) : (keep ? QuantSpec::bf16() : QuantSpec::int8_convrot(options.group));
+    if (s.format == QuantFormat::kInt8Block) {
+      check_block(s, l);
+      return s;
+    }
     if (s.format == QuantFormat::kInt8Plain || (s.format == QuantFormat::kInt8ConvRot && (!valid_convrot_group(s.group) || l.k % s.group != 0))) {
       fail("policy returned an unsupported spec " + describe(s) + " for '" + l.name + "'");
     }
@@ -809,7 +848,9 @@ std::uint64_t source_digest(const QuantModel& model, int threads) {
   for (const QuantLinear& l : model.linears) {
     all.emplace_back(l.name + ".weight", &l.weight);
     const std::pair<const std::optional<IndexedTensor>*, const char*> stored[] = {
-        {&l.scale, "weight_scale"}, {&l.s_rel, "weight_s_rel"}, {&l.s_channel, "weight_s_channel"}, {&l.codebook, "weight_codebook"}, {&l.bias, "bias"}};
+        {&l.scale, "weight_scale"}, {&l.s_rel, "weight_s_rel"}, {&l.s_channel, "weight_s_channel"},
+        {&l.codebook, "weight_codebook"}, {&l.block_frac, "weight_scale_rel"}, {&l.residual, "weight_residual"},
+        {&l.residual_scale, "weight_residual_scale"}, {&l.bias, "bias"}};
     for (const auto& [opt, suffix] : stored) {
       if (opt->has_value() && (l.spec.quantized() || std::string_view(suffix) == "bias")) all.emplace_back(l.name + "." + suffix, &**opt);
     }
@@ -894,6 +935,13 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
     if (options.policy) fail("a spec policy cannot be combined with int4 output");
     if (options.group != 256) fail("--format int4 rotates in 256-column groups; drop --group");
   }
+  if (options.block) {
+    if (options.int4 || options.nvfp4) fail("int8_block output and --format int4 / nvfp4 are mutually exclusive");
+    if (options.policy) fail("a spec policy cannot be combined with int8_block output");
+    if (options.block->group != 256) fail("int8_block rotates in 256-column groups; --group must be 256 (or unset)");
+    std::string why;
+    if (!valid_block_spec(*options.block, &why)) fail("int8_block: " + why);
+  }
   if (options.threads < 0) fail("--threads must be >= 0");
   for (const LoraInput& li : options.loras) {
     if (!std::isfinite(li.strength)) fail("LoRA strength of " + util::path_utf8(li.file) + " is not finite");
@@ -952,6 +1000,7 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
   std::map<std::string, int> spec_counts;  // describe(spec) -> GEMMs written with it
   for (OutModule& om : mods) {
     om.scale = om.scale_2 = om.config = om.bias = kNone;
+    om.scale_rel = om.residual = om.residual_scale = kNone;
     spec_counts[om.int4 ? std::string("convrot_w4a4 g256") : describe(om.spec)] += static_cast<int>(om.parts.size());
     if (om.int4) {
       if (om.k % 256 != 0) fail("'" + om.name + "': K=" + std::to_string(om.k) + " is not a multiple of 256, which convrot_w4a4 needs");
@@ -962,6 +1011,36 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
       om.weight = add(om.name + ".weight", DType::kU8, {om.n, om.k / 2});
       om.scale = add(om.name + ".weight_scale", DType::kF8E4M3, {nvfp4_scale_rows(om.n), nvfp4_scale_cols(om.k / kNvfp4Block)});
       om.scale_2 = add(om.name + ".weight_scale_2", DType::kF32, {});
+      om.config = add(om.name + ".comfy_quant", DType::kU8, {static_cast<std::int64_t>(comfy_quant_json(om.spec).size())});
+    } else if (om.spec.format == QuantFormat::kInt8Block) {
+      // Block-major sidecars of a fused qkv are part-major ([parts * nb, rows]); per-output-row tensors already have
+      // om.n rows. See quant_model.h (QuantLinear) and docs/block-format.md.
+      const BlockSpec& bs = *om.spec.block;
+      const std::int64_t nb = om.k / bs.block;
+      const std::int64_t parts = static_cast<std::int64_t>(om.parts.size());
+      const std::int64_t rows = om.n / parts;
+      const std::int64_t bits = bs.value_bits;
+      const std::int64_t qbytes = (om.k * bits + 7) / 8;
+      auto block_major = [&](std::int64_t blocks) { return std::vector<std::int64_t>{parts * blocks, rows}; };
+      if (bits == 8) {
+        om.weight = add(om.name + ".weight", DType::kI8, {om.n, om.k});
+      } else {
+        om.weight = add(om.name + ".weight", DType::kU8, {om.n, qbytes});
+      }
+      if (bs.scale == BlockScale::kF16) {
+        om.scale = add(om.name + ".weight_scale", DType::kF16, block_major(nb));
+      } else {
+        om.scale = add(om.name + ".weight_scale", DType::kF16, {om.n});
+      }
+      if (bs.scale == BlockScale::kRel8) {
+        om.scale_rel = add(om.name + ".weight_scale_rel", DType::kU8, block_major(nb));
+      } else if (bs.scale == BlockScale::kRel4) {
+        om.scale_rel = add(om.name + ".weight_scale_rel", DType::kU8, {om.n, (nb + 1) / 2});
+      }
+      if (bs.residual_bits > 0) {
+        om.residual = add(om.name + ".weight_residual", DType::kU8, {om.n, (om.k * bs.residual_bits + 7) / 8});
+        om.residual_scale = add(om.name + ".weight_residual_scale", DType::kF16, block_major(nb));
+      }
       om.config = add(om.name + ".comfy_quant", DType::kU8, {static_cast<std::int64_t>(comfy_quant_json(om.spec).size())});
     } else if (om.spec.quantized()) {
       om.weight = add(om.name + ".weight", DType::kI8, {om.n, om.k});
@@ -1136,6 +1215,10 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
         md["mossinfer_converter"] = "moss-infer quantize " + std::to_string(kConverterVersion) + " (" + specs +
                                     (gguf ? "; GGUF input dequantized to fp32, then quantized round-to-nearest or rounded to bf16)"
                                           : "; bf16 inputs quantized round-to-nearest, quantized inputs copied or decoded exactly)");
+        if (options.block) {
+          // Informational only; nothing reads it to load (the per-module comfy_quant is authoritative).
+          md["mossinfer_block"] = comfy_quant_json(QuantSpec::int8_block(*options.block));
+        }
       } else {
         md["mossinfer_converter"] = "moss-infer quantize " + std::to_string(kConverterVersion) + " (" + specs + "; nvfp4 recipe " +
                                     recipe_name(fp4->recipe) + ", int8_convrot round-to-nearest)";
@@ -1335,6 +1418,55 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
       write_nvfp4(mi, quantize_nvfp4_module(om, module_f32(om), nullptr));
       continue;
     }
+    if (om.spec.format == QuantFormat::kInt8Block) {
+      // bf16 -> fp32 (parts stacked, LoRA merged), then quantize each part and concatenate the sidecars part-major so
+      // a fused qkv stays row-sliceable (see quant_model.h). The codes are exactly what the codec would produce for
+      // the fused rows: ConvRot and the block scales never mix output rows.
+      const BlockSpec& bs = *om.spec.block;
+      const std::int64_t nb = k / bs.block;
+      const std::vector<float> w = module_f32(om);
+      BlockTensor total;
+      total.spec = bs;
+      total.k = k;
+      total.n = om.n;
+      total.nb = nb;
+      std::int64_t row0 = 0;
+      for (const QuantLinear* p : om.parts) {
+        BlockTensor part;
+        std::string why;
+        if (!quantize_convrot_block_rows(w.data() + row0 * k, p->n, k, bs, part, threads, &why)) {
+          fail("'" + p->name + "': int8_block quantization failed" + (why.empty() ? "" : " (" + why + ")"));
+        }
+        if (part.n != p->n || part.nb != nb) fail("internal: the int8_block codec returned unexpected shapes");
+        total.q.insert(total.q.end(), part.q.begin(), part.q.end());
+        total.scale.insert(total.scale.end(), part.scale.begin(), part.scale.end());
+        total.frac.insert(total.frac.end(), part.frac.begin(), part.frac.end());
+        total.residual.insert(total.residual.end(), part.residual.begin(), part.residual.end());
+        total.residual_scale.insert(total.residual_scale.end(), part.residual_scale.begin(), part.residual_scale.end());
+        row0 += p->n;
+      }
+      std::vector<std::byte> bias_bytes;
+      for (const QuantLinear* p : om.parts) {
+        if (!p->bias) continue;
+        const std::vector<std::byte> b = readers.read(*p->bias);
+        note_source(p->name + ".bias", b);
+        bias_bytes.insert(bias_bytes.end(), b.begin(), b.end());
+      }
+      writer.write(tensors[om.weight], total.q.data(), total.q.size());
+      writer.write(tensors[om.scale], total.scale.data(), total.scale.size() * sizeof(std::uint16_t));
+      if (om.scale_rel != kNone) writer.write(tensors[om.scale_rel], total.frac.data(), total.frac.size());
+      if (om.residual != kNone) writer.write(tensors[om.residual], total.residual.data(), total.residual.size());
+      if (om.residual_scale != kNone) writer.write(tensors[om.residual_scale], total.residual_scale.data(), total.residual_scale.size() * sizeof(std::uint16_t));
+      const std::string cfg = comfy_quant_json(om.spec);
+      writer.write(tensors[om.config], cfg.data(), cfg.size());
+      if (om.bias != kNone) writer.write(tensors[om.bias], bias_bytes.data(), bias_bytes.size());
+      stats.quantized += static_cast<int>(om.parts.size());
+      stats.block += static_cast<int>(om.parts.size());
+      written[mi] = 1;
+      if (++done % 24 == 0) log("  " + std::to_string(done) + "/" + std::to_string(mods.size()) + " GEMMs");
+      unit_done();
+      continue;
+    }
     std::vector<std::int8_t> q;
     std::vector<float> scale;
     std::vector<std::uint16_t> bf;
@@ -1356,7 +1488,9 @@ ConvertStats convert(const fs::path& input, const fs::path& output, const Conver
       if (p->spec.quantized()) {
         // Copy or exact decode; hash every stored tensor of the module.
         const std::pair<const std::optional<IndexedTensor>*, const char*> stored[] = {
-            {nullptr, "weight"}, {&p->scale, "weight_scale"}, {&p->s_rel, "weight_s_rel"}, {&p->s_channel, "weight_s_channel"}, {&p->codebook, "weight_codebook"}};
+            {nullptr, "weight"}, {&p->scale, "weight_scale"}, {&p->s_rel, "weight_s_rel"},
+            {&p->s_channel, "weight_s_channel"}, {&p->codebook, "weight_codebook"}, {&p->block_frac, "weight_scale_rel"},
+            {&p->residual, "weight_residual"}, {&p->residual_scale, "weight_residual_scale"}};
         for (const auto& [opt, suffix] : stored) {
           if (opt != nullptr && !opt->has_value()) continue;
           const IndexedTensor& t = opt == nullptr ? p->weight : **opt;

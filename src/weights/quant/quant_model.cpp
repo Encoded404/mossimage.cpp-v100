@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -16,6 +17,7 @@
 #include "util/path.h"
 #include "util/regular_file.h"
 #include "weights/file_reader.h"
+#include "weights/quant/block_format.h"
 #include "weights/quant/nvfp4_codec.h"
 #include "weights/quant/quant_codec.h"
 #include "weights/safetensors.h"
@@ -36,7 +38,8 @@ constexpr std::size_t kMaxConfigValues = 256;
 constexpr std::size_t kMaxQuantMetadataValues = 1'000'000;
 constexpr std::int64_t kMaxGroupSize = 4096;
 // The comfy_quant formats the reader reads; Builder::quantized has one branch per entry.
-constexpr std::string_view kFormats[] = {"int8_tensorwise", "convrot_w4a4", "asym_w4a8_int8", "w6a8_int8", "nvfp4"};
+constexpr std::string_view kFormats[] = {"int8_tensorwise", "convrot_w4a4", "asym_w4a8_int8", "w6a8_int8", "nvfp4",
+                                         "int8_block"};
 // The only convrot_w4a4 quant_group_size comfy-kitchen @dba9fac accepts (_INT4_GROUP_SIZE).
 constexpr int kW4A4QuantGroup = 64;
 
@@ -113,6 +116,13 @@ struct Config {
   std::int64_t quant_group_size = 0;
   std::string linear_dtype;
   bool full_precision_mm = false;
+  // int8_block fields (BlockSpec defaults when absent; the JSON in docs/block-format.md always carries them).
+  std::int64_t block_size = 64;
+  std::string block_scale = "f16";
+  std::int64_t value_bits = 8;
+  std::int64_t residual_bits = 0;
+  std::int64_t range = 127;
+  std::optional<BlockSpec> block_spec;  // validated combination, set for format int8_block
   std::set<std::string, std::less<>> present;  // the fields above that the config sets
   std::string text;  // canonical JSON text, for conflict checks
 };
@@ -146,6 +156,16 @@ Config parse_config(const json::Value& conf, const std::string& module) {
       out = v->as_int();
     }
   };
+  // int8_block fields: a wider range, validated as a combination only for that format.
+  auto get_int_range = [&](std::string_view key, std::int64_t lo, std::int64_t hi, std::int64_t& out) {
+    if (const json::Value* v = field(conf, key)) {
+      c.present.emplace(key);
+      if (!v->is_int() || v->as_int() < lo || v->as_int() > hi) {
+        fail("'" + module + "': config field " + std::string(key) + " must be an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
+      }
+      out = v->as_int();
+    }
+  };
   get_bool("convrot", c.convrot);
   get_bool("full_precision_matrix_mult", c.full_precision_mm);
   get_int("convrot_groupsize", c.convrot_groupsize);
@@ -156,8 +176,32 @@ Config parse_config(const json::Value& conf, const std::string& module) {
     c.present.emplace("linear_dtype");
     c.linear_dtype = v->as_string();
   }
+  get_int_range("block_size", 1, kMaxGroupSize, c.block_size);
+  get_int_range("value_bits", 1, 16, c.value_bits);
+  get_int_range("residual_bits", 0, 16, c.residual_bits);
+  get_int_range("range", 1, 4096, c.range);
+  if (const json::Value* v = field(conf, "scale")) {
+    if (!v->is_string()) fail("'" + module + "': config field scale is not a string");
+    c.present.emplace("scale");
+    c.block_scale = v->as_string();
+  }
+  if (c.format == "int8_block") {
+    BlockSpec spec;
+    spec.block = static_cast<int>(c.block_size);
+    const std::optional<BlockScale> scale = parse_block_scale(c.block_scale);
+    if (!scale) fail("'" + module + "': int8_block scale '" + c.block_scale + "' is not f16, rel8, rel4 or row");
+    spec.scale = *scale;
+    spec.value_bits = static_cast<int>(c.value_bits);
+    spec.residual_bits = static_cast<int>(c.residual_bits);
+    spec.range = static_cast<float>(c.range);
+    std::string why;
+    if (!valid_block_spec(spec, &why)) fail("'" + module + "': invalid int8_block config (" + why + ")");
+    c.block_spec = spec;
+  }
   c.text = c.format + "|" + std::to_string(c.convrot) + "|" + std::to_string(c.convrot_groupsize) + "|" + std::to_string(c.group_size) +
-           "|" + std::to_string(c.quant_group_size) + "|" + c.linear_dtype + "|" + std::to_string(c.full_precision_mm);
+           "|" + std::to_string(c.quant_group_size) + "|" + c.linear_dtype + "|" + std::to_string(c.full_precision_mm) + "|blk:" +
+           std::to_string(c.block_size) + ":" + c.block_scale + ":" + std::to_string(c.value_bits) + ":" +
+           std::to_string(c.residual_bits) + ":" + std::to_string(c.range);
   return c;
 }
 
@@ -169,6 +213,22 @@ struct Raw {
 };
 
 bool is_float(DType d) { return d == DType::kBF16 || d == DType::kF16 || d == DType::kF32; }
+
+// IEEE binary16 -> fp32 (the format the int8_block scales are stored in).
+float f16_to_float(std::uint16_t h) {
+  const int e = (h >> 10) & 0x1F, m = h & 0x3FF;
+  const float mag = e == 0    ? std::ldexp(static_cast<float>(m), -24)
+                    : e == 31 ? (m ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity())
+                              : std::ldexp(1.0f + static_cast<float>(m) / 1024.0f, e - 15);
+  return (h & 0x8000) ? -mag : mag;
+}
+
+// The int8_block config fields are not part of any other format.
+void reject_block_fields(const Config& c, const std::string& module) {
+  for (const char* key : {"block_size", "scale", "value_bits", "residual_bits", "range"}) {
+    if (c.present.count(key) != 0) fail("'" + module + "': config field " + key + " does not belong to the " + c.format + " format");
+  }
+}
 
 // Rows [r0, r0 + rows) of a tensor whose dim 0 is the row dimension.
 IndexedTensor slice_rows(const IndexedTensor& t, std::int64_t r0, std::int64_t rows) {
@@ -192,7 +252,8 @@ bool per_row(const IndexedTensor& t, std::int64_t n) {
 
 class Builder {
  public:
-  Builder(std::vector<Raw>& raws, std::unordered_map<std::string, std::size_t>& by_name) : raws_(raws), by_name_(by_name) {}
+  Builder(ModelKind kind, std::vector<Raw>& raws, std::unordered_map<std::string, std::size_t>& by_name)
+      : kind_(kind), raws_(raws), by_name_(by_name) {}
 
   Raw* find(const std::string& name) {
     auto it = by_name_.find(name);
@@ -226,6 +287,12 @@ class Builder {
       attach_bias(l);
       return l;
     }
+    if (c.format == "int8_block") {
+      int8_block(l, c);
+      attach_bias(l);
+      return l;
+    }
+    reject_block_fields(c, m);
     const IndexedTensor& w = l.weight;
     if (w.dtype != DType::kI8 || w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] <= 0) {
       fail("'" + m + "': " + c.format + " weight must be I8 [N, C], got " + weights::dtype_name(w.dtype) + " " + shape_str(w.shape));
@@ -287,6 +354,7 @@ class Builder {
   // swizzled [round_up(N,128), round_up(K/16,4)], weight_scale_2 F32 scalar, optional input_scale.
   void nvfp4(QuantLinear& l, const Config& c) {
     const std::string& m = l.name;
+    reject_block_fields(c, m);
     const IndexedTensor& w = l.weight;
     if (w.dtype != DType::kU8 || w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] <= 0) {
       fail("'" + m + "': nvfp4 weight must be U8 [N, K/2], got " + weights::dtype_name(w.dtype) + " " + shape_str(w.shape));
@@ -324,6 +392,89 @@ class Builder {
     }
   }
 
+  // comfy_quant {"format": "int8_block", ...} (docs/block-format.md). Codes <m>.weight (I8 [n, k] for 8 bits, else
+  // U8 [n, ceil(k*bits/8)]), step .weight_scale (F16 [nb, n] for scale f16, else F16 [n]), fraction .weight_scale_rel
+  // (rel8 [nb, n] / rel4 [n, ceil(nb/2)]) and the optional residual sidecars. A fused proj.qkv stores the block-major
+  // sidecars part-major ([3*nb, rows]) so unfuse() can slice whole q/k/v byte ranges.
+  void int8_block(QuantLinear& l, const Config& c) {
+    const std::string& m = l.name;
+    const BlockSpec& spec = *c.block_spec;
+    const IndexedTensor& w = l.weight;
+    const bool fused = is_fused_qkv(kind_, m);
+    const std::int64_t bits = spec.value_bits;
+    if (bits != 8 && bits != 6 && bits != 5 && bits != 4) {
+      fail("'" + m + "': int8_block value_bits must be 8, 6, 5 or 4, got " + std::to_string(bits));
+    }
+    std::int64_t n = 0, k = 0;
+    if (bits == 8) {
+      if (w.dtype != DType::kI8 || w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] <= 0) {
+        fail("'" + m + "': int8_block with value_bits 8 needs an I8 [N, K] weight, got " + weights::dtype_name(w.dtype) + " " + shape_str(w.shape));
+      }
+      n = w.shape[0];
+      k = w.shape[1];
+    } else {
+      if (w.dtype != DType::kU8 || w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] <= 0) {
+        fail("'" + m + "': int8_block with value_bits " + std::to_string(bits) + " needs a U8 [N, ceil(K * bits / 8)] packed weight, got " +
+             weights::dtype_name(w.dtype) + " " + shape_str(w.shape));
+      }
+      n = w.shape[0];
+      if (!util::checked_mul(static_cast<std::uint64_t>(w.shape[1]), 8)) fail("'" + m + "': packed width overflows");
+      if ((w.shape[1] * 8) % bits != 0) fail("'" + m + "': packed width " + std::to_string(w.shape[1]) + " is not a whole number of " + std::to_string(bits) + "-bit codes");
+      k = w.shape[1] * 8 / bits;
+    }
+    if (fused && n % 3 != 0) fail("'" + m + "': fused qkv has " + std::to_string(n) + " rows, not a multiple of 3");
+    if (k % spec.block != 0) {
+      fail("'" + m + "': K=" + std::to_string(k) + " is not a multiple of block_size " + std::to_string(spec.block));
+    }
+    if (!valid_convrot_group(spec.group) || k % spec.group != 0) {
+      fail("'" + m + "': int8_block ConvRot group " + std::to_string(spec.group) + " is not a power of 4 in [4, 1024] dividing K=" + std::to_string(k));
+    }
+    for (const char* key : {"convrot", "convrot_groupsize", "group_size", "quant_group_size", "linear_dtype", "full_precision_matrix_mult"}) {
+      if (c.present.count(key) != 0) fail("'" + m + "': config field " + key + " does not belong to the int8_block format");
+    }
+    l.n = n;
+    l.k = k;
+    l.spec = QuantSpec::int8_block(spec);
+    l.encoding = Encoding::kInt8BlockRaw;
+    const std::int64_t nb = k / spec.block;
+    const std::int64_t parts = fused ? 3 : 1;
+    const std::int64_t rows = n / parts;
+    auto want = [&](const IndexedTensor& t, DType d, std::vector<std::int64_t> shape, const char* what) {
+      if (t.dtype != d || t.shape != shape) {
+        fail("'" + m + "': " + what + " must be " + weights::dtype_name(d) + " " + shape_str(shape) + ", got " + weights::dtype_name(t.dtype) + " " +
+             shape_str(t.shape));
+      }
+    };
+    auto block_major_shape = [&](std::int64_t blocks) { return std::vector<std::int64_t>{parts * blocks, rows}; };
+    l.scale = take(m + ".weight_scale");
+    if (spec.scale == BlockScale::kF16) {
+      want(*l.scale, DType::kF16, block_major_shape(nb), "weight_scale");
+    } else {
+      want(*l.scale, DType::kF16, {n}, "weight_scale");
+    }
+    if (spec.scale == BlockScale::kRel8) {
+      l.block_frac = take(m + ".weight_scale_rel");
+      want(*l.block_frac, DType::kU8, block_major_shape(nb), "weight_scale_rel");
+    } else if (spec.scale == BlockScale::kRel4) {
+      l.block_frac = take(m + ".weight_scale_rel");
+      want(*l.block_frac, DType::kU8, {n, (nb + 1) / 2}, "weight_scale_rel");
+    } else if (find(m + ".weight_scale_rel") != nullptr) {
+      fail("'" + m + "': weight_scale_rel does not belong to int8_block scale '" + block_scale_name(spec.scale) + "'");
+    }
+    if (spec.residual_bits > 0) {
+      l.residual = take(m + ".weight_residual");
+      want(*l.residual, DType::kU8, {n, (k * spec.residual_bits + 7) / 8}, "weight_residual");
+      l.residual_scale = take(m + ".weight_residual_scale");
+      want(*l.residual_scale, DType::kF16, block_major_shape(nb), "weight_residual_scale");
+    } else {
+      for (const char* suffix : {".weight_residual", ".weight_residual_scale"}) {
+        if (find(m + suffix) != nullptr) {
+          fail("'" + m + "': " + suffix + " is present but the config declares residual_bits 0");
+        }
+      }
+    }
+  }
+
   QuantLinear unquantized(const std::string& m) {
     QuantLinear l;
     l.name = l.source_module = m;
@@ -333,6 +484,12 @@ class Builder {
       fail("'" + m + "' holds NVFP4 tensors (weight_scale, weight_scale_2) but no comfy_quant config: an NVIDIA ModelOpt-"
            "convention file, whose default nibble order and scale layout differ from ComfyUI's and cannot be told apart by "
            "shape; only ComfyUI comfy_quant nvfp4 files are supported");
+    }
+    for (const char* suffix : {".weight_scale_rel", ".weight_residual", ".weight_residual_scale"}) {
+      if (find(m + suffix) != nullptr) {
+        fail("'" + m + "' holds int8_block tensor '" + m + suffix + "' but no comfy_quant config; every int8_block linear needs "
+             "{\"format\": \"int8_block\", ...} (weight_scale_rel / weight_residual are block sidecars)");
+      }
     }
     l.weight = take(m + ".weight");
     if (l.weight.dtype != DType::kBF16 || l.weight.shape.size() != 2 || l.weight.shape[0] <= 0 || l.weight.shape[1] <= 0) {
@@ -365,7 +522,18 @@ class Builder {
       l.fused_slice = true;
       const std::int64_t r0 = i * rows;
       l.weight = slice_rows(f.weight, r0, rows);
-      if (f.encoding == Encoding::kNvfp4Raw) {
+      if (f.spec.format == QuantFormat::kInt8Block) {
+        // Block-major sidecars are stored part-major ([3*nb, rows]); the per-output-row ones slice like the weight.
+        const BlockSpec& bs = *f.spec.block;
+        const std::int64_t nb = f.k / bs.block;
+        auto block_rows = [&](const IndexedTensor& t) { return slice_rows(t, i * nb, nb); };
+        l.scale = bs.scale == BlockScale::kF16 ? block_rows(*f.scale) : slice_rows(*f.scale, r0, rows);
+        if (f.block_frac) {
+          l.block_frac = bs.scale == BlockScale::kRel8 ? block_rows(*f.block_frac) : slice_rows(*f.block_frac, r0, rows);
+        }
+        if (f.residual) l.residual = slice_rows(*f.residual, r0, rows);
+        if (f.residual_scale) l.residual_scale = block_rows(*f.residual_scale);
+      } else if (f.encoding == Encoding::kNvfp4Raw) {
         // Whole 128-row tiles of the swizzled scales are contiguous [128 * cols] byte runs: rows slice as rows.
         if (rows % 128 != 0) fail("'" + f.name + "': nvfp4 fused qkv thirds of " + std::to_string(rows) + " rows are not whole 128-row scale tiles");
         l.scale = slice_rows(*f.scale, r0, rows);
@@ -381,6 +549,7 @@ class Builder {
   }
 
  private:
+  ModelKind kind_;
   std::vector<Raw>& raws_;
   std::unordered_map<std::string, std::size_t>& by_name_;
 };
@@ -419,6 +588,8 @@ void check_linear_shape(ModelKind kind, const QuantLinear& l) {
     cols = k / 2;
   } else if (l.encoding == Encoding::kW6A8) {
     cols = k * 3 / 4;
+  } else if (l.encoding == Encoding::kInt8BlockRaw && l.spec.block) {
+    cols = l.k * l.spec.block->value_bits / 8;
   }
   const std::string layout = !l.spec.quantized()            ? std::string("bf16")
                              : l.encoding == Encoding::kRaw ? describe(l.spec)
@@ -469,12 +640,15 @@ const char* format_name(QuantFormat f) {
     case QuantFormat::kInt8Plain: return "int8_plain";
     case QuantFormat::kInt4ConvRot: return "int4_convrot";
     case QuantFormat::kNvfp4: return "nvfp4";
+    case QuantFormat::kInt8Block: return "int8_block";
   }
   return "?";
 }
 
 std::string describe(const QuantSpec& s) {
   if (s.format == QuantFormat::kInt8ConvRot || s.format == QuantFormat::kInt4ConvRot) return format_name(s.format) + std::to_string(s.group);
+  // quant::describe already names the format: "int8_block:b64:rel8:8:r0:127:g256".
+  if (s.format == QuantFormat::kInt8Block) return s.block ? quant::describe(*s.block) : format_name(s.format);
   return format_name(s.format);
 }
 
@@ -487,6 +661,7 @@ const char* encoding_name(Encoding e) {
     case Encoding::kW4A4: return "w4a4";
     case Encoding::kNvfp4Raw: return "nvfp4";
     case Encoding::kGguf: return "gguf";
+    case Encoding::kInt8BlockRaw: return "int8_block";
   }
   return "?";
 }
@@ -650,7 +825,7 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
     }
   }
 
-  Builder b(kept, by_name);
+  Builder b(model.kind, kept, by_name);
   std::vector<QuantLinear> linears;
   std::set<std::string> modules_done;
   auto add = [&](QuantLinear l) {
@@ -738,18 +913,35 @@ QuantWeights view(const QuantIndex& index, const weights::TensorMap& m, std::str
   if (w == m.end()) fail("weight '" + mod + ".weight' missing");
   const Tensor& wt = w->second;
   const bool fp4 = spec->format == QuantFormat::kNvfp4;
-  const mi::DType want = fp4 ? mi::DType::kU8 : spec->quantized() ? mi::DType::kI8 : mi::DType::kBF16;
+  const bool block = spec->format == QuantFormat::kInt8Block;
+  if (block && (!spec->block || !valid_block_spec(*spec->block))) fail("'" + mod + "': int8_block spec is missing or invalid");
+  const bool packed_block = block && spec->block->value_bits != 8;
+  const mi::DType want = fp4 || packed_block ? mi::DType::kU8 : spec->quantized() ? mi::DType::kI8 : mi::DType::kBF16;
   if (wt.dtype != want || wt.rank != 2 || !wt.is_contiguous()) fail("weight '" + mod + "' must be contiguous " + dtype_name(want) + " [N, K], got " + wt.describe());
   QuantWeights v;
   v.spec = *spec;
   v.n = wt.dim(0);
-  v.k = spec->format == QuantFormat::kInt4ConvRot || fp4 ? 2 * wt.dim(1) : wt.dim(1);  // packed: two values per byte
+  if (spec->format == QuantFormat::kInt4ConvRot || fp4) {
+    v.k = 2 * wt.dim(1);  // packed: two values per byte
+  } else if (block && spec->block->value_bits != 8) {
+    if ((wt.dim(1) * 8) % spec->block->value_bits != 0) {
+      fail("weight '" + mod + "' packed width " + std::to_string(wt.dim(1)) + " is not a whole number of " +
+           std::to_string(spec->block->value_bits) + "-bit codes");
+    }
+    v.k = wt.dim(1) * 8 / spec->block->value_bits;
+  } else {
+    v.k = wt.dim(1);
+  }
   v.weight = wt.data;
   v.device = wt.device;
   if (reinterpret_cast<std::uintptr_t>(v.weight) % mi::dtype_size(wt.dtype) != 0) fail("weight '" + mod + "' is not aligned in memory");
   if ((spec->format == QuantFormat::kInt8ConvRot || spec->format == QuantFormat::kInt4ConvRot) &&
       (!valid_convrot_group(spec->group) || v.k % spec->group != 0)) {
     fail("'" + mod + "': bad ConvRot group");
+  }
+  if (block && (v.k % spec->block->block != 0 || !valid_convrot_group(spec->block->group) || v.k % spec->block->group != 0)) {
+    fail("'" + mod + "': int8_block K=" + std::to_string(v.k) + " does not fit block_size " + std::to_string(spec->block->block) +
+         " / ConvRot group " + std::to_string(spec->block->group));
   }
   if (fp4) {
     auto s = m.find(mod + ".weight_scale");
@@ -768,6 +960,61 @@ QuantWeights view(const QuantIndex& index, const weights::TensorMap& m, std::str
     if (v.k % 32 != 0) fail("'" + mod + "': nvfp4 K=" + std::to_string(v.k) + " is not a multiple of 32, which the NVFP4 GEMMs need");
     if (reinterpret_cast<std::uintptr_t>(v.weight) % 16 != 0 || reinterpret_cast<std::uintptr_t>(v.block_scale) % 16 != 0) {
       fail("'" + mod + "': nvfp4 weight and block scales must be 16-byte aligned in memory");
+    }
+  } else if (block) {
+    const BlockSpec& bs = *spec->block;
+    const std::int64_t nb = v.k / bs.block;
+    auto f16_plane = [&](const char* suffix, std::vector<std::int64_t> shape, const std::uint16_t** out) {
+      const std::string name = mod + suffix;
+      auto it = m.find(name);
+      if (it == m.end()) fail("'" + name + "' missing");
+      const Tensor& t = it->second;
+      if (t.dtype != mi::DType::kF16 || t.rank != static_cast<int>(shape.size()) || !t.is_contiguous()) {
+        fail("'" + name + "' must be contiguous F16 " + shape_str(shape) + ", got " + t.describe());
+      }
+      for (std::size_t d = 0; d < shape.size(); ++d) {
+        if (t.dim(static_cast<int>(d)) != shape[d]) fail("'" + name + "' must be F16 " + shape_str(shape) + ", got " + t.describe());
+      }
+      if (t.device != v.device) fail("'" + name + "' is on another device than the weight");
+      *out = t.ptr<const std::uint16_t>();
+      if (reinterpret_cast<std::uintptr_t>(*out) % alignof(std::uint16_t) != 0) fail("'" + name + "' is not 2-byte aligned in memory");
+    };
+    v.block = bs;
+    v.block_scale_kind = bs.scale;
+    if (bs.scale == BlockScale::kF16) {
+      f16_plane(".weight_scale", {nb, v.n}, &v.block_scale_f16);
+    } else {
+      f16_plane(".weight_scale", {v.n}, &v.block_scale_f16);
+    }
+    if (bs.scale == BlockScale::kRel8 || bs.scale == BlockScale::kRel4) {
+      const std::vector<std::int64_t> shape =
+          bs.scale == BlockScale::kRel8 ? std::vector<std::int64_t>{nb, v.n} : std::vector<std::int64_t>{v.n, (nb + 1) / 2};
+      auto it = m.find(mod + ".weight_scale_rel");
+      if (it == m.end()) fail("fraction '" + mod + ".weight_scale_rel' missing");
+      const Tensor& t = it->second;
+      if (t.dtype != mi::DType::kU8 || t.rank != 2 || !t.is_contiguous() || t.dim(0) != shape[0] || t.dim(1) != shape[1]) {
+        fail("fraction '" + mod + "' must be contiguous U8 " + shape_str(shape) + ", got " + t.describe());
+      }
+      if (t.device != v.device) fail("fraction '" + mod + "' is on another device than the weight");
+      v.block_frac = t.ptr<const std::uint8_t>();
+    } else if (m.find(mod + ".weight_scale_rel") != m.end()) {
+      fail("'" + mod + "': weight_scale_rel does not belong to scale '" + block_scale_name(bs.scale) + "'");
+    }
+    if (bs.residual_bits > 0) {
+      const std::int64_t qbytes = (v.k * bs.residual_bits + 7) / 8;
+      auto it = m.find(mod + ".weight_residual");
+      if (it == m.end()) fail("residual '" + mod + ".weight_residual' missing");
+      const Tensor& t = it->second;
+      if (t.dtype != mi::DType::kU8 || t.rank != 2 || !t.is_contiguous() || t.dim(0) != v.n || t.dim(1) != qbytes) {
+        fail("residual '" + mod + "' must be contiguous U8 " + shape_str({v.n, qbytes}) + ", got " + t.describe());
+      }
+      if (t.device != v.device) fail("residual '" + mod + "' is on another device than the weight");
+      v.residual = t.ptr<const std::uint8_t>();
+      f16_plane(".weight_residual_scale", {nb, v.n}, &v.residual_scale);
+    } else {
+      for (const char* suffix : {".weight_residual", ".weight_residual_scale"}) {
+        if (m.find(mod + suffix) != m.end()) fail("'" + mod + suffix + "' is present but the spec declares residual_bits 0");
+      }
     }
   } else if (spec->quantized()) {
     auto s = m.find(mod + ".weight_scale");
@@ -790,6 +1037,23 @@ QuantWeights view(const QuantIndex& index, const weights::TensorMap& m, std::str
   }
   return v;
 }
+
+namespace {
+
+// An int8_block F16 scale plane (block step or row scale): every value finite and non-negative (an all-zero block
+// legitimately has step 0; negative or NaN steps would make the GEMM's dequantization meaningless).
+void check_block_f16(const QuantModel& model, const IndexedTensor& t, const std::string& name, const char* what) {
+  if (t.dtype != DType::kF16) fail("'" + name + "': " + what + " must be F16, got " + weights::dtype_name(t.dtype));
+  const std::vector<std::byte> raw = read_tensor(model, t);
+  if (raw.size() % 2 != 0) fail("'" + name + "': " + what + " has an odd byte count");
+  const auto* p = reinterpret_cast<const std::uint16_t*>(raw.data());
+  for (std::size_t i = 0; i < raw.size() / 2; ++i) {
+    const float v = f16_to_float(p[i]);
+    if (!std::isfinite(v) || v < 0.0f) fail("'" + name + "': " + what + " holds a value that is NaN, infinite or negative");
+  }
+}
+
+}  // namespace
 
 QuantIndex to_model_index(const QuantModel& model, const IndexOptions& options) {
   QuantIndex qi;
@@ -843,6 +1107,28 @@ QuantIndex to_model_index(const QuantModel& model, const IndexOptions& options) 
       s.name = l.name + ".weight_scale";
       s.dtype = DType::kU8;  // UE4M3 bytes: the GEMMs read them as raw scale factors
       put(std::move(s));
+    } else if (spec.format == QuantFormat::kInt8Block) {
+      // Keep every stored shape (the [nb, n] block step stays [nb, n], never {n}); the sidecars are the file's.
+      IndexedTensor s = *l.scale;
+      check_block_f16(model, s, l.name, "weight_scale");
+      s.name = l.name + ".weight_scale";
+      put(std::move(s));
+      if (l.block_frac) {
+        IndexedTensor f = *l.block_frac;
+        f.name = l.name + ".weight_scale_rel";
+        put(std::move(f));
+      }
+      if (l.residual) {
+        IndexedTensor r = *l.residual;
+        r.name = l.name + ".weight_residual";
+        put(std::move(r));
+      }
+      if (l.residual_scale) {
+        IndexedTensor r = *l.residual_scale;
+        check_block_f16(model, r, l.name, "weight_residual_scale");
+        r.name = l.name + ".weight_residual_scale";
+        put(std::move(r));
+      }
     } else if (spec.quantized()) {
       IndexedTensor s = *l.scale;
       const std::vector<std::byte> bytes = read_tensor(model, s);
@@ -912,6 +1198,7 @@ void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row
                  float* scale) {
   if (!l.spec.quantized()) fail("linear '" + l.name + "' is not quantized");
   if (l.encoding == Encoding::kNvfp4Raw) fail("linear '" + l.name + "' is nvfp4, which has no INT8 grid (dequantize it instead)");
+  if (l.encoding == Encoding::kInt8BlockRaw) fail("linear '" + l.name + "' is int8_block, which has no per-row scale (dequantize it instead)");
   if (row0 < 0 || rows < 0 || row0 + rows > l.n) fail("rows out of range for '" + l.name + "'");
   if (rows == 0) return;
   const auto n_elems = static_cast<std::size_t>(rows * l.k);
@@ -927,6 +1214,7 @@ void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row
       break;
     case Encoding::kNvfp4Raw:
     case Encoding::kGguf:
+    case Encoding::kInt8BlockRaw:
       break;  // refused above (a GGUF linear's spec is bf16)
     case Encoding::kW4A8:
     case Encoding::kW6A8: {
@@ -973,6 +1261,82 @@ void decode_linear(const QuantModel& model, const QuantLinear& l, std::int8_t* q
   });
 }
 
+namespace {
+
+// One int8_block linear's rows in the rotated basis, as the codec's BlockTensor: the weight rows [row0, row0+rows)
+// and the column slice [row0, row0+rows) of every block-major plane (scale f16 / rel8 fraction / residual scale) or
+// the row range of a per-output-row plane (row scale / rel4 fraction / residual).
+BlockTensor block_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows) {
+  const BlockSpec& bs = *l.spec.block;
+  const std::int64_t k = l.k, nb = k / bs.block;
+  BlockTensor t;
+  t.spec = bs;
+  t.k = k;
+  t.n = rows;
+  t.nb = nb;
+  const std::vector<std::byte> wb = read_rows(model, l.weight, row0, rows);
+  t.q.resize(wb.size());
+  std::memcpy(t.q.data(), wb.data(), wb.size());
+  // F16 [blocks, l.n] -> [blocks, rows], taking the columns of the rows asked for.
+  auto f16_columns = [&](const IndexedTensor& src, std::int64_t blocks, std::vector<std::uint16_t>& dst) {
+    const std::vector<std::byte> raw = read_tensor(model, src);
+    if (raw.size() % 2 != 0) fail("'" + l.name + "': block scale has an odd byte count");
+    const auto* p = reinterpret_cast<const std::uint16_t*>(raw.data());
+    dst.resize(static_cast<std::size_t>(blocks * rows));
+    for (std::int64_t b = 0; b < blocks; ++b) {
+      for (std::int64_t r = 0; r < rows; ++r) dst[static_cast<std::size_t>(b * rows + r)] = p[b * l.n + row0 + r];
+    }
+  };
+  auto u8_columns = [&](const IndexedTensor& src, std::int64_t blocks, std::vector<std::uint8_t>& dst) {
+    const std::vector<std::byte> raw = read_tensor(model, src);
+    const auto* p = reinterpret_cast<const std::uint8_t*>(raw.data());
+    dst.resize(static_cast<std::size_t>(blocks * rows));
+    for (std::int64_t b = 0; b < blocks; ++b) {
+      for (std::int64_t r = 0; r < rows; ++r) dst[static_cast<std::size_t>(b * rows + r)] = p[b * l.n + row0 + r];
+    }
+  };
+  if (bs.scale == BlockScale::kF16) {
+    f16_columns(*l.scale, nb, t.scale);
+  } else {
+    const std::vector<std::byte> raw = read_rows(model, *l.scale, row0, rows);
+    t.scale.resize(static_cast<std::size_t>(rows));
+    std::memcpy(t.scale.data(), raw.data(), raw.size());
+  }
+  if (l.block_frac) {
+    if (bs.scale == BlockScale::kRel8) {
+      u8_columns(*l.block_frac, nb, t.frac);
+    } else {  // rel4: [n, ceil(nb/2)] nibbles, output-row major
+      const std::vector<std::byte> raw = read_rows(model, *l.block_frac, row0, rows);
+      t.frac.resize(raw.size());
+      std::memcpy(t.frac.data(), raw.data(), raw.size());
+    }
+  }
+  if (l.residual) {
+    const std::vector<std::byte> raw = read_rows(model, *l.residual, row0, rows);
+    t.residual.resize(raw.size());
+    std::memcpy(t.residual.data(), raw.data(), raw.size());
+  }
+  if (l.residual_scale) f16_columns(*l.residual_scale, nb, t.residual_scale);
+  for (const std::vector<std::uint16_t>* plane : {&t.scale, &t.residual_scale}) {
+    for (std::uint16_t h : *plane) {
+      const float v = f16_to_float(h);
+      if (!std::isfinite(v) || v < 0.0f) fail("'" + l.name + "': a stored int8_block scale is NaN, infinite or negative");
+    }
+  }
+  return t;
+}
+
+void dequantize_block_linear_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows, float* out) {
+  if (row0 < 0 || rows < 0 || row0 + rows > l.n) fail("rows out of range for '" + l.name + "'");
+  if (rows == 0) return;
+  const BlockTensor t = block_rows(model, l, row0, rows);
+  std::vector<float> rot(static_cast<std::size_t>(rows * l.k));
+  dequantize_block_rows(t, 0, rows, rot.data());
+  convrot_rows(rot.data(), rows, l.k, l.spec.block->group, out);
+}
+
+}  // namespace
+
 void dequantize_linear_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows, float* out) {
   if (!l.spec.quantized()) {
     if (row0 < 0 || rows < 0 || row0 + rows > l.n) fail("rows out of range for '" + l.name + "'");
@@ -990,6 +1354,10 @@ void dequantize_linear_rows(const QuantModel& model, const QuantLinear& l, std::
   }
   if (l.encoding == Encoding::kNvfp4Raw) {
     dequantize_nvfp4_linear_rows(model, l, row0, rows, out, nullptr);
+    return;
+  }
+  if (l.encoding == Encoding::kInt8BlockRaw) {
+    dequantize_block_linear_rows(model, l, row0, rows, out);
     return;
   }
   std::vector<std::int8_t> q(static_cast<std::size_t>(rows * l.k));

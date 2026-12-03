@@ -17,6 +17,60 @@ using kernels::detail::fail;
 
 // No shared alignment helper exists (kernels/basic/detail.h has none); rotate_quantize.cu has its own aligned().
 bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
+bool aligned8(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 8 == 0; }
+
+// The block-scaled operands (Int8Operands' w_frac; see quant.h and docs/block-format.md). sm_70 only: every other
+// dispatch refuses rather than ignoring the block scale and returning the legacy per-row result.
+void check_block_operands(const char* op, const Int8Operands& a) {
+  if (!kernels::sm70::volta()) {
+    fail(op, "a block-scaled weight (w_frac) needs the sm_70 block GEMM; this device is not compute capability 7.0/7.2");
+  }
+  if (a.value_bits != 8) {
+    fail(op, "the block GEMM decodes 8-bit codes only, got value_bits " + std::to_string(a.value_bits) +
+                 " (unpack the stored codes before the call)");
+  }
+  if (a.block != 32 && a.block != 64 && a.block != 128) {
+    fail(op, "block must be 32, 64 or 128, got " + std::to_string(a.block));
+  }
+  if (a.k % a.block != 0) {
+    fail(op, "k must be a multiple of block (k " + std::to_string(a.k) + ", block " + std::to_string(a.block) + ")");
+  }
+  if (a.frac_kind < 0 || a.frac_kind > 2) {
+    fail(op, "frac_kind must be 0 (f16), 1 (rel8) or 2 (rel4), got " + std::to_string(a.frac_kind));
+  }
+  if (a.b_prescale != 0 && a.b_prescale != 1) {
+    fail(op, "b_prescale must be 0 (exact per-block fold) or 1 (fp16 pre-scaled weights), got " +
+                 std::to_string(a.b_prescale));
+  }
+  if (a.w_scale != nullptr) fail(op, "w_scale must be null on the block path (row_scale = w_row_scale, F16)");
+  if (a.frac_parts < 1 || a.frac_parts > 3) {
+    fail(op, "frac_parts must be 1 (canonical [nb, n]) or 3 (a fused qkv's part-major sidecars), got " +
+                 std::to_string(a.frac_parts));
+  }
+  if (a.frac_parts > 1) {
+    if (a.frac_kind == 2) fail(op, "rel4 nibbles are output-row major: frac_parts must be 1");
+    if (a.n % a.frac_parts != 0) {
+      fail(op, "n must be divisible by frac_parts (n " + std::to_string(a.n) + ", frac_parts " +
+                   std::to_string(a.frac_parts) + ")");
+    }
+    const std::int64_t rows = a.frac_rows > 0 ? a.frac_rows : a.n / a.frac_parts;
+    if (a.frac_rows < 0 || rows * a.frac_parts != a.n) {
+      fail(op, "frac_rows " + std::to_string(a.frac_rows) + " does not partition n " + std::to_string(a.n) +
+                   " into " + std::to_string(a.frac_parts) + " parts");
+    }
+  } else if (a.frac_rows != 0) {
+    fail(op, "frac_rows is only used when frac_parts > 1, got " + std::to_string(a.frac_rows));
+  }
+  if (a.frac_kind == 0) {
+    // f16 stores the block step itself: row_scale is 1 by contract, so a row scale would silently double-apply.
+    if (a.w_row_scale != nullptr) fail(op, "f16 block steps define row_scale = 1: w_row_scale must be null");
+    if (!aligned16(a.w_frac)) fail(op, "the F16 block steps (w_frac) must be 16-byte aligned");
+  } else {
+    if (a.w_row_scale == nullptr) fail(op, "rel8/rel4 need the F16 row scale (w_row_scale)");
+    if (!aligned16(a.w_row_scale)) fail(op, "the F16 row scale (w_row_scale) must be 16-byte aligned");
+    if (!aligned8(a.w_frac)) fail(op, "the fraction plane (w_frac) must be 8-byte aligned");
+  }
+}
 
 // A device attribute of the current device, cached per device (int8_tile_for and int8_band run on every launch).
 template <cudaDeviceAttr kAttr>
@@ -62,9 +116,14 @@ Problem check_operands(const char* op, const Int8Operands& a) {
                  std::to_string(a.ldx) + ")");
   }
   if (a.n % kAlignC != 0) fail(op, "n must be a multiple of 8, got " + std::to_string(a.n));
-  if (a.x_q == nullptr || a.x_scale == nullptr || a.w == nullptr || a.w_scale == nullptr) fail(op, "null operand");
-  if (!aligned16(a.x_q) || !aligned16(a.w) || !aligned16(a.w_scale)) {
-    fail(op, "x_q, w and w_scale must be 16-byte aligned");
+  if (a.x_q == nullptr || a.x_scale == nullptr || a.w == nullptr) fail(op, "null operand");
+  if (!aligned16(a.x_q) || !aligned16(a.w)) fail(op, "x_q and w must be 16-byte aligned");
+  if (a.w_frac != nullptr) {
+    check_block_operands(op, a);
+  } else {
+    // The legacy per-row path is unchanged: every operand is required and the float per-column scale is its own.
+    if (a.w_scale == nullptr) fail(op, "null operand");
+    if (!aligned16(a.w_scale)) fail(op, "x_q, w and w_scale must be 16-byte aligned");
   }
   Problem p;
   p.m = static_cast<int>(a.m);
@@ -157,6 +216,16 @@ void int8_gemm(const Int8Operands& op, const __nv_bfloat16* bias, __nv_bfloat16*
   detail::check_output(name, "out", out, ldo, p.n);
   detail::check_vector(name, "bias", bias, /*optional=*/true);
   if (p.m == 0) return;
+  if (op.w_frac != nullptr) {
+#if MOSSINFER_HAVE_SM70
+    // check_operands already refused every non-Volta device; this is the block mainloop (src/kernels/sm70).
+    detail::check_sm75_tile(name, tile);
+    kernels::sm70::int8_gemm(op, bias, out, ldo, stream);
+    return;
+#else
+    kernels::detail::fail(name, "the block-scaled INT8 GEMM is sm_70 only");
+#endif
+  }
 #if MOSSINFER_HAVE_SM70
   if (kernels::sm70::volta()) {
     detail::check_sm75_tile(name, tile);

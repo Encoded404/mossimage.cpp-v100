@@ -84,4 +84,44 @@ int merge_int8_delta_device(const LoraStack& stack, std::string_view module, std
                             bool dither, bool host_weight, void* scratch, std::size_t scratch_bytes,
                             cudaStream_t stream);
 
+// ---- Block base (quant::BlockTensor; block_format.h) ----
+// The device merges of the block policies (lora.h merge_total_block / merge_delta_block / merge_requantize_block), bit
+// for bit: the block total / total-dither / delta / delta-dither kernels (kernels/lora/lora_merge_int8.h) and, for the
+// requantizing policy, its refresh=keep full kernel. Only an 8-bit code plane (value_bits == 8), no residual plane, and
+// the 256-column ConvRot group are taken; a packed base, a residual plane, or a full remerge with
+// MI_LORA_BLOCK_REFRESH=refit/headroom declines (the caller runs the host merge).
+bool device_mergeable_block(const LoraStack& stack, std::string_view module, const quant::BlockSpec& spec);
+
+// Scratch sizing and chunking, as for the INT8 merges. A device target (host_weight false) is merged in one chunk (the
+// block-major scale arrays cannot be rebased); a pinned host target stages its rows. delta_*: the plan also carries an
+// adapter whose current coefficient is 0 (the row still holds the old one), so use them for a delta remerge.
+std::size_t device_merge_block_min_scratch(const LoraStack& stack, std::string_view module, const quant::BlockSpec& spec,
+                                           bool host_weight);
+std::size_t device_merge_block_full_scratch(const LoraStack& stack, std::string_view module, const quant::BlockSpec& spec,
+                                            bool host_weight);
+std::size_t device_merge_block_delta_min_scratch(const LoraStack& stack, std::string_view module,
+                                                 const quant::BlockSpec& spec, bool host_weight,
+                                                 std::span<const float> old_strengths);
+std::size_t device_merge_block_delta_full_scratch(const LoraStack& stack, std::string_view module,
+                                                  const quant::BlockSpec& spec, bool host_weight,
+                                                  std::span<const float> old_strengths);
+std::int64_t device_merge_block_chunk_rows(const LoraStack& stack, std::string_view module,
+                                           const quant::BlockSpec& spec, bool host_weight, std::size_t scratch_bytes);
+
+// The block merges into q [n, k] (I8), the raw F16 scale bytes and the fraction bytes (rel8/rel4; null otherwise):
+// kTotal adds rne(Σ coef·BA / step_b) (+ dither) to the pristine codes; kDelta adds new minus old (old_strengths per
+// file); kFull (refresh keep) dequantizes, adds the total delta and requantizes on the stored step. The scale/frac
+// planes are never written. Pointer location follows host_weight (pinned host memory, row chunks staged, or device
+// memory, merged in place). Returns the adapters merged; throws LoraError as the INT8 paths.
+int merge_block_total_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const std::uint16_t* scale,
+                             const std::uint8_t* frac, const quant::BlockSpec& spec, bool dither, bool host_weight,
+                             void* scratch, std::size_t scratch_bytes, cudaStream_t stream);
+int merge_block_delta_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const std::uint16_t* scale,
+                             const std::uint8_t* frac, const quant::BlockSpec& spec, std::span<const float> old_strengths,
+                             bool dither, bool host_weight, void* scratch, std::size_t scratch_bytes,
+                             cudaStream_t stream);
+int merge_block_full_device(const LoraStack& stack, std::string_view module, std::int8_t* q, const std::uint16_t* scale,
+                            const std::uint8_t* frac, const quant::BlockSpec& spec, bool host_weight, void* scratch,
+                            std::size_t scratch_bytes, cudaStream_t stream);
+
 }  // namespace mi::lora

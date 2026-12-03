@@ -257,7 +257,8 @@ TEST(LoraDora, RequantizeInt8ConvRot) {
   }
   std::vector<std::int8_t> want_q(q.size());
   std::vector<float> want_s(sc.size());
-  ASSERT_TRUE(quant::quantize_convrot_rows(deq.data(), n, k, 256, want_q.data(), want_s.data()));
+  // The merge requantizes on merge_quant_range() (125 by default), not the quantizer's 127 default.
+  ASSERT_TRUE(quant::quantize_convrot_rows(deq.data(), n, k, 256, want_q.data(), want_s.data(), merge_quant_range()));
   std::vector<std::int8_t> got_q = q;
   std::vector<float> got_s = sc;
   EXPECT_EQ(merge_requantize_int8(s, "layers.3.proj.ffn_down", got_q.data(), got_s.data(), n, k, 256, 4), 1);

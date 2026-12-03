@@ -239,6 +239,8 @@ DitFileInfo inspect_dit_file(const weights::SafetensorsFile& header,
   DitFileInfo info;
   info.nvfp4 = std::any_of(model.linears.begin(), model.linears.end(),
                            [](const quant::QuantLinear& l) { return l.spec.format == quant::QuantFormat::kNvfp4; });
+  info.int8_block = std::any_of(model.linears.begin(), model.linears.end(),
+                                [](const quant::QuantLinear& l) { return l.spec.format == quant::QuantFormat::kInt8Block; });
   // One 4-bit format per DiT: a file mixing INT4 ConvRot (convrot_w4a4) and NVFP4 linears is not a supported layout.
   if (info.nvfp4 && std::any_of(model.linears.begin(), model.linears.end(),
                                 [](const quant::QuantLinear& l) { return l.encoding == quant::Encoding::kW4A4; })) {
@@ -1052,6 +1054,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
             case quant::QuantFormat::kInt8Plain: return lora::BaseFormat::kInt8Plain;
             case quant::QuantFormat::kInt4ConvRot: return lora::BaseFormat::kInt4;
             case quant::QuantFormat::kNvfp4: return lora::BaseFormat::kNvfp4;
+            case quant::QuantFormat::kInt8Block: return lora::BaseFormat::kInt8Block;
           }
           throw std::logic_error("LoRA placement: unknown quantization format of " + std::string(module));
         };
@@ -1207,6 +1210,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
                                          tes.model ? &tes.model->index() : nullptr, vs.file);
   in.shapes.dit_bytes = moss_dit::MossDit::persistent_bytes(*src.index);
   if (src.quant) in.shapes.dit_int8_fraction = moss_dit::int8_gemm_fraction(src.quant.get());
+  if (src.quant) in.shapes.dit_int8_block_fraction = moss_dit::int8_block_gemm_fraction(src.quant.get());
   if (src.quant) in.shapes.dit_int4_fraction = moss_dit::int4_gemm_fraction(src.quant.get());
   if (src.quant) in.shapes.dit_nvfp4_fraction = moss_dit::nvfp4_gemm_fraction(src.quant.get());
   if (src.quant && m.lora_sb) {

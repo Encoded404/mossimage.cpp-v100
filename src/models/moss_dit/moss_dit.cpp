@@ -18,6 +18,7 @@
 #include "kernels/basic/norm.h"
 #include "kernels/basic/rope.h"
 #include "kernels/lora/lora_merge_int8.h"
+#include "kernels/sm70/sm70.h"
 #include "kernels/sm75/sm75.h"
 #include "models/lora/lora_merge_device.h"
 #include "models/moss_dit/dit_kernels.h"
@@ -217,8 +218,16 @@ bool has_nvfp4_linears(const quant::QuantIndex* quant) {
   });
 }
 
+bool has_block_linears(const quant::QuantIndex* quant) {
+  if (quant == nullptr) return false;
+  return std::any_of(quant->specs.begin(), quant->specs.end(), [](const auto& kv) {
+    return kv.first.rfind("layers.", 0) == 0 && kv.second.format == quant::QuantFormat::kInt8Block;
+  });
+}
+
 namespace {
-// The share of the block GEMMs' weight elements whose spec has format `f` (NVFP4 weights [N, K/2] count N * K).
+// The share of the block GEMMs' weight elements whose spec has format `f`. NVFP4 weights [N, K/2] count N * K; an
+// int8_block plane below 8 value bits is stored packed and counts its unpacked K too.
 double gemm_fraction(const quant::QuantIndex* quant, quant::QuantFormat f) {
   if (quant == nullptr) return 0.0;
   double part = 0, all = 0;
@@ -227,8 +236,13 @@ double gemm_fraction(const quant::QuantIndex* quant, quant::QuantFormat f) {
       if (t.name.rfind("layers.", 0) != 0 || !t.name.ends_with(".weight") || t.shape.size() != 2) continue;
       const quant::QuantSpec* spec = quant->find_spec(std::string_view(t.name).substr(0, t.name.size() - 7));
       if (spec == nullptr) continue;
-      const double elems = static_cast<double>(t.shape[0]) * static_cast<double>(t.shape[1]) *
-                           (spec->format == quant::QuantFormat::kNvfp4 ? 2.0 : 1.0);
+      double elems = static_cast<double>(t.shape[0]) * static_cast<double>(t.shape[1]);
+      if (spec->format == quant::QuantFormat::kNvfp4) {
+        elems *= 2.0;
+      } else if (spec->format == quant::QuantFormat::kInt8Block && spec->block.has_value() &&
+                 spec->block->value_bits != 8) {
+        elems = static_cast<double>(t.shape[0]) * static_cast<double>(t.shape[1] * 8 / spec->block->value_bits);
+      }
       all += elems;
       if (spec->format == f) part += elems;
     }
@@ -238,6 +252,9 @@ double gemm_fraction(const quant::QuantIndex* quant, quant::QuantFormat f) {
 }  // namespace
 
 double int8_gemm_fraction(const quant::QuantIndex* quant) { return gemm_fraction(quant, quant::QuantFormat::kInt8ConvRot); }
+double int8_block_gemm_fraction(const quant::QuantIndex* quant) {
+  return gemm_fraction(quant, quant::QuantFormat::kInt8Block);
+}
 double int4_gemm_fraction(const quant::QuantIndex* quant) { return gemm_fraction(quant, quant::QuantFormat::kInt4ConvRot); }
 double nvfp4_gemm_fraction(const quant::QuantIndex* quant) { return gemm_fraction(quant, quant::QuantFormat::kNvfp4); }
 
@@ -263,6 +280,15 @@ bool is_packed4(const quant::QuantIndex* quant, const std::string& module) {
 
 void check_lora_merges(const lora::LoraStack& stack, const quant::QuantIndex* quant) {
   for (const lora::Adapter& a : stack.adapters()) {
+    const quant::QuantSpec* const spec = quant != nullptr ? quant->find_spec(a.module) : nullptr;
+    if (!a.side_branch && spec != nullptr && spec->format == quant::QuantFormat::kInt8Block &&
+        (a.dora.has_value() || a.kind != lora::AdapterKind::kLowRank || a.bias_diff.has_value())) {
+      // A block base merges additive low-rank adapters only: DoRA / LoHa / LoKr / a bias delta have no block policy
+      // (lora_file refuses a DoRA at parse time; this catches a hand-built stack).
+      throw std::invalid_argument("mi::moss_dit: cannot merge the adapter of '" + a.module +
+                                  "' into an int8_block base (a block base takes additive low-rank merges only): use a "
+                                  "bf16 or INT8 ConvRot DiT, or a side branch");
+    }
     if (!a.side_branch && is_packed4(quant, a.module)) {
       // A DoRA adapter has no side branch to fall back on: its magnitude scales the base weight, which a 4-bit
       // linear cannot take a merge into.
@@ -431,32 +457,45 @@ MossDit::MergeStaging::MergeStaging(const MergeTarget& t, bool download, MergeSc
   const std::size_t wb = t.w.data == nullptr ? 0 : t.w.nbytes();
   const std::size_t bb = t.bias.data == nullptr ? 0 : t.bias.nbytes();
   const std::size_t sb = t.scale.data == nullptr ? 0 : t.scale.nbytes();
-  // The scratch's views: weight, then bias, then the per-row scales (floats), each on an 8-byte boundary.
+  const std::size_t fb = t.frac.data == nullptr ? 0 : t.frac.nbytes();
+  const std::size_t rb = t.residual.data == nullptr ? 0 : t.residual.nbytes();
+  const std::size_t rsb = t.residual_scale.data == nullptr ? 0 : t.residual_scale.nbytes();
+  // The scratch's views: weight, then bias, then scale, then the block sidecars (frac / residual / residual scale),
+  // each on an 8-byte boundary.
   const auto at8 = [](std::size_t n) { return (n + 7) & ~static_cast<std::size_t>(7); };
-  const std::size_t b_off = at8(wb), s_off = at8(b_off + bb);
-  if (std::byte* const base = scratch != nullptr ? scratch->ensure(at8(s_off + sb)) : nullptr; base != nullptr) {
+  const std::size_t b_off = at8(wb), s_off = at8(b_off + bb), f_off = at8(s_off + sb);
+  const std::size_t r_off = at8(f_off + fb), rs_off = at8(r_off + rb);
+  if (std::byte* const base = scratch != nullptr ? scratch->ensure(at8(rs_off + rsb)) : nullptr; base != nullptr) {
     bw_ = wb != 0 ? base : nullptr;
     bw_n_ = wb;
     bb_ = bb != 0 ? base + b_off : nullptr;
     bb_n_ = bb;
     bs_ = sb != 0 ? base + s_off : nullptr;
     bs_n_ = sb;
+    bf_ = fb != 0 ? base + f_off : nullptr;
+    bf_n_ = fb;
+    br_ = rb != 0 ? base + r_off : nullptr;
+    br_n_ = rb;
+    brs_ = rsb != 0 ? base + rs_off : nullptr;
+    brs_n_ = rsb;
   } else {
-    if (wb != 0) {
-      hw_.resize(wb);  // a re-merge overwrites every byte: the zero fill is only paid without a scratch
-      bw_ = hw_.data();
-      bw_n_ = wb;
-    }
-    if (bb != 0) {
-      hb_.resize(bb);
-      bb_ = hb_.data();
-      bb_n_ = bb;
-    }
-    if (sb != 0) {
-      hs_.resize(sb);
-      bs_ = hs_.data();
-      bs_n_ = sb;
-    }
+    const auto own = [](std::vector<std::byte>& dst, std::size_t n, std::byte*& p) {
+      if (n == 0) return;
+      dst.resize(n);  // a re-merge overwrites every byte: the zero fill is only paid without a scratch
+      p = dst.data();
+    };
+    own(hw_, wb, bw_);
+    bw_n_ = wb;
+    own(hb_, bb, bb_);
+    bb_n_ = bb;
+    own(hs_, sb, bs_);
+    bs_n_ = sb;
+    own(hf_, fb, bf_);
+    bf_n_ = fb;
+    own(hr_, rb, br_);
+    br_n_ = rb;
+    own(hrs_, rsb, brs_);
+    brs_n_ = rsb;
   }
   const auto fetch = [&](const Tensor& x, std::byte* dst) {
     if (x.data == nullptr || dst == nullptr || !download) return;
@@ -470,6 +509,9 @@ MossDit::MergeStaging::MergeStaging(const MergeTarget& t, bool download, MergeSc
   fetch(t.w, bw_);
   fetch(t.bias, bb_);
   fetch(t.scale, bs_);
+  fetch(t.frac, bf_);
+  fetch(t.residual, br_);
+  fetch(t.residual_scale, brs_);
 }
 
 MossDit::MergeStaging::MergeStaging(const MergeTarget* t, const MergeStaging& copy) : target(t) {
@@ -481,9 +523,15 @@ MossDit::MergeStaging::MergeStaging(const MergeTarget* t, const MergeStaging& co
   keep(hw_, copy.bw_, copy.bw_n_, bw_);
   keep(hb_, copy.bb_, copy.bb_n_, bb_);
   keep(hs_, copy.bs_, copy.bs_n_, bs_);
+  keep(hf_, copy.bf_, copy.bf_n_, bf_);
+  keep(hr_, copy.br_, copy.br_n_, br_);
+  keep(hrs_, copy.brs_, copy.brs_n_, brs_);
   bw_n_ = copy.bw_n_;
   bb_n_ = copy.bb_n_;
   bs_n_ = copy.bs_n_;
+  bf_n_ = copy.bf_n_;
+  br_n_ = copy.br_n_;
+  brs_n_ = copy.brs_n_;
 }
 
 void MossDit::MergeStaging::store() const {
@@ -501,13 +549,74 @@ void MossDit::MergeStaging::store() const {
   put(target->w, bw_, bw_n_);
   put(target->bias, bb_, bb_n_);
   put(target->scale, bs_, bs_n_);
+  put(target->frac, bf_, bf_n_);
+  put(target->residual, br_, br_n_);
+  put(target->residual_scale, brs_, brs_n_);
   // A host-to-device cudaMemcpy may return before its DMA lands, and the engine's non-blocking streams do not order
   // after the legacy stream: wait for the copies here.
   if (device) MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
 }
 
+lora::BlockBase MossDit::block_base_of(const MergeStaging& staging, const MergeTarget& t) {
+  lora::BlockBase b;
+  b.spec = t.block_spec;
+  b.n = t.w.dim(0);
+  b.k = t.w.dim(1);
+  b.nb = b.k / b.spec.block;
+  b.q = staging.w<std::int8_t>();
+  b.scale = staging.scale_bytes();
+  b.frac = staging.frac();
+  b.residual = staging.residual();
+  b.residual_scale = staging.residual_scale();
+  return b;
+}
+
+quant::BlockTensor MossDit::block_tensor_of(const MergeStaging& staging, const MergeTarget& t) {
+  quant::BlockTensor out;
+  out.spec = t.block_spec;
+  out.n = t.w.dim(0);
+  out.k = t.w.dim(1);
+  out.nb = out.k / out.spec.block;
+  const std::int8_t* const q = staging.w<const std::int8_t>();
+  out.q.assign(q, q + out.q_bytes());
+  const auto* const scale = reinterpret_cast<const std::uint16_t*>(staging.scale_bytes());
+  out.scale.assign(scale, scale + out.scale_count());
+  if (out.frac_bytes() > 0) {
+    const std::uint8_t* const frac = staging.frac();
+    out.frac.assign(frac, frac + out.frac_bytes());
+  }
+  if (out.spec.residual_bits > 0) {
+    const std::int64_t res_bytes = out.n * ((out.k * out.spec.residual_bits + 7) / 8);
+    const std::uint8_t* const residual = staging.residual();
+    out.residual.assign(residual, residual + res_bytes);
+    const auto* const res_scale = reinterpret_cast<const std::uint16_t*>(staging.residual_scale());
+    out.residual_scale.assign(res_scale, res_scale + out.nb * out.n);
+  }
+  return out;
+}
+
+void MossDit::block_store(const quant::BlockTensor& src, MergeStaging& staging, const MergeTarget& t) {
+  lora::BlockBase dst = block_base_of(staging, t);
+  if (dst.spec != src.spec || dst.n != src.n || dst.k != src.k) {
+    throw std::logic_error("mi::moss_dit: block staging does not match the merged block tensor");
+  }
+  std::copy(src.q.begin(), src.q.end(), static_cast<std::int8_t*>(dst.q));
+  std::copy(src.scale.begin(), src.scale.end(), static_cast<std::uint16_t*>(dst.scale));
+  if (!src.frac.empty()) std::copy(src.frac.begin(), src.frac.end(), static_cast<std::uint8_t*>(dst.frac));
+  if (!src.residual.empty()) std::copy(src.residual.begin(), src.residual.end(), static_cast<std::uint8_t*>(dst.residual));
+  if (!src.residual_scale.empty()) {
+    std::copy(src.residual_scale.begin(), src.residual_scale.end(), static_cast<std::uint16_t*>(dst.residual_scale));
+  }
+}
+
 void MossDit::remerge_into(const lora::PristineWeights& pristine, const lora::LoraStack& stack, const std::string& module,
                            const MergeTarget& t, MergeStaging& staging) {
+  if (t.block) {
+    // The block base's policy (pristine/full, total, total-dither; kDelta falls back to the requantizing merge here):
+    // PristineWeights restores the stored q/scale/frac arrays, then merges and writes the staging copy back.
+    pristine.remerge_block(stack, module, block_base_of(staging, t));
+    return;
+  }
   if (t.group == 0) {
     pristine.remerge_bf16(stack, module, staging.w<std::uint16_t>(), staging.bias());
   } else if (lora::merge_scheme() == lora::MergeScheme::kTotal && lora::merge_quant_range() == 127.0f &&
@@ -541,6 +650,37 @@ bool MossDit::merge_on_device(const lora::LoraStack& stack, const std::string& m
   const bool host = t.w.device != Device::kCUDA;
   runtime::StackScope scope(arena_);
   const std::size_t avail = arena_.available() / runtime::kArenaAlign * runtime::kArenaAlign;
+  if (t.block) {
+    // The block base's device policies: total / total-dither and delta / delta-dither always, the requantizing policy
+    // only with refresh keep (a refit/headroom re-derives every block scale, which quant::merge_block does on the host).
+    if (t.w.dtype != DType::kI8 || !lora::device_mergeable_block(stack, module, t.block_spec)) return false;
+    const lora::MergeScheme scheme = lora::merge_scheme();
+    const bool delta = (scheme == lora::MergeScheme::kDelta || scheme == lora::MergeScheme::kDeltaDither) && remerge &&
+                       merge_strengths_.size() == static_cast<std::size_t>(stack.files());
+    const bool total = scheme == lora::MergeScheme::kTotal || scheme == lora::MergeScheme::kTotalDither;
+    if (!delta && !total && lora::block_merge_refresh() != quant::MergeOptions::Refresh::kKeep) return false;
+    const std::size_t min_scratch =
+        delta ? lora::device_merge_block_delta_min_scratch(stack, module, t.block_spec, host, merge_strengths_)
+              : lora::device_merge_block_min_scratch(stack, module, t.block_spec, host);
+    if (avail < min_scratch) return false;
+    const std::size_t bytes =
+        std::min(avail, delta ? lora::device_merge_block_delta_full_scratch(stack, module, t.block_spec, host, merge_strengths_)
+                              : lora::device_merge_block_full_scratch(stack, module, t.block_spec, host));
+    void* const scratch = arena_.alloc_stack(bytes);
+    auto* const q = static_cast<std::int8_t*>(t.w.data);
+    const auto* const scale = static_cast<const std::uint16_t*>(t.scale.data);
+    const auto* const frac = t.frac.data != nullptr ? static_cast<const std::uint8_t*>(t.frac.data) : nullptr;
+    if (delta) {
+      lora::merge_block_delta_device(stack, module, q, scale, frac, t.block_spec, merge_strengths_,
+                                     scheme == lora::MergeScheme::kDeltaDither, host, scratch, bytes, nullptr);
+    } else if (total) {
+      lora::merge_block_total_device(stack, module, q, scale, frac, t.block_spec,
+                                     scheme == lora::MergeScheme::kTotalDither, host, scratch, bytes, nullptr);
+    } else {
+      lora::merge_block_full_device(stack, module, q, scale, frac, t.block_spec, host, scratch, bytes, nullptr);
+    }
+    return true;
+  }
   if (t.group == kernels::lora::kMergeConvRotGroup && t.w.dtype == DType::kI8 &&
       lora::integer_merge_supported(stack, module)) {
     const lora::MergeScheme scheme = lora::merge_scheme();
@@ -600,12 +740,28 @@ MossDit::MergeTarget MossDit::merge_target(const TensorMap& m, const std::string
   if (t.w.dtype == DType::kBF16) {
     const auto b = m.find(module + ".bias");
     if (b != m.end() && b->second.dtype == DType::kBF16) t.bias = b->second;
-  } else {
-    t.scale = m.at(module + ".weight_scale");
-    const quant::QuantSpec* spec = quant_ != nullptr ? quant_->find_spec(module) : nullptr;
-    if (spec == nullptr || spec->format != quant::QuantFormat::kInt8ConvRot) throw std::runtime_error(packed4_merge_message(module));
-    t.group = spec->group;
+    return t;
   }
+  const quant::QuantSpec* spec = quant_ != nullptr ? quant_->find_spec(module) : nullptr;
+  if (spec != nullptr && spec->format == quant::QuantFormat::kInt8Block) {
+    // The block base: codes, the raw F16 step array and the optional fraction / residual planes, as the loader lists
+    // them (quant_model.h). The spec names the block geometry the merges and any device kernel need.
+    if (!spec->block.has_value()) throw std::runtime_error("mi::moss_dit: '" + module + "' is int8_block without a block spec");
+    t.block = true;
+    t.block_spec = *spec->block;
+    t.group = spec->block->group;
+    t.scale = m.at(module + ".weight_scale");
+    const auto frac = m.find(module + ".weight_scale_rel");
+    if (frac != m.end()) t.frac = frac->second;
+    const auto residual = m.find(module + ".weight_residual");
+    if (residual != m.end()) t.residual = residual->second;
+    const auto residual_scale = m.find(module + ".weight_residual_scale");
+    if (residual_scale != m.end()) t.residual_scale = residual_scale->second;
+    return t;
+  }
+  t.scale = m.at(module + ".weight_scale");
+  if (spec == nullptr || spec->format != quant::QuantFormat::kInt8ConvRot) throw std::runtime_error(packed4_merge_message(module));
+  t.group = spec->group;
   return t;
 }
 
@@ -768,6 +924,29 @@ void MossDit::remerge_lora_modules(const lora::LoraStack& stack, const std::vect
   const bool delta_scheme = (scheme == lora::MergeScheme::kDelta || scheme == lora::MergeScheme::kDeltaDither) &&
                             merge_strengths_.size() == static_cast<std::size_t>(stack.files());
   for (const auto& [module, t] : todo) {
+    if (t.block) {
+      if (delta_scheme && lora::integer_merge_supported(stack, module) && t.block_spec.residual_bits == 0) {
+        // The rows as they are plus the new-minus-old integer steps: no pristine read, no upload of the base.
+        if (merge_on_device(stack, module, t, true)) continue;
+        MergeStaging staging(t, true, &scratch);
+        quant::BlockTensor cur = block_tensor_of(staging, t);
+        quant::BlockTensor base = cur;  // shape/spec only: a delta starts from the current rows
+        lora::merge_delta_block(stack, module, base, cur, merge_strengths_, scheme == lora::MergeScheme::kDeltaDither);
+        block_store(cur, staging, t);
+        staging.store();
+        continue;
+      }
+      MergeStaging staging(t, false, &scratch);
+      if (lora::device_mergeable_block(stack, module, t.block_spec)) {
+        // The pristine q/scale/frac arrays back into the target, then the merge on the GPU.
+        pristine_->restore_block(module, block_base_of(staging, t));
+        staging.store();
+        if (merge_on_device(stack, module, t, true)) continue;
+      }
+      remerge_into(*pristine_, stack, module, t, staging);
+      staging.store();
+      continue;
+    }
     if (delta_scheme && t.w.dtype == DType::kI8 && t.group == kernels::lora::kMergeConvRotGroup &&
         lora::integer_merge_supported(stack, module)) {
       // The rows as they are plus the new-minus-old integer steps: no pristine read, no upload of the base.
@@ -821,6 +1000,18 @@ std::size_t MossDit::pristine_bytes(const lora::LoraStack& stack, const quant::Q
     if (t == nullptr || !stack.keeps_pristine(module)) continue;
     const auto n = static_cast<std::size_t>(t->n), k = static_cast<std::size_t>(t->k);
     const quant::QuantSpec* spec = quant != nullptr ? quant->find_spec(module) : nullptr;
+    if (spec != nullptr && spec->format == quant::QuantFormat::kInt8Block && spec->block.has_value()) {
+      // A block base's pristine copy is its stored q / scale / frac (and residual) arrays, verbatim.
+      quant::BlockTensor b;
+      b.spec = *spec->block;
+      b.n = t->n;
+      b.k = t->k;
+      b.nb = b.k / b.spec.block;
+      const std::int64_t residual = b.spec.residual_bits == 0 ? 0 : b.n * ((b.k * b.spec.residual_bits + 7) / 8);
+      const std::int64_t residual_scale = b.spec.residual_bits == 0 ? 0 : b.nb * b.n;
+      total += static_cast<std::size_t>(b.q_bytes() + 2 * b.scale_count() + b.frac_bytes() + residual + 2 * residual_scale);
+      continue;
+    }
     total += spec != nullptr && spec->quantized() ? n * k + 4 * n : 2 * n * k + (t->has_bias ? 2 * n : 0);
   }
   return total;
@@ -861,6 +1052,10 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
   if (config_.nvfp4) {
     if (const std::string why = nvfp4_unsupported_reason(); !why.empty()) throw std::runtime_error("mi::moss_dit: " + why);
   }
+  if (has_block_linears(quant) && !kernels::sm70::volta()) {
+    throw std::runtime_error("mi::moss_dit: the DiT has int8_block linears, whose block-scaled GEMM runs on the sm_70 "
+                             "(Volta) kernel only; this device/build does not run it");
+  }
   const auto t0 = std::chrono::steady_clock::now();
   gemm_workspace_ = arena.alloc_persistent(kernels::Gemm::kWorkspaceBytes);
   weights::ReaderCache readers(index, direct_io, host_files);
@@ -876,6 +1071,35 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
   MergeScratch merge_scratch;  // one pinned block for every module of the load; each owns pageable memory without it
   // One module on the host (its target's bytes have arrived): staging copy, merged, stored back.
   const auto merge_on_host = [&](const std::string& module, const MergeTarget& t) {
+    if (t.block) {
+      // A block base merges on the host as an owning quant::BlockTensor: the pristine policy through PristineWeights, or
+      // (an adapter merged in place, without a pristine copy) the loaded bits as the base.
+      const lora::MergeScheme scheme = lora::merge_scheme();
+      const bool total = scheme == lora::MergeScheme::kTotal || scheme == lora::MergeScheme::kTotalDither;
+      if (!merges->keeps_pristine(module)) {
+        MergeStaging staging(t, true, &merge_scratch);
+        quant::BlockTensor base = block_tensor_of(staging, t);
+        quant::BlockTensor merged = base;
+        if (total && base.spec.residual_bits == 0) {
+          lora::merge_total_block(*merges, module, base, merged, scheme == lora::MergeScheme::kTotalDither);
+        } else {
+          lora::merge_requantize_block(*merges, module, base, merged);
+        }
+        block_store(merged, staging, t);
+        staging.store();
+        no_pristine_ = true;
+        return;
+      }
+      if (!pristine_) pristine_ = std::make_unique<lora::PristineWeights>();
+      if (!pristine_->has(module)) {
+        MergeStaging loaded(t, true, &merge_scratch);
+        pristine_->keep_block(module, block_base_of(loaded, t));
+      }
+      MergeStaging staging(t, false, &merge_scratch);
+      remerge_into(*pristine_, *merges, module, t, staging);
+      staging.store();
+      return;
+    }
     if (!merges->keeps_pristine(module)) {
       // Merged in place from the loaded bits, without a pristine copy (a merged edit adapter's block modules): a
       // strength or placement change reloads the model (can_remerge()).
@@ -915,7 +1139,14 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
       const bool device_bf16 = t.group == 0 && lora::device_mergeable(*merges, module);
       const bool device_int8 = t.w.dtype == DType::kI8 && t.group == kernels::lora::kMergeConvRotGroup &&
                                lora::device_mergeable_int8(*merges, module, t.group);
-      if (device_bf16 || device_int8) {
+      // A block base takes the device kernels for the total policy (and for the requantizing policy with refresh keep;
+      // a delta scheme at load is a pristine remerge, so it takes the requantizing kernel condition).
+      const lora::MergeScheme load_scheme = lora::merge_scheme();
+      const bool device_block =
+          t.block && t.w.dtype == DType::kI8 && lora::device_mergeable_block(*merges, module, t.block_spec) &&
+          (load_scheme == lora::MergeScheme::kTotal || load_scheme == lora::MergeScheme::kTotalDither ||
+           lora::block_merge_refresh() == quant::MergeOptions::Refresh::kKeep);
+      if (device_bf16 || device_int8 || device_block) {
         device_merges.emplace_back(module, t);
         continue;
       }
@@ -997,7 +1228,11 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
       if (!pristine_) pristine_ = std::make_unique<lora::PristineWeights>();
       if (!pristine_->has(module)) {
         const MergeStaging loaded(t, true);
-        if (t.group == 0) {
+        if (t.block) {
+          // The block base's pristine is its q + raw F16 scale/frac/residual bytes (PristineWeights::keep_block);
+          // keep_int8 would read the half scale array as floats and tag the entry as a per-row INT8 one.
+          pristine_->keep_block(module, block_tensor_of(loaded, t));
+        } else if (t.group == 0) {
           pristine_->keep_bf16(module, loaded.w<std::uint16_t>(), t.w.dim(0), t.w.dim(1), loaded.bias());
         } else {
           pristine_->keep_int8(module, loaded.w<std::int8_t>(), loaded.scale(), t.w.dim(0), t.w.dim(1), t.group);

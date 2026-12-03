@@ -52,6 +52,7 @@
 #include <string_view>
 
 #include "core/tensor.h"
+#include "kernels/quant/quant.h"
 #include "models/moss_dit/dit_block_fused.h"
 #include "models/lora/side_branch.h"
 #include "models/moss_dit/dit_weights.h"
@@ -130,6 +131,15 @@ std::size_t nvfp4_sf_bytes(std::int64_t l);
 // also attends to that many reference keys (BlockRun::slot_rows).
 std::size_t q8_attention_workspace_bytes(std::int64_t hw, std::span<const std::int64_t> text_lengths, AttentionMode mode,
                                          std::int64_t ref_tokens = 0);
+
+// The Int8Operands of a block-scaled linear (docs/block-format.md's GEMM contract; dit_block_quant.cpp uses this for
+// every block site). x_q / x_scale are the rotated, per-token INT8 activations. The block fields are set for
+// f16 / rel8 / rel4; a scale 'row' linear has no block factor and runs the legacy per-row path, so its F32 row scale
+// (BlockLinear::row_scale_f32) goes in w_scale and the block fields stay unset. A fused qkv passes its whole [3 * n, k]
+// weight and part-major sidecars with frac_parts = parts and frac_rows = rows. Exposed for the tests; the GEMM validates
+// the rest.
+kernels::quant::Int8Operands block_operands(const BlockLinear& w, const std::int8_t* x_q, std::int64_t ldx,
+                                            const float* x_scale, std::int64_t m);
 
 // The block on run `run` of `a` with weights `w` (any mix of bf16, INT8, INT4 and NVFP4 linears, dit_weights.h), bf16 pairs routed
 // by `route` as run_block_fused does. Operands 256-byte aligned (arena allocations, kArenaAlign weights). Buffers that

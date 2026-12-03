@@ -258,10 +258,15 @@ class Planner {
     const double dim = s_.dit_dim > 0 ? s_.dit_dim : 3072;
     const double f4 = s_.dit_precision == Precision::kInt4 ? std::clamp(s_.dit_int4_fraction, 0.0, 1.0) : 0.0;
     const double fn = s_.dit_precision == Precision::kNvfp4 ? std::clamp(s_.dit_nvfp4_fraction, 0.0, 1.0) : 0.0;
-    const double f8 = std::clamp(s_.dit_int8_fraction, 0.0, 1.0 - f4 - fn);
+    // The block-scaled INT8 share is costed at the per-row INT8 speedup times its own (measured, < 1) speed factor: the
+    // per-block fold keeps it slower than the per-row GEMM it shares the tensor-core work with.
+    const double fb =
+        s_.dit_precision == Precision::kInt8 ? std::clamp(s_.dit_int8_block_fraction, 0.0, 1.0 - f4 - fn) : 0.0;
+    const double f8 = std::clamp(s_.dit_int8_fraction, 0.0, 1.0 - f4 - fn - fb);
+    const double block_speed = in_.caps.int8_gemm_speedup * std::max(1e-3, in_.caps.int8_block_gemm_speed);
     const double gemm = s_.dit_precision != Precision::kBf16
                             ? 2.0 * static_cast<double>(s_.dit_params) * l *
-                                  ((1.0 - f8 - f4 - fn) + f8 / in_.caps.int8_gemm_speedup +
+                                  ((1.0 - f8 - fb - f4 - fn) + f8 / in_.caps.int8_gemm_speedup + fb / block_speed +
                                    f4 / (in_.caps.int4_mma_native ? kInt4GemmSpeedup : kInt4ViaInt8Speedup) +
                                    fn / (in_.caps.int8_gemm_speedup * (in_.caps.nvfp4_native ? kNvfp4SpeedVsInt8 : 1.0)))
                             : static_cast<double>(s_.dit_bytes) * l;

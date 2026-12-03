@@ -185,17 +185,22 @@ struct ComputeConfig {
 enum class Int4Route { kAuto, kNative, kViaInt8 };
 
 // The precision of the block linears of a DiT index: "bf16" (quant == nullptr: the bundle, or every linear bf16),
-// "int8_convrot256" (all INT8), "int4_convrot256" (all INT4) or "mixed (N int4_convrot256, M bf16)".
+// "int8_convrot256" (all INT8), "int8_block:..." (the block-scaled format's describe), "int4_convrot256" (all INT4) or
+// "mixed (...)".
 std::string describe_linears(const quant::QuantIndex* quant);
-// Some block linear of `quant` is quantized, INT8 or INT4 (false for nullptr).
+// Some block linear of `quant` is quantized (INT8, INT4, NVFP4 or block-scaled INT8; false for nullptr).
 bool has_quantized_linears(const quant::QuantIndex* quant);
 // Some block linear of `quant` is INT4 (false for nullptr).
 bool has_int4_linears(const quant::QuantIndex* quant);
 // Some block linear of `quant` is NVFP4 (false for nullptr).
 bool has_nvfp4_linears(const quant::QuantIndex* quant);
-// The fraction of the block GEMMs' weight elements (their FLOPs) that are INT8 / INT4 / NVFP4 (0 for nullptr): a mixed
-// file's share. NVFP4 weights count their unpacked K (INT4's stored [N, K/2] count as stored).
+// Some block linear of `quant` is block-scaled INT8 (int8_block; false for nullptr).
+bool has_block_linears(const quant::QuantIndex* quant);
+// The fraction of the block GEMMs' weight elements (their FLOPs) that are INT8 ConvRot / block-scaled INT8 / INT4 /
+// NVFP4 (0 for nullptr): a mixed file's share. NVFP4 weights count their unpacked K (INT4's stored [N, K/2] count as
+// stored); a packed int8_block plane counts its unpacked K.
 double int8_gemm_fraction(const quant::QuantIndex* quant);
+double int8_block_gemm_fraction(const quant::QuantIndex* quant);
 double int4_gemm_fraction(const quant::QuantIndex* quant);
 double nvfp4_gemm_fraction(const quant::QuantIndex* quant);
 // Runtime LoRA on a quantized DiT:
@@ -283,8 +288,8 @@ class MossDit {
   ~MossDit();
   // Whether `stack` has merged adapters on block `block` (they need the block resident or a pinned host copy).
   static bool block_has_merges(const lora::LoraStack& stack, int block);
-  // Host bytes of the pristine copies a model loaded with `stack`'s merges keeps (bf16 n*k*2 (+ bias), INT8 n*k + 4n),
-  // and what this model keeps now.
+  // Host bytes of the pristine copies a model loaded with `stack`'s merges keeps (bf16 n*k*2 (+ bias), INT8 n*k + 4n, a
+  // block base its stored q/scale/frac/residual arrays), and what this model keeps now.
   static std::size_t pristine_bytes(const lora::LoraStack& stack, const quant::QuantIndex* quant);
   std::size_t pristine_bytes() const;
   MossDit(const MossDit&) = delete;
@@ -501,7 +506,12 @@ class MossDit {
   // Runtime-LoRA merges: the pristine weights of the merged modules and where each module's merged weights live.
   struct MergeTarget {
     Tensor w, bias, scale;  // bias / scale empty when absent / bf16
-    int group = 0;          // INT8 ConvRot group; 0: bf16
+    int group = 0;          // INT8 ConvRot group (a block base: the block's ConvRot group); 0: bf16
+    // Block base (quant::BlockSpec): w holds the codes, scale the raw F16 step array, frac / residual / residual_scale
+    // the optional sidecars. `block` distinguishes it from the legacy per-row INT8 target (both have I8 `w`).
+    bool block = false;
+    quant::BlockSpec block_spec;
+    Tensor frac, residual, residual_scale;
   };
   // One pass's pinned host staging, shared by the modules it merges: sized to the largest one and freed when the pass
   // ends. It saves a per-module pageable allocation, the zero fill of a fresh vector, and a pinned source uploads about
@@ -533,26 +543,41 @@ class MossDit {
     MergeStaging(MergeStaging&&) noexcept = default;
     MergeStaging(const MergeStaging&) = delete;
     MergeStaging& operator=(const MergeStaging&) = delete;
-    std::size_t bytes() const { return bw_n_ + bb_n_ + bs_n_; }
+    std::size_t bytes() const { return bw_n_ + bb_n_ + bs_n_ + bf_n_ + br_n_ + brs_n_; }
     template <typename T>
     T* w() const { return reinterpret_cast<T*>(bw_); }
     std::uint16_t* bias() const { return bb_n_ == 0 ? nullptr : reinterpret_cast<std::uint16_t*>(bb_); }
     float* scale() const { return bs_n_ == 0 ? nullptr : reinterpret_cast<float*>(bs_); }
+    // A block base's raw F16 scale bytes (the legacy INT8 target's per-row floats use scale()).
+    std::uint8_t* scale_bytes() const { return bs_n_ == 0 ? nullptr : reinterpret_cast<std::uint8_t*>(bs_); }
+    std::uint8_t* frac() const { return bf_n_ == 0 ? nullptr : reinterpret_cast<std::uint8_t*>(bf_); }
+    std::uint8_t* residual() const { return br_n_ == 0 ? nullptr : reinterpret_cast<std::uint8_t*>(br_); }
+    std::uint8_t* residual_scale() const { return brs_n_ == 0 ? nullptr : reinterpret_cast<std::uint8_t*>(brs_); }
     // Writes the copy into the target: device targets uploaded and synchronized (visible to every stream on return),
     // host targets copied.
     void store() const;
 
    private:
     const MergeTarget* target;
-    std::vector<std::byte> hw_, hb_, hs_;  // owned (pageable); empty when the scratch lends the bytes
-    std::byte* bw_ = nullptr;              // the weight bytes: hw_'s or the scratch's
+    // Owned (pageable); empty when the scratch lends the bytes. hw_/hb_/hs_ are the legacy regions, hf_/hr_/hrs_ the
+    // block base's fraction / residual / residual-scale sidecars.
+    std::vector<std::byte> hw_, hb_, hs_, hf_, hr_, hrs_;
+    std::byte* bw_ = nullptr;  // the weight bytes: hw_'s or the scratch's
     std::byte* bb_ = nullptr;
     std::byte* bs_ = nullptr;
-    std::size_t bw_n_ = 0, bb_n_ = 0, bs_n_ = 0;
+    std::byte* bf_ = nullptr;
+    std::byte* br_ = nullptr;
+    std::byte* brs_ = nullptr;
+    std::size_t bw_n_ = 0, bb_n_ = 0, bs_n_ = 0, bf_n_ = 0, br_n_ = 0, brs_n_ = 0;
   };
   // staging = merge(pristine copy of `module`) for `stack`'s strengths, from `pristine` (host math only).
   static void remerge_into(const lora::PristineWeights& pristine, const lora::LoraStack& stack, const std::string& module,
                            const MergeTarget& t, MergeStaging& staging);
+  // A block base's staging bytes as the lora::BlockBase view (the merge writes through it) and as an owning
+  // quant::BlockTensor (the host block merges' operand); block_store writes a BlockTensor back into the staging.
+  static lora::BlockBase block_base_of(const MergeStaging& staging, const MergeTarget& t);
+  static quant::BlockTensor block_tensor_of(const MergeStaging& staging, const MergeTarget& t);
+  static void block_store(const quant::BlockTensor& src, MergeStaging& staging, const MergeTarget& t);
   // remerge_lora restricted to `modules` (names from merge_targets_): the merge targets they name, in load order.
   void remerge_lora_modules(const lora::LoraStack& stack, const std::vector<std::string>& modules);
   // The device merge of `module` into a bf16 or INT8 ConvRot target in place on the GPU (lora_merge_device.h, the

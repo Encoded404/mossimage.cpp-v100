@@ -581,6 +581,7 @@ struct DitFileInfo {
   int static_input_scales = 0;
   std::string remarks;
   bool nvfp4 = false;   // some linear is NVFP4
+  bool int8_block = false;  // some linear is the block-scaled INT8 format (int8_block; the sm_70 block GEMM)
   // baked_edit_adapters of the file's metadata: the moss-edit-lora adapters `moss-infer quantize --lora` merged into it
   // (empty: none). Such a DiT is edit-capable: reference images run without the no-adapter warning, and an edit adapter
   // passed again as a runtime LoRA is warned about (refused with lora_strict). The remarks name it too.

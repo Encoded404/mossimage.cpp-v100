@@ -118,10 +118,47 @@ kn::Nvfp4Operands operands_nv(const kn::Nvfp4Act& x, const Nvfp4Linear& w, std::
 }
 
 bool bf16_up_gate_runs_op_by_op(const BlockTensors& w, const FusedRoute& route, bool lora) {
-  return w.up_gate8.empty() && w.up_gate4.empty() && w.up_gate_nvfp4.empty() && !route.up_gate && !lora;
+  return w.up_gate8.empty() && w.up_gate4.empty() && w.up_gate_nvfp4.empty() && w.up_gate_blk.empty() && !route.up_gate &&
+         !lora;
 }
 
 }  // namespace
+
+kernels::quant::Int8Operands block_operands(const BlockLinear& w, const std::int8_t* x_q, std::int64_t ldx,
+                                            const float* x_scale, std::int64_t m) {
+  kernels::quant::Int8Operands op;
+  op.x_q = x_q;
+  op.ldx = ldx;
+  op.x_scale = x_scale;
+  op.w = static_cast<const std::int8_t*>(w.w.data);
+  op.m = m;
+  op.n = w.n;
+  op.k = w.k;
+  op.value_bits = w.spec.value_bits;
+  if (w.spec.scale == quant::BlockScale::kRow) {
+    // No block factor: the legacy per-row path with the F16 row step widened to F32 by the loader.
+    op.w_scale = static_cast<const float*>(w.row_scale_f32.data);
+    return op;
+  }
+  op.block = w.spec.block;
+  op.frac_kind = w.spec.scale == quant::BlockScale::kF16 ? 0 : (w.spec.scale == quant::BlockScale::kRel8 ? 1 : 2);
+  op.w_frac = w.spec.scale == quant::BlockScale::kF16 ? static_cast<const void*>(w.scale.data)
+                                               : static_cast<const void*>(w.frac.data);
+  // f16 block steps define row_scale = 1; rel8/rel4 carry the F16 row step.
+  op.w_row_scale =
+      w.spec.scale == quant::BlockScale::kF16 ? nullptr : static_cast<const std::uint16_t*>(w.scale.data);
+  op.w_scale = nullptr;  // the block path refuses a float per-column scale
+  // A fused qkv's f16/rel8 sidecars are part-major; rel4 nibbles are output-row major (frac_parts = 1).
+  if (w.spec.scale == quant::BlockScale::kF16 || w.spec.scale == quant::BlockScale::kRel8) {
+    op.frac_parts = w.parts;
+    op.frac_rows = w.parts > 1 ? w.rows : 0;
+  }
+  // The pre-scale wins on the 128x128 tile (m >= 1024) for every block size: its TransformB cost is hidden by the
+  // long mainloop and it removes the per-block fold entirely. The 64x128 small-m tile keeps the exact policy (its
+  // short mainloop cannot hide the transform). docs/block-performance.md has the measured table.
+  op.b_prescale = m >= 1024 ? 1 : 0;
+  return op;
+}
 
 bool int4_mma_native(int major, int minor) {
   static_cast<void>(minor);
@@ -208,6 +245,11 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
   if (s_qkv != nullptr && w.qkv_split) {
     throw std::invalid_argument("mi::moss_dit::run_block_quant: a LoRA on the QKV of a block whose q, k and v differ in "
                                 "precision is not supported");
+  }
+  if (w.block() && qa.lora != nullptr && qa.lora->any_active(block)) {
+    // An int8_block base takes additive low-rank adapters merged at load; the side branch has no block GEMM.
+    throw std::invalid_argument("mi::moss_dit::run_block_quant: a block-scaled INT8 base takes merged LoRA adapters only "
+                                "(no side branch runs on it)");
   }
   if (qa.lora != nullptr && qa.lora->any_active(block) &&
       (qa.lora_t.dtype != DType::kBF16 || qa.lora_t.rank != 2 || qa.lora_t.dim(0) < l ||
@@ -367,6 +409,11 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
                                           m, static_cast<int>(kD), stream);
     kq::int8_gemm(operands(xq_qkv, kD, scale, w.qkv8, m), nullptr, bf_mut(qkv), 3 * kD, stream);
+  } else if (!w.qkv_blk.empty()) {
+    // The block-scaled GEMM: the same fused norm + rotate + quantize input, the stored block factors read whole.
+    kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
+                                          m, static_cast<int>(kD), stream);
+    kq::int8_gemm(block_operands(w.qkv_blk, xq_qkv, kD, scale, m), nullptr, bf_mut(qkv), 3 * kD, stream);
   } else {
     kernels::rms_norm_modulate_moss(x, w.norm1, vec(a.mod, 1), vec(a.mod, 0), y, stream);
     if (!w.qkv_split && s_qkv != nullptr) {
@@ -383,20 +430,27 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
         out.stride[0] = 3 * kD;
         return out;
       };
-      bool any_int8 = false, any_int4 = false, any_nvfp4 = false;
+      bool any_int8 = false, any_int4 = false, any_nvfp4 = false, any_block = false;
       for (int i = 0; i < 3; ++i) {
         any_int8 = any_int8 || !w.qkv8_part[i].empty();
         any_int4 = any_int4 || !w.qkv4_part[i].empty();
         any_nvfp4 = any_nvfp4 || !w.qkv_nvfp4_part[i].empty();
+        any_block = any_block || !w.qkv_blk_part[i].empty();
       }
       for (int i = 0; i < 3; ++i) {
-        if (w.qkv8_part[i].empty() && w.qkv4_part[i].empty() && w.qkv_nvfp4_part[i].empty()) linear(part(i), y, w.qkv_part[i]);
+        if (w.qkv8_part[i].empty() && w.qkv4_part[i].empty() && w.qkv_nvfp4_part[i].empty() && w.qkv_blk_part[i].empty()) {
+          linear(part(i), y, w.qkv_part[i]);
+        }
       }
-      if (any_int8) {
+      if (any_int8 || any_block) {
+        // The INT8 and block-scaled parts read the same rotated, per-token INT8 input.
         kq::rotate_quantize(bf(y), kD, xq_qkv, kD, scale, m, static_cast<int>(kD), stream);
         for (int i = 0; i < 3; ++i) {
           if (!w.qkv8_part[i].empty()) {
             kq::int8_gemm(operands(xq_qkv, kD, scale, w.qkv8_part[i], m), nullptr, bf_mut(part(i)), 3 * kD, stream);
+          }
+          if (!w.qkv_blk_part[i].empty()) {
+            kq::int8_gemm(block_operands(w.qkv_blk_part[i], xq_qkv, kD, scale, m), nullptr, bf_mut(part(i)), 3 * kD, stream);
           }
         }
       }
@@ -481,6 +535,10 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     } else {
       kq::int8_gemm_gated_residual(operands(xq_y, kD, scale, w.o8, m), nullptr, bf(vec(a.mod, 2)), bf_mut(x), kD, stream);
     }
+  } else if (!w.o_blk.empty()) {
+    kq::rotate_quantize(bf(attn), kD, xq_y, kD, scale, m, static_cast<int>(kD), stream);
+    kq::int8_gemm_gated_residual(block_operands(w.o_blk, xq_y, kD, scale, m), nullptr, bf(vec(a.mod, 2)), bf_mut(x), kD,
+                                 stream);
   } else if (s_o != nullptr) {
     kl::gemm_gated_residual_lora(x, attn, w.o, vec(a.mod, 2), prepare(*s_o, attn), stream);
   } else if (route.o) {
@@ -543,6 +601,11 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), xq_y, kD, scale,
                                           m, static_cast<int>(kD), stream);
     kq::int8_gemm_situ_glu(operands(xq_y, kD, scale, w.up_gate8, m), bf_mut(ffn), kF, stream);
+  } else if (!w.up_gate_blk.empty()) {
+    ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
+    kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), xq_y, kD, scale,
+                                          m, static_cast<int>(kD), stream);
+    kq::int8_gemm_situ_glu(block_operands(w.up_gate_blk, xq_y, kD, scale, m), bf_mut(ffn), kF, stream);
   } else {
     kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);
     if (s_up != nullptr) {
@@ -600,6 +663,10 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     } else {
       kq::int8_gemm_gated_residual(operands(xq, kF, scale, w.down8, m), nullptr, bf(vec(a.mod, 5)), bf_mut(x), kD, stream);
     }
+  } else if (!w.down_blk.empty()) {
+    kq::rotate_quantize(bf(ffn), kF, xq, kF, scale, m, static_cast<int>(kF), stream);
+    kq::int8_gemm_gated_residual(block_operands(w.down_blk, xq, kF, scale, m), nullptr, bf(vec(a.mod, 5)), bf_mut(x), kD,
+                                 stream);
   } else if (s_down != nullptr) {
     kl::gemm_gated_residual_lora(x, ffn, w.down, vec(a.mod, 5), prepare(*s_down, ffn), stream);
   } else if (route.down) {

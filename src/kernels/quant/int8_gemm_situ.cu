@@ -105,6 +105,15 @@ void int8_gemm_situ_glu(const Int8Operands& op, __nv_bfloat16* out, std::int64_t
                                     std::to_string(ldo));
   }
   if (p.m == 0) return;
+  if (op.w_frac != nullptr) {
+#if MOSSINFER_HAVE_SM70
+    detail::check_sm75_tile(name, tile);
+    kernels::sm70::int8_gemm_situ_glu(op, out, ldo, stream);
+    return;
+#else
+    kernels::detail::fail(name, "the block-scaled INT8 GEMM is sm_70 only");
+#endif
+  }
 #if MOSSINFER_HAVE_SM70
   if (kernels::sm70::volta()) {
     detail::check_sm75_tile(name, tile);

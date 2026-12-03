@@ -21,7 +21,7 @@ paths both implement the integer schemes.
 | Variable | Values | Default | Effect |
 |---|---|---|---|
 | `MI_LORA_MERGE_RANGE` | `(0, 127]` | `125` | The requantizing merge's `absmax/L`. 127 is the *file* grid and what the converter writes; the merge's default is 125, which coarsens the step by 127/125 = 1.6 % and moves the values already on the 127 grid off the new one, which dithers the rounded delta. Measured on a V100 (layer 20, amionstyle, six modules): mean realized strength 0.735 -> 0.995 and mean weight error 0.729 % -> 0.878 % of ‖W+Δ‖; 120 adds error without strength. |
-| `MI_LORA_REMERGE` | `pristine`, `total`, `delta`, `delta-dither` | `pristine` | How a re-merge writes the rows. `pristine`: restore the base and requantize at `MI_LORA_MERGE_RANGE` (the accurate path). `total`: restore the base and add the total delta's integer steps on the base scale (one rotation, no scale write). `delta`: add new-minus-old integer steps to the rows as they are, with no pristine read. `delta-dither`: the same with the fixed counter dither. |
+| `MI_LORA_REMERGE` | `pristine` (`full`), `total`, `total-dither`, `delta`, `delta-dither` | `pristine` | How a re-merge writes the rows. `pristine`: restore the base and requantize at `MI_LORA_MERGE_RANGE` (the accurate path). `total`: restore the base and add the total delta's integer steps on the base scale (one rotation, no scale write). `total-dither`: `total` with the fixed counter dither (the block base's policy; linear strength response). `delta`: add new-minus-old integer steps to the rows as they are, with no pristine read. `delta-dither`: the same with the fixed counter dither. |
 
 `total` is a 127 grid path. It needs the base to be exactly the file's `q*s`, which is true only at 127; at 125 the
 result comes from re-estimating the scale over `W+Δ`, so there is no 125 base to add to. It is taken only when
@@ -39,6 +39,26 @@ are avoiding; it costs about +0.004 weight error and 1.5 times `total`'s kernel.
 With `MI_LORA_MERGE_RANGE=127` and `MI_LORA_REMERGE=pristine` the load and re-merge bits are the pre-change path
 exactly. With neither set, the default is 125 and `pristine`, which is deliberately not bit-identical to the old
 127 default.
+
+### Block base (`int8_block`)
+
+A block-quantized INT8 base (`docs/block-format.md`) is merged by the same schemes; its policies live in
+`quant::merge_block` and the device block kernels. These are its own knobs (the INT8/legacy knobs above never enter a
+block merge, which uses the file's stored grid):
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `MI_LORA_BLOCK_CLIP` | `[0, 127]` | `0` | Absolute code limit of a block merge; `0` uses the spec's grid (`range`, 125 or 127). Capped to the storage's range. |
+| `MI_LORA_BLOCK_REFRESH` | `keep`, `refit`, `headroom` | `keep` | The requantizing (`pristine`/`full`) policy: keep the pristine block scales, refit them, or multiply the base scale by `headroom`. `refit`/`headroom` run on the host. |
+| `MI_LORA_BLOCK_HEADROOM` | `>= 1` | `1` | The scale multiplier of `MI_LORA_BLOCK_REFRESH=headroom`. |
+
+`total`/`total-dither` and `delta`/`delta-dither` are state-independent integer-step policies on the stored block
+step (no scale write); they cannot rewrite a residual plane, which falls back to the requantizing policy. A block
+base merges additive low-rank adapters only (DoRA, LoHa, LoKr and bias deltas are refused).
+
+The file itself is produced by `moss-infer quantize --format int8 --block-size 64 --block-scale rel8 ...` (any
+`--block-*` option enables `int8_block`; bf16 sources only, ConvRot group 256; see `moss-infer quantize --help` and
+[docs/block-format.md](docs/block-format.md)). No block base is produced by default.
 
 The bench is `LoraBlock.MergeSchemeBench` in `tests/unit/test_lora_block.cpp`: the real INT8 ConvRot block
 (layer 20) and the real adapter, through the engine's device merge, one `[lora-bench]` line per module with ms,

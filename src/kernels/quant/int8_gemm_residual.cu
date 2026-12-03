@@ -52,6 +52,15 @@ void int8_gemm_gated_residual(const Int8Operands& op, const __nv_bfloat16* bias,
   detail::check_vector(name, "bias", bias, /*optional=*/true);
   detail::check_vector(name, "gate", gate, /*optional=*/false);
   if (p.m == 0) return;
+  if (op.w_frac != nullptr) {
+#if MOSSINFER_HAVE_SM70
+    detail::check_sm75_tile(name, tile);
+    kernels::sm70::int8_gemm_gated_residual(op, bias, gate, residual, ldr, stream, rounding);
+    return;
+#else
+    kernels::detail::fail(name, "the block-scaled INT8 GEMM is sm_70 only");
+#endif
+  }
 #if MOSSINFER_HAVE_SM70
   if (kernels::sm70::volta()) {
     detail::check_sm75_tile(name, tile);
