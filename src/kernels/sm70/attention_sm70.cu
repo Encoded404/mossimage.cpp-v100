@@ -54,8 +54,7 @@ __global__ __launch_bounds__(kBM * 2, kMinBlocks) void attention_kernel(const Pa
   using B = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>;
   extern __shared__ __align__(32) char storage[];
   __half* qs = reinterpret_cast<__half*>(storage);
-  // With the Q hoisted its tile is dead after the fragment load, so the K/V/P overwrite it (smem_bytes_hoist).
-  __half* ks = kHoistQ ? qs : qs + kBM * kQStride;
+  __half* ks = qs + kBM * kQStride;
   __half* vt = ks + BN * kQStride;
   __half* ps = vt + D * kVStride;
   const int tid = threadIdx.x, warp = tid / 32;
@@ -673,7 +672,7 @@ void launch(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStrea
 template <int D, int BN, int kBM>
 void launch_hoist(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStream_t stream) {
   constexpr int kThreads = kBM * 2;
-  constexpr int bytes = smem_bytes_hoist(D, BN, kBM);
+  constexpr int bytes = smem_bytes(D, BN, kBM);
   static_assert(bytes <= 96 * 1024);
   auto kernel = prefetch ? &attention_kernel<D, BN, kBM, true, true, 2> : &attention_kernel<D, BN, kBM, false, true, 2>;
   set_max_dynamic_smem<bytes>(kernel);
