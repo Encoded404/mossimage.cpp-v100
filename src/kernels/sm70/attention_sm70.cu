@@ -45,8 +45,8 @@ struct Params {
 // kPrefetch is a template parameter, not a runtime flag: as a branch, ptxas keeps the prefetch's addressing live on the
 // shipped path too (measured: 7 registers per thread more, and a 16-byte spill in the 192-row tile). Compiled
 // separately, the off instantiation is the kernel that was measured.
-template <int D, int BN, int kBM, bool kPrefetch>
-__global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
+template <int D, int BN, int kBM, bool kPrefetch, bool kHoistQ = false, int kMinBlocks = 1>
+__global__ __launch_bounds__(kBM * 2, kMinBlocks) void attention_kernel(const Params p) {
   constexpr int kThreads = kBM * 2;
   constexpr int kQStride = D + 8, kVStride = BN + 8;
   using Acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
@@ -54,7 +54,8 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
   using B = wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major>;
   extern __shared__ __align__(32) char storage[];
   __half* qs = reinterpret_cast<__half*>(storage);
-  __half* ks = qs + kBM * kQStride;
+  // With the Q hoisted its tile is dead after the fragment load, so the K/V/P overwrite it (smem_bytes_hoist).
+  __half* ks = kHoistQ ? qs : qs + kBM * kQStride;
   __half* vt = ks + BN * kQStride;
   __half* ps = vt + D * kVStride;
   const int tid = threadIdx.x, warp = tid / 32;
@@ -84,6 +85,17 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
         ? __bfloat162float(p.q[(q_start + row_base + r) * p.q_row + head * p.q_head + d]) : 0.f);
   }
   __syncthreads();
+  // The Q A-fragments are loop-invariant; reloading them from shared on every K/V tile is a third of this kernel's
+  // L1TEX traffic. The offset is frag * 16 elements, as in the per-tile load below; the barrier keeps the K/V's
+  // overwrite of qs safe.
+  A aq[D / 16];
+  if constexpr (kHoistQ) {
+#pragma unroll
+    for (int frag = 0; frag < D / 16; ++frag) {
+      wmma::load_matrix_sync(aq[frag], qs + warp * 16 * kQStride + frag * 16, kQStride);
+    }
+    __syncthreads();
+  }
   Acc o[D / 16];
 #pragma unroll
   for (int d = 0; d < D / 16; ++d) wmma::fill_fragment(o[d], 0.f);
@@ -120,7 +132,8 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
 #pragma unroll
     for (int d = 0; d < D; d += 16) {
       A a;
-      wmma::load_matrix_sync(a, qs + warp * 16 * kQStride + d, kQStride);
+      if constexpr (kHoistQ) a = aq[d / 16];
+      else wmma::load_matrix_sync(a, qs + warp * 16 * kQStride + d, kQStride);
 #pragma unroll
       for (int j = 0; j < BN / 16; ++j) {
         B b;
@@ -637,12 +650,36 @@ constexpr int smem_bytes(int D, int BN, int kBM) {
   return ((kBM + BN) * (D + 8) + (D + kBM) * (BN + 8)) * static_cast<int>(sizeof(__half));
 }
 
+// The Q-in-registers variant: the Q tile is only live until the first tile's fragments are loaded, so it shares its
+// bytes with the K/V/P scratch. That is what lets the 64-row, four-warp block fit three CTAs on an SM.
+constexpr int smem_bytes_hoist(int D, int BN, int kBM) {
+  const int q_rows = kBM * (D + 8);
+  const int tile = BN * (D + 8) + (D + kBM) * (BN + 8);
+  return (q_rows > tile ? q_rows : tile) * static_cast<int>(sizeof(__half));
+}
+
 template <int D, int BN, int kBM>
 void launch(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStream_t stream) {
   constexpr int kThreads = kBM * 2;
   constexpr int bytes = smem_bytes(D, BN, kBM);
   static_assert(bytes <= 96 * 1024);
   auto kernel = prefetch ? &attention_kernel<D, BN, kBM, true> : &attention_kernel<D, BN, kBM, false>;
+  set_max_dynamic_smem<bytes>(kernel);
+  const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
+                  static_cast<unsigned>(p.heads));
+  kernel<<<grid, kThreads, bytes, stream>>>(p);
+  MI_CUDA_CHECK_LAUNCH();
+}
+
+// The 64-row tile with the Q in registers: four warps per block, with the Q paid once and the block small enough for
+// kMinBlocks CTAs (MI_SM70_ATTN_DIT_ROWS=64 at two, 64x3 at three).
+template <int D, int BN, int kBM, int kMinBlocks>
+void launch_hoist(const Params& p, int max_seqlen, int batch, bool prefetch, cudaStream_t stream) {
+  constexpr int kThreads = kBM * 2;
+  constexpr int bytes = smem_bytes_hoist(D, BN, kBM);
+  static_assert(bytes <= 96 * 1024);
+  auto kernel = prefetch ? &attention_kernel<D, BN, kBM, true, true, kMinBlocks>
+                         : &attention_kernel<D, BN, kBM, false, true, kMinBlocks>;
   set_max_dynamic_smem<bytes>(kernel);
   const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
                   static_cast<unsigned>(p.heads));
@@ -675,7 +712,8 @@ PipeRows dit_pipe_rows() {
   static const PipeRows rows = [] {
     // A row count names the single-tile kernel, so asking for one turns the pipeline off: otherwise every rows= setting
     // in tools/bench-sm70.sh would measure the pipeline and report it as that tile.
-    if (bench::is("MI_SM70_ATTN_DIT_ROWS", "64") || bench::is("MI_SM70_ATTN_DIT_ROWS", "96") ||
+    if (bench::is("MI_SM70_ATTN_DIT_ROWS", "64") || bench::is("MI_SM70_ATTN_DIT_ROWS", "64x3") ||
+        bench::is("MI_SM70_ATTN_DIT_ROWS", "96") ||
         bench::is("MI_SM70_ATTN_DIT_ROWS", "96x16") || bench::is("MI_SM70_ATTN_DIT_ROWS", "128") ||
         bench::is("MI_SM70_ATTN_DIT_ROWS", "192"))
       return PipeRows::kOff;
@@ -713,9 +751,10 @@ bool te_rows_wide() {
 // it re-reads, 128 below that, and 64 to ask for the tile that fits two CTAs on an SM. The 64-row tile is the occupancy
 // experiment: 128 threads and 40 KiB of shared memory, so two blocks of four warps run independently where the 192-row
 // block runs twelve warps behind one barrier, at the cost of re-reading the head's K/V three times.
-enum class DitRows { kAuto, k64, k96, k96x16, k128, k192 };
+enum class DitRows { kAuto, k64, k64x3, k96, k96x16, k128, k192 };
 DitRows dit_rows() {
   static const DitRows rows = [] {
+    if (bench::is("MI_SM70_ATTN_DIT_ROWS", "64x3")) return DitRows::k64x3;
     if (bench::is("MI_SM70_ATTN_DIT_ROWS", "64")) return DitRows::k64;
     if (bench::is("MI_SM70_ATTN_DIT_ROWS", "96")) return DitRows::k96;
     if (bench::is("MI_SM70_ATTN_DIT_ROWS", "96x16")) return DitRows::k96x16;
@@ -782,7 +821,8 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   } else if (head_dim == 128) {
     const DitRows rows = dit_rows();
     const bool long_enough = max_seqlen >= 1024;
-    if (rows == DitRows::k64) launch<128, 32, 64>(p, max_seqlen, batch, prefetch, stream);
+    if (rows == DitRows::k64) launch_hoist<128, 32, 64, 2>(p, max_seqlen, batch, prefetch, stream);
+    else if (rows == DitRows::k64x3) launch_hoist<128, 32, 64, 3>(p, max_seqlen, batch, prefetch, stream);
     else if (rows == DitRows::k96) launch<128, 32, 96>(p, max_seqlen, batch, prefetch, stream);
     // 96 rows with a 16-key tile is the second configuration that fits two blocks per SM, and the only one that needs no
     // register work: 166 of the 170 the register file allows. It halves the K/V tile, so it doubles the barriers and the
