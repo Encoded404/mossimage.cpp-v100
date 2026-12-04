@@ -675,7 +675,7 @@ void launch_hoist(const Params& p, int max_seqlen, int batch, bool prefetch, cud
   constexpr int kThreads = kBM * 2;
   constexpr int bytes = smem_bytes_hoist(D, BN, kBM);
   static_assert(bytes <= 96 * 1024);
-  auto kernel = prefetch ? &attention_kernel<D, BN, kBM, true, true, 3> : &attention_kernel<D, BN, kBM, false, true, 3>;
+  auto kernel = prefetch ? &attention_kernel<D, BN, kBM, true, true, 2> : &attention_kernel<D, BN, kBM, false, true, 2>;
   set_max_dynamic_smem<bytes>(kernel);
   const dim3 grid(static_cast<unsigned>((max_seqlen + kBM - 1) / kBM), static_cast<unsigned>(batch),
                   static_cast<unsigned>(p.heads));
