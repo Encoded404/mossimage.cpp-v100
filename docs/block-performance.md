@@ -155,6 +155,17 @@ CTA of eight warps per SM leaves 55.5 % of cycles with nothing to issue. Two ope
   every block boundary, and at B64 that is 48 reads whose L2 latency landed on the critical path -- the exact path as
   an LDG->STS in one basic block, the pre path as a converted value that had to materialise before returning. Both
   now read the raw word (f16 bits / u8 / nibble) one block early and convert once at the boundary.
+- **The remaining per-block cost is a stall, not work (attributed, not removed)**: after the fix, both policies
+  still pay ~0.081 ms per scale block. That is ~390 cycles per CTA-block over the four sites, while the measured
+  issue rate (0.44 instructions/scheduler/cycle) leaves room for only ~2.7 issued instructions per thread per block
+  -- so it cannot be instruction work. Three candidate sources were measured and each is a wash: the factor read
+  itself (dropping the prefetch: B64 pre 36.070 vs 36.071 ms), its scheduling pin (same), and the fused qkv's 64-bit
+  `col / pr` per block (part hoisted to once per CTA: 36.080 vs 36.070). It is therefore the two-stage mainloop's
+  A/B global-load latency re-entering at each block's first tiles. Removing it needs a third pipeline stage (a
+  ~150-line `MmaPipelined` fork: `DefaultMmaCore` only specializes two stages on sm70 and `MmaPipelined` hardcodes
+  two) or a 32x32 warp accumulator to fit a second CTA. Until then the premium is the price of small blocks: the
+  four-site ratios are B32 1.33, B64 1.13, B128 1.07, B256 1.05, B512 1.03, and B256/B512 are where to spend the
+  speed budget.
 - **Occupancy**: the half-tile epilogue brings the shared memory to 33.5 KB, so the *shared-memory* limit no longer
   blocks a second CTA -- but 161 registers do. Forcing the 2-CTA budget with `__launch_bounds__(256, 2)` made the
   compiler spill and the pre-scale **regressed** (B64 1.170 -> 1.365), so that path is closed: the L1 win from the
