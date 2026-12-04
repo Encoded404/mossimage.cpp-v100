@@ -12,18 +12,17 @@ block file is produced only by an explicit `--block-*` option. The GEMM table is
 
 ## 1. GEMM, m = 8484, f16 block step
 
-Four-site sum over qkv/o/up_gate/down at the block path's default band (the L2 model's band 8), the exact per-block
-fold and the fp16 pre-scale-B. Ratios are against the row GEMM as the bench runs it (the row's shipped band rule,
-32.70 ms over the four); the same-band-8 row is 31.45 ms, so the block's overhead against the *best* row is ~4 %
-higher than the ratio column.
+Four-site sum over qkv/o/up_gate/down at the L2 model's band (the default for both launches), the exact per-block
+fold and the fp16 pre-scale-B. Ratios are against the row GEMM at the same default (31.6-32.0 ms over the four in
+these runs).
 
 | block | exact ms | exact ratio | pre ms | pre ratio |
 |---|---:|---:|---:|---:|
-| 32 | 49.386 | 1.510 | 43.762 | 1.338 |
-| 64 | 39.234 | 1.200 | 38.267 | 1.170 |
-| 128 | 35.306 | 1.080 | 35.862 | 1.097 |
-| 256 | 33.603 | 1.028 | 35.027 | 1.071 |
-| 512 | 32.865 | 1.005 | 34.677 | 1.060 |
+| 32 | 49.261 | 1.561 | 43.982 | 1.393 |
+| 64 | 39.233 | 1.243 | 38.102 | 1.207 |
+| 128 | 35.357 | 1.120 | 35.983 | 1.140 |
+| 256 | 33.667 | 1.067 | 35.114 | 1.112 |
+| 512 | 32.707 | 1.036 | 34.587 | 1.096 |
 
 The epilogue runs in two row phases over a **half-tile buffer (32 KB instead of 64 KB)**: the same accumulator and
 the same fp32 dequant, so the result is bit-identical (the parity test), and the smaller shared-memory footprint
@@ -32,12 +31,12 @@ step 2.069 -> 2.029 s (-1.9 %). Across the widths: the exact fold gains ~3-4 % f
 B128 36.27 -> 35.31, B64 40.71 -> 39.23), the pre-scale 1-3 %, and the B32 exact loses ~4 % (the extra phase
 barriers at 96 blocks; its pre-scale still wins and is what the DiT selects).
 
-The band is the block path's other big lever after the width. The shipped `default_band` (band 1 when the N-tile
-count reaches the SM count, i.e. up_gate) was measured on the *row* kernel; on the block path band 8 is faster
-everywhere, and the up_gate outlier disappears: at B512 up_gate 1.178 -> 1.080 and the four sites 1.118 -> 1.078.
-The row path keeps its own rule, but its band-8 up_gate also measured 15.34 -> 14.27 ms here (a separate 3.3 %
-four-site win worth taking). The 64x128 small tile is 5-15 % slower at B64/B128 as well (the 2-CTA fold overlap does
-not pay for the doubled weight traffic), so the tile rule stays.
+The band is the second big lever after the width. The L2 model's band 8 is now the default for both launches:
+the old `default_band` exception (band 1 when the N-tile count reaches the SM count, i.e. up_gate) measured 15.34 ->
+14.27 ms on up_gate and 32.56 -> 31.45 ms over the four with band 8, so dropping it took ~1.6 % off the shipped
+INT8 step. The block path never had the exception (it measured 1.118 -> 1.078 over the four when it adopted band 8).
+The 64x128 small tile is 5-15 % slower at B64/B128 (the 2-CTA fold overlap does not pay for the doubled weight
+traffic), so the tile rule stays.
 
 With band 8 the exact fold wins from B128 up; the pre-scale pays only at B32/B64. The DiT therefore selects pre for
 B32/B64 at m >= 1024 and the exact fold for B128+ and below m = 1024.
@@ -88,10 +87,12 @@ policies, not absolute quality.)
 ## 4. What the data recommends
 
 - **Scale: f16, not rel8** — faster and slightly more accurate for 0.3-3 % more bytes.
-- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.170, +15.1 % end-to-end.
-- **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.080, +4.4 % end-to-end.
-- **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.005, +0.5 % end-to-end -- effectively free
-  against the shipped INT8; B256 is 1.028 at 0.695 %. The block error is below the row INT8's 0.875 % at every size.
+- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.207, +17.0 % end-to-end.
+- **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.120, +6.0 % end-to-end.
+- **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.036, +2.1 % end-to-end; B256 is 1.067 at
+  0.695 %. The block error is below the row INT8's 0.875 % at every size. (The row's own band fix moved the
+  baseline; the block's absolute steps are unchanged, so the earlier +0.5/+4.4/+15.1 % read lower only because the
+  row was slower.)
 - **Exactness option**: set `b_prescale = 0` for everything; that costs ~3-4 points at B64 and 1-2 at B128, and the
   pre-scale's own error is below the bf16 store quantum.
 
@@ -110,10 +111,10 @@ the full pipeline with one bundle/TE/VAE, the same prompt, seed and 20 steps (ti
 
 | DiT | mean step s | vs int8 | base error | file | device peak |
 |---|---:|---:|---:|---:|---:|
-| INT8 per-row (`int8_convrot`, shipped band) | 2.019 | — | 0.875 % | 5.10 GB | 7.33 GiB |
-| block B512 f16 exact | 2.029 | +0.5 % | 0.739 % | 5.43 GB | 7.35 GiB |
-| block B128 f16 exact | 2.107 | +4.4 % | 0.646 % | 5.48 GB | — |
-| block B64 f16 pre | 2.325 | +15.1 % | 0.593 % | 5.56 GB | 7.47 GiB |
+| INT8 per-row (`int8_convrot`, L2-model band) | 1.987 | — | 0.875 % | 5.10 GB | 7.33 GiB |
+| block B512 f16 exact | 2.029 | +2.1 % | 0.739 % | 5.43 GB | 7.35 GiB |
+| block B128 f16 exact | 2.106 | +6.0 % | 0.646 % | 5.48 GB | — |
+| block B64 f16 pre | 2.325 | +17.0 % | 0.593 % | 5.56 GB | 7.47 GiB |
 
 Measured with the half-tile engine, three runs per model with a 12 s idle between runs and the temperature, SM
 clock and power logged: each started at 65-68 C (SM 135 MHz idle) and ran at 1380 MHz / 57-63 W, 73 C at the end;
