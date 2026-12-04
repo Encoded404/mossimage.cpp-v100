@@ -847,6 +847,17 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
       }
       keep_memo = bytes <= g_merge_memo_cap.load();
     }
+    // The base bytes for a device merge: the target holds the pristine module before merge_on_device() adds the new
+    // stack. The same staging is the host fallback's output.
+    const auto restore_pristine = [&](const std::string& module, const MergeTarget& t, MergeStaging& staging) {
+      if (t.block) {
+        pristine_->restore_block(module, block_base_of(staging, t));
+      } else if (t.group == 0) {
+        pristine_->restore_bf16(module, staging.w<std::uint16_t>(), staging.bias());
+      } else {
+        pristine_->restore_int8(module, staging.w<std::int8_t>(), staging.scale());
+      }
+    };
     for (const auto& [module, t] : all) {
       const bool wanted = std::find(want.begin(), want.end(), module) != want.end();
       if (memo_hit && wanted) {
@@ -856,10 +867,33 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
         refresh_fp16(t.w);
         continue;
       }
+      if (wanted) {
+        bool on_device = false;
+        {
+          MergeStaging staging(t, false, &scratch);
+          restore_pristine(module, t, staging);
+          staging.store();
+          // false: a switch is a total/full merge from the pristine base, never kDelta (which reads the current rows and
+          // merge_strengths_, the previous stack's coefficients).
+          on_device = merge_on_device(s, module, t, false);
+          if (!on_device) {
+            remerge_into(*pristine_, s, module, t, staging);
+            staging.store();
+            if (keep_memo) memo_.emplace_back(module, MergeStaging(nullptr, staging));  // detached
+          }
+        }
+        if (on_device && keep_memo) {
+          // The memo holds the merged bits before the sm_7x fp16 refresh, as the host path's staging does.
+          MergeStaging merged_bits(t, true, &scratch);
+          memo_.emplace_back(module, MergeStaging(nullptr, merged_bits));
+        }
+        refresh_fp16(t.w);
+        continue;
+      }
+      // A module the new stack no longer merges: put its pristine bits back.
       MergeStaging staging(t, false, &scratch);
       remerge_into(*pristine_, s, module, t, staging);
       staging.store();
-      if (keep_memo && wanted) memo_.emplace_back(module, MergeStaging(nullptr, staging));  // detached
       refresh_fp16(t.w);
     }
   } catch (...) {

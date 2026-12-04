@@ -630,10 +630,10 @@ TEST(GpuControlMerges, FailedRebaseLeavesNoState) {
   EXPECT_EQ(bit_mismatches(plain, fresh_run(req)), 0u);
 }
 
-// The bf16 merges on the GPU give the host merge's bits, at load and in remerge_lora: a low-rank LoRA on
-// text_embedder.blocks.0.qkv (a module with a base bias) and one on two block GEMMs with lora_placement merge, then
-// both strengths changed (re-merged in place from the pristine copies), with every merge forced onto the host
-// (MossDit's test seam) and without.
+// The bf16 merges on the GPU give the host merge's bits, at load, in remerge_lora, and in rebase_merges' file switch:
+// a low-rank LoRA on text_embedder.blocks.0.qkv (a module with a base bias) and one on two block GEMMs with
+// lora_placement merge, then both strengths changed (re-merged in place from the pristine copies), then another file
+// on the same modules, with every merge forced onto the host (MossDit's test seam) and without.
 TEST(GpuControlMerges, DeviceMergeEqualsHostMerge) {
   if (!have_e2e()) GTEST_SKIP() << "SFT bundle or control adapter not present";
   const SyntheticLoras f;
@@ -655,6 +655,10 @@ TEST(GpuControlMerges, DeviceMergeEqualsHostMerge) {
   pl::Request b = a;
   b.loras[0].strength = 0.5f;
   b.loras[1].strength = -0.6f;
+  // A different file on the same modules: rebase_merges' device path, against the forced host fallback.
+  pl::Request sw = plain_request();
+  sw.loras = {{f.s_alt, 0.7f}, {blocks, -0.4f}};
+  sw.lora_placement = lora::Placement::kMerge;
   const auto run = [&](bool host) {
     moss_dit::MossDit::set_host_merges_for_tests(host);
     struct Reset {  // a throw must not leave every later test's merges on the host
@@ -666,12 +670,18 @@ TEST(GpuControlMerges, DeviceMergeEqualsHostMerge) {
     const pl::Result rb = pipe.generate(b);
     EXPECT_EQ(rb.memory.dit_loads, 0) << "re-merged in place, host " << host;
     out.push_back(rb.latents);
+    const pl::Result rs = pipe.generate(sw);
+    EXPECT_EQ(rs.memory.dit_loads, 0) << "switched in place, host " << host;
+    out.push_back(rs.latents);
     return out;
   };
   const auto device = run(false), host = run(true);
   EXPECT_EQ(bit_mismatches(device[0], host[0]), 0u) << "at load";
   EXPECT_EQ(bit_mismatches(device[1], host[1]), 0u) << "after the strength change";
+  EXPECT_EQ(bit_mismatches(device[2], host[2]), 0u) << "after the file switch";
+  EXPECT_EQ(bit_mismatches(device[2], fresh_run(sw)), 0u) << "the switch matches a fresh load";
   EXPECT_GT(bit_mismatches(device[0], device[1]), device[0].size() / 2);
+  EXPECT_GT(bit_mismatches(device[1], device[2]), device[1].size() / 2);
 }
 
 // A LoRA on a module the control also merges, toggled with the control and a strength change: every request equals
