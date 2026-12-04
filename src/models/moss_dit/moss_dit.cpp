@@ -621,7 +621,9 @@ void MossDit::remerge_into(const lora::PristineWeights& pristine, const lora::Lo
     pristine.remerge_bf16(stack, module, staging.w<std::uint16_t>(), staging.bias());
   } else if (lora::merge_scheme() == lora::MergeScheme::kTotal && lora::merge_quant_range() == 127.0f &&
              lora::integer_merge_supported(stack, module)) {
-    // The total delta's integer steps on the base grid, one rotation and no scale change (the staging holds the base).
+    // The total delta's integer steps on the pristine base grid, one rotation and no scale change: the staging must hold
+    // the pristine q/scale, which merge_total_int8 reads as the base.
+    pristine.restore_int8(module, staging.w<std::int8_t>(), staging.scale());
     lora::merge_total_int8(stack, module, staging.w<std::int8_t>(), staging.scale(), t.w.dim(0), t.w.dim(1), t.group);
   } else {
     pristine.remerge_int8(stack, module, staging.w<std::int8_t>(), staging.scale());
@@ -794,10 +796,9 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
     }
   }
   MI_CUDA_CHECK(cudaDeviceSynchronize());  // no forward may read the weights while they change
-  // Transactional: the pristine copies of the new modules and every module's new bits are computed into owned host
-  // buffers first; a failure there (a non-finite merge, a bad factor, out of memory) drops the new copies and leaves the
-  // model and merge_targets_ as they were. Only then are the buffers written in (a CUDA error during those copies is
-  // not recoverable here: the caller discards the model). Peak host memory: the merged modules' size once more.
+  // One module at a time, as a fresh load does: a failure part-way (a non-finite merge, a bad factor, out of memory)
+  // leaves the weights partly switched; the caller discards the model then (Pipeline::Impl::switch_merges). Peak host
+  // memory: the pristine copies plus the largest module, instead of the whole merged set.
   std::vector<std::pair<std::string, MergeTarget>> all = merge_targets_;
   all.insert(all.end(), added.begin(), added.end());
   const auto memo_of = [&](const std::string& module) -> const MergeStaging* {
@@ -810,14 +811,25 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
   // their pristine bits, computed as usual).
   bool memo_hit = !memo_key.empty() && memo_key == memo_key_;
   for (const std::string& module : want) memo_hit = memo_hit && memo_of(module) != nullptr;
+  // A keyed stack that is not the memo's replaces it, whether or not the new bits fit the cap: drop the old copies
+  // before staging, so only one memo generation is held. A failed switch drops the model anyway.
+  const bool replace_memo = !memo_key.empty() && !memo_hit;
+  if (replace_memo) {
+    memo_.clear();
+    memo_key_.clear();
+  }
+  const auto staging_bytes = [](const MergeTarget& t) {
+    const auto bytes = [](const Tensor& x) { return x.data == nullptr ? std::size_t{0} : x.nbytes(); };
+    return bytes(t.w) + bytes(t.bias) + bytes(t.scale) + bytes(t.frac) + bytes(t.residual) + bytes(t.residual_scale);
+  };
   std::vector<std::string> new_copies;
-  std::vector<MergeStaging> staged;
-  staged.reserve(all.size());
+  MergeScratch scratch;
+  bool keep_memo = false;
   try {
     for (const auto& [module, t] : added) {
       if (!pristine_) pristine_ = std::make_unique<lora::PristineWeights>();
       if (pristine_->has(module)) continue;
-      const MergeStaging loaded(t, true);  // never merged: the loaded bits
+      const MergeStaging loaded(t, true, &scratch);  // never merged: the loaded bits
       if (t.group == 0) {
         pristine_->keep_bf16(module, loaded.w<std::uint16_t>(), t.w.dim(0), t.w.dim(1), loaded.bias());
       } else {
@@ -825,43 +837,42 @@ bool MossDit::rebase_merges(const lora::LoraStack* stack, const std::string& mem
       }
       new_copies.push_back(module);
     }
+    // The new memo's size (the merged bits and the pristine copies they derive from) is known before its copies are
+    // allocated: a stack over the cap is merged again when it comes back.
+    if (replace_memo) {
+      std::size_t bytes = 0;
+      for (const auto& [module, t] : all) {
+        if (std::find(want.begin(), want.end(), module) == want.end()) continue;
+        bytes += staging_bytes(t) + (pristine_ ? pristine_->host_bytes(module) : 0);
+      }
+      keep_memo = bytes <= g_merge_memo_cap.load();
+    }
     for (const auto& [module, t] : all) {
       const bool wanted = std::find(want.begin(), want.end(), module) != want.end();
       if (memo_hit && wanted) {
-        staged.emplace_back(&t, *memo_of(module));
+        // The kept bits for a live target: one module's copy, not the whole memo's.
+        MergeStaging staged(&t, *memo_of(module));
+        staged.store();
+        refresh_fp16(t.w);
         continue;
       }
-      staged.emplace_back(t, false);
-      remerge_into(*pristine_, s, module, t, staged.back());
+      MergeStaging staging(t, false, &scratch);
+      remerge_into(*pristine_, s, module, t, staging);
+      staging.store();
+      if (keep_memo && wanted) memo_.emplace_back(module, MergeStaging(nullptr, staging));  // detached
+      refresh_fp16(t.w);
     }
   } catch (...) {
     for (const std::string& module : new_copies) pristine_->drop(module);
+    if (replace_memo) {
+      memo_.clear();
+      memo_key_.clear();
+    }
     throw;
   }
-  for (std::size_t i = 0; i < staged.size(); ++i) {  // staged[i] is all[i]'s
-    staged[i].store();
-    refresh_fp16(all[i].second.w);
-  }
   if (kernels::sm75::fp16_weights()) MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
-  if (!memo_key.empty() && !memo_hit) {
-    // The new stack's merged bits, when they and their pristine copies fit the cap (a stack merging more is merged again
-    // when it comes back).
-    std::size_t bytes = 0;
-    for (std::size_t i = 0; i < all.size(); ++i) {
-      if (std::find(want.begin(), want.end(), all[i].first) != want.end()) {
-        bytes += staged[i].bytes() + pristine_->host_bytes(all[i].first);
-      }
-    }
-    memo_.clear();
-    memo_key_.clear();
-    if (bytes <= g_merge_memo_cap.load()) {
-      for (std::size_t i = 0; i < all.size(); ++i) {
-        if (std::find(want.begin(), want.end(), all[i].first) != want.end()) {
-          memo_.emplace_back(all[i].first, MergeStaging(nullptr, staged[i]));  // detached: `all` is local
-        }
-      }
-      memo_key_ = memo_key;
-    }
+  if (replace_memo) {
+    if (keep_memo) memo_key_ = memo_key;
   }
   std::vector<std::pair<std::string, MergeTarget>> kept;
   for (const auto& [module, t] : all) {

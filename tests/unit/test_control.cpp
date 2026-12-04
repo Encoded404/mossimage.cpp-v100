@@ -583,16 +583,19 @@ TEST(GpuControlPipeline, ControlFileAsLoraAfterControlWithLora) {
 
 const fs::path kInt8Dit = "/workspace/Models/community/comfy-org/moss_image_sft_int8_convrot.safetensors";
 
-// Synthetic LoRA files: S, a rank-4 PEFT adapter on text_embedder.blocks.0.qkv (a module the control also merges);
-// S_huge, the same with all-one factors (B·A = 4 everywhere: a strength of 1e38 overflows the merged weight); D, a full
-// delta on layers.0.proj.q (a block module: merged at load only).
+// Synthetic LoRA files: S and S_alt, rank-4 PEFT adapters on text_embedder.blocks.0.qkv (a module the control also
+// merges), with different factors; S_huge, the same as S with all-one factors (B·A = 4 everywhere: a strength of 1e38
+// overflows the merged weight); D, a full delta on layers.0.proj.q (a block module: merged at load only).
 struct SyntheticLoras {
   testing::TempDir dir{"control_loras"};
-  fs::path s = dir.path() / "s.safetensors", s_huge = dir.path() / "s_huge.safetensors", d = dir.path() / "d.safetensors";
+  fs::path s = dir.path() / "s.safetensors", s_alt = dir.path() / "s_alt.safetensors",
+           s_huge = dir.path() / "s_huge.safetensors", d = dir.path() / "d.safetensors";
   SyntheticLoras() {
     const std::string m = "text_embedder.blocks.0.qkv";
     write_st(s, {{m + ".lora_A.weight", WDType::kBF16, {4, kDim}, randn(4 * kDim, 11, 0.02f)},
                  {m + ".lora_B.weight", WDType::kBF16, {3 * kDim, 4}, randn(12 * kDim, 12, 0.02f)}});
+    write_st(s_alt, {{m + ".lora_A.weight", WDType::kBF16, {4, kDim}, randn(4 * kDim, 14, 0.02f)},
+                     {m + ".lora_B.weight", WDType::kBF16, {3 * kDim, 4}, randn(12 * kDim, 15, 0.02f)}});
     write_st(s_huge, {{m + ".lora_A.weight", WDType::kBF16, {4, kDim}, std::vector<float>(4 * kDim, 1.0f)},
                       {m + ".lora_B.weight", WDType::kBF16, {3 * kDim, 4}, std::vector<float>(12 * kDim, 1.0f)}});
     write_st(d, {{"layers.0.proj.q.diff", WDType::kBF16, {kDim, kDim}, randn(static_cast<std::size_t>(kDim * kDim), 13, 1e-3f)}});
@@ -701,6 +704,31 @@ TEST(GpuControlMerges, SharedModuleToggleMatchesFresh) {
   EXPECT_EQ(bit_mismatches(seq[3], fresh_s), 0u);
   EXPECT_GT(bit_mismatches(fresh_s, fresh_sc), 0u);
   EXPECT_GT(bit_mismatches(fresh_sc, fresh_sc5), 0u);
+}
+
+// Switching to another LoRA file that merges the same module: the DiT stays loaded (rebase_merges' per-module staging),
+// and switching back gives exactly the bits of a fresh pipeline with the first file.
+TEST(GpuControlMerges, LoraFileSwitchMatchesFresh) {
+  if (!have_e2e()) GTEST_SKIP() << "SFT bundle or control adapter not present";
+  const SyntheticLoras f;
+  pl::Request a = plain_request();
+  a.loras = {{f.s, 0.8f}};
+  pl::Request b = plain_request();
+  b.loras = {{f.s_alt, 0.8f}};
+  std::vector<std::vector<float>> seq;
+  {
+    pl::Pipeline pipe;
+    seq.push_back(pipe.generate(a).latents);
+    const pl::Result rb = pipe.generate(b);
+    EXPECT_EQ(rb.memory.dit_loads, 0) << "the second file re-merged in place";
+    seq.push_back(rb.latents);
+    const pl::Result ra = pipe.generate(a);
+    EXPECT_EQ(ra.memory.dit_loads, 0) << "switching back re-merged in place";
+    seq.push_back(ra.latents);
+  }
+  EXPECT_EQ(bit_mismatches(seq[1], fresh_run(b)), 0u);
+  EXPECT_EQ(bit_mismatches(seq[2], fresh_run(a)), 0u);
+  EXPECT_GT(bit_mismatches(seq[0], seq[1]), 0u) << "the two files differ";
 }
 
 // A regular (side-branch) LoRA stays when the control goes: Y + control, then Y, equals a fresh Y.

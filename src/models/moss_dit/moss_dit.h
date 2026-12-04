@@ -343,7 +343,10 @@ class MossDit {
   // module `stack` merges that is not merged yet is kept and merged in place, the same bits as a load with `stack`.
   // Only modules outside the blocks (text refiner, embedders, modulation, head: always resident) can be newly merged in
   // place; when `stack` merges a block module that is not merged yet, nothing changes and it returns false (reload the
-  // model with `stack` then). Synchronizes the device; call between forwards. The stack must outlive the call only.
+  // model with `stack` then). The new bits are staged one module at a time (peak host memory: the pristine copies plus
+  // the largest module, a fresh load's peak); a throw part-way leaves the weights partly switched, so the caller must
+  // discard the model (Pipeline::Impl::switch_merges does). Synchronizes the device; call between forwards. The stack
+  // must outlive the call only.
   // memo_key (optional): names `stack` with its strengths. The merged bits of the last stack given a key are kept on
   // the host with the pristine copies they derive from (together at most kMaxMergeMemoBytes), so switching back to it
   // later (a control adapter toggled off and on) stores them again instead of downloading and merging: the same bits.

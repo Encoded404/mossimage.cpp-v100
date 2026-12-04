@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -1109,13 +1110,20 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
         // On sm_7x the re-merge converts the rewritten resident weights back to fp16 (MossDit::remerge_lora).
         if (m.dit && m.dit_merge_key == files && !m.lora_stack->merge_modules().empty()) {
           const auto t0m = Clock::now();
+          bool out_of_host = false;
           try {
             m.dit->remerge_lora(*m.lora_stack, changed_loras);
+          } catch (const std::bad_alloc&) {
+            // A strength change that cannot stage even one module drops the DiT instead of failing the request: the plan
+            // loads it from the files with the new strengths.
+            out_of_host = true;
           } catch (...) {
+            tm.lora_merge_s += since(t0m);
             m.drop_dit_after_failed_merge();
             throw;
           }
           tm.lora_merge_s += since(t0m);
+          if (out_of_host) m.drop_dit_after_failed_merge();
         }
       }
     }
@@ -1166,7 +1174,14 @@ void Pipeline::Impl::switch_merges(const std::string& merge_key, Timings& tm) {
   }
   try {
     if (m.dit->rebase_merges(merge_key.empty() ? nullptr : m.lora_stack.get(), memo_key)) m.dit_merge_key = merge_key;
+  } catch (const std::bad_alloc&) {
+    // The in-place switch could not stage the new merged weights. Drop the DiT and let the plan load it from the files
+    // with this stack instead: a switch that does not fit the host budget becomes a reload, not a failed request.
+    tm.lora_merge_s += since(t0m);
+    m.drop_dit_after_failed_merge();
+    return;
   } catch (...) {
+    tm.lora_merge_s += since(t0m);
     m.drop_dit_after_failed_merge();
     throw;
   }
