@@ -753,29 +753,38 @@ struct PreScaleB {
 
   BlockFactors factors;
   int n0 = 0;
-  int steps = 1;   // k-tiles per scale block
-  int n_base = 0;  // this thread's first tile column, from the global B iterator's thread map
-  int calls = 0;   // k-tiles staged so far, so the block index follows the mainloop
-  int cached = -1;
+  int steps = 1;    // k-tiles per scale block
+  int n_base = 0;   // this thread's first tile column, from the global B iterator's thread map
+  int blk = 0;      // the scale block the next staged tile belongs to
+  int in_block = 0; // k-tiles staged in that block; a counter, not calls / steps
+  bool have = false;
   float f[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float fnext[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 
   CUTLASS_DEVICE Output operator()(Fragment const& src) {
-    // MmaPipelined calls transform_B once in its prologue and once per k-tile, so the last (masked, never consumed)
-    // staging call has calls == nb*steps; clamp the lookup so it cannot read past the factor plane.
-    const int staged = calls / steps;
-    const int blk = staged < factors.nb ? staged : factors.nb - 1;
-    if (blk != cached) {
-      cached = blk;
+    if (in_block == 0) {
+      // A block boundary. Consume the factor prefetched during the previous block (block 0 loads directly), then issue
+      // block b+1's lookup now, so its L2 latency overlaps this block's MMA instead of sitting on this call. The exact
+      // path gets the same overlap from its double-buffered shared block_scale, published by the stage barrier.
+      // MmaPipelined stages one extra masked tile that is never consumed; the b clamp keeps it inside the plane.
+      const int b = blk < factors.nb ? blk : factors.nb - 1;
+      const int next = b + 1 < factors.nb ? b + 1 : b;
       CUTLASS_PRAGMA_UNROLL
       for (int s = 0; s < kRuns; ++s) {
         const int col = n_base + ThreadMap::Delta::kStrided * s;
         const int logical = n0 + col;
         int row = logical;
         if constexpr (E == Epilogue::kSitu) row = qd::up_gate_row(logical, factors.n / 2);
-        f[s] = logical < factors.n ? factors.at(blk, row) : 1.0f;
+        const bool in_range = logical < factors.n;
+        f[s] = in_range ? (have ? fnext[s] : factors.at(b, row)) : 1.0f;
+        fnext[s] = in_range ? factors.at(next, row) : 1.0f;
       }
+      have = true;
     }
-    ++calls;
+    if (++in_block == steps) {
+      in_block = 0;
+      ++blk;
+    }
     // The int8 -> half conversion is the shipped transform; the block step is one half2 multiply per element pair.
     using Converter = cutlass::NumericArrayConverter<cutlass::half_t, std::int8_t, Fragment::kElements>;
     const cutlass::Array<cutlass::half_t, Fragment::kElements> converted = Converter()(src);
