@@ -810,9 +810,9 @@ struct PreScaleB {
         const bool in_range = logical < factors.n;
         const std::uint32_t cur = in_range ? (have ? fnext[s] : factors.raw(b, row)) : 0;
         f2[s] = factors.factor_half2(cur, b);
-        std::uint32_t v = in_range ? factors.raw(next, row) : 0;
-        asm volatile("" : "+r"(v));
-        fnext[s] = v;
+        // Plain load, consumed at the next boundary: the block's MMA covers it, the same structure the exact path uses.
+        // An asm pin here made the read synchronous at this boundary (no cover at all), which is why it is gone.
+        fnext[s] = in_range ? factors.raw(next, row) : 0;
       }
       have = true;
     }
