@@ -32,7 +32,9 @@
 #   -b, --bin PATH      the mossinfer_tests binary (default: $MOSSINFER_TESTS, else build/*/mossinfer_tests)
 #   -w, --window MS     measurement window per case (default 1000; passed as MI_QUANT_PERF_WINDOW_MS)
 #   -n, --repeat N      run the whole set N times, interleaved, and keep the best per cell (default 1; the
-#                       rounds take turns forwards and backwards, with a 2 s cooldown between them)
+#                       rounds take turns forwards and backwards, with a cooldown between them, see -c)
+#   -c, --cooldown SEC  seconds to idle between rounds (default 6; the old 2 s gap left the card hot and
+#                       power-drooped for the next round, which biases whichever setting runs after it)
 #   -o, --only LIST     comma-separated settings to run, e.g. shipped,band=8,warps=16+band=8
 #   -t, --tests LIST    gemm, attn, dit or both (default both = all three)
 #   -d, --docker NAME   run inside that container (docker exec -e ... NAME), for a GPU passed through to it
@@ -50,7 +52,8 @@ die() {
 }
 
 usage() {
-  sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
+  # Print the header block from its "usage:" line up to set -eu, so the option list cannot drift out of this range.
+  awk '/^# usage:/ { on = 1 } on && /^set -eu/ { exit } on' "$0" | sed 's/^# \{0,1\}//'
 }
 
 bin=${MOSSINFER_TESTS:-}
@@ -59,7 +62,7 @@ window=1000
 repeat=1
 # Seconds between rounds. A round ends on whichever setting ran last, so without a pause that setting's heat is what the
 # next round's first measurement starts from; two seconds lets the card come back to the clock it idles at.
-cooldown=2
+cooldown=6
 only=
 tests=both
 quiet=0
@@ -75,6 +78,7 @@ while [ $# -gt 0 ]; do
     -b | --bin) [ $# -ge 2 ] || die "$1 needs a path"; bin=$2; shift 2 ;;
     -w | --window) [ $# -ge 2 ] || die "$1 needs milliseconds"; window=$2; shift 2 ;;
     -n | --repeat) [ $# -ge 2 ] || die "$1 needs a count"; repeat=$2; shift 2 ;;
+    -c | --cooldown) [ $# -ge 2 ] || die "$1 needs seconds"; cooldown=$2; shift 2 ;;
     -o | --only) [ $# -ge 2 ] || die "$1 needs a list"; only=$2; shift 2 ;;
     -t | --tests) [ $# -ge 2 ] || die "$1 needs gemm, attn or both"; tests=$2; shift 2 ;;
     -d | --docker) [ $# -ge 2 ] || die "$1 needs a container name"; docker=$2; shift 2 ;;
@@ -89,10 +93,11 @@ case $tests in
   gemm | attn | dit | both) ;;
   *) die "--tests takes gemm, attn, dit or both, not '$tests'" ;;
 esac
-for n in "$window" "$repeat"; do
+for n in "$window" "$repeat" "$cooldown"; do
   case $n in '' | *[!0-9]*) die "a number was expected, got '$n'" ;; esac
 done
 [ "$repeat" -ge 1 ] || die "--repeat must be at least 1"
+[ "$cooldown" -ge 0 ] || die "--cooldown must be at least 0"
 
 # ---- the binary ----
 if [ -z "$bin" ]; then
