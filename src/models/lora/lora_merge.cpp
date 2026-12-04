@@ -234,7 +234,13 @@ const char* merge_scheme_name(MergeScheme s) {
 MergeScheme merge_scheme() {
   static const MergeScheme scheme = [] {
     const char* const v = std::getenv("MI_LORA_REMERGE");
-    if (v == nullptr || *v == '\0' || std::string(v) == "pristine" || std::string(v) == "full") {
+    // The block base's default: total-dither on the file's 127 grid folds the adapter into the weights, which is the
+    // fast path and the one the quality data recommends (a plain total loses the low-strength part; the row's 125
+    // grid fails the range check in remerge_into and falls back to the requantizing merge, so the legacy stays put).
+    if (v == nullptr || *v == '\0') {
+      return MergeScheme::kTotalDither;
+    }
+    if (std::string(v) == "pristine" || std::string(v) == "full") {
       return MergeScheme::kPristine;
     }
     if (std::string(v) == "total") return MergeScheme::kTotal;

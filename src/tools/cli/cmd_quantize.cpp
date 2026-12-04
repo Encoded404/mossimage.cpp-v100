@@ -48,7 +48,7 @@ constexpr const char* kUsage =
     "  --hessians-out <file>  gptq*: capture the calibration Hessians (GPU) into <file> and stop (no -o)\n"
     "  --hessians <file>      gptq*: take the Hessians from such a file instead of capturing (CPU only)\n"
     "  --block-*      int8_block output (docs/block-format.md; --format int8, bf16 sources only): any of these enables\n"
-    "                 it. --block-size 32|64|128|256|512 (default 64) values per scale; --block-scale f16 (block step),\n"
+    "                 it. --block-size 32|64|128|256|512 (default 256) values per scale; --block-scale f16 (block step),\n"
     "                 rel8/rel4 (row max + fraction) or row (default f16); --block-bits 8 (default), 6, 5 or 4;\n"
     "                 --block-residual 0 (default), 2 or 4; --block-range 127 (default) or 125 (8-bit only)\n";
 
@@ -100,9 +100,10 @@ int cmd_quantize(const std::vector<std::string>& args) {
   };
   std::string format = "int8", recipe_arg, keep_arg;
   std::filesystem::path calib_model, hessians_out, hessians_in;
-  // int8_block: only enabled by at least one --block-* option (no default changes).
-  bool block_any = false;
-  int block_size = 64, block_bits = 8, block_residual = 0, block_range = 127;
+  // int8_block is the default now (the docs' recommended B256 f16 127-grid block path); --block-scale row selects the
+  // legacy per-row int8 output, and the first --block-* option simply overrides one of the block defaults.
+  bool block_any = true;
+  int block_size = 256, block_bits = 8, block_residual = 0, block_range = 127;
   std::string block_scale = "f16";
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
