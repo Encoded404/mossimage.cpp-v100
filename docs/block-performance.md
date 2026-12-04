@@ -103,6 +103,8 @@ Proposed defaults, **not applied** (everything remains opt-in today):
 2. Block base merge: `total-dither` on the file's grid (alpha 0.99-1.0; ~2.4x the requantizing merge).
 3. Pre-scale: keep it at B32 (40.48 vs 42.64 exact, a 5 % win); B64 is a dead tie and above that the exact fold
    wins. The current `block <= 64` policy is therefore right, with B64 the only width where the choice is neutral.
+   Below m = 1024 the exact fold is clearly better, which is why the pre is gated on m >= 1024: m=1 at B128 is
+   1.084 exact vs 1.243 pre, and m=64 at B64 is 0.916 exact vs 1.072 pre.
 4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither.
 
 ## 5. End-to-end on the real DiT (1024x1024)
