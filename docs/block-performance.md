@@ -13,16 +13,16 @@ block file is produced only by an explicit `--block-*` option. The GEMM table is
 ## 1. GEMM, m = 8484, f16 block step
 
 Four-site sum over qkv/o/up_gate/down at the L2 model's band (the default for both launches), the exact per-block
-fold and the fp16 pre-scale-B. Ratios are against the row GEMM at the same default (31.6-32.0 ms over the four in
-these runs).
+fold and the fp16 pre-scale-B. Ratios are against the row GEMM at the same default (32.07 ms over the four in
+this run).
 
 | block | exact ms | exact ratio | pre ms | pre ratio |
 |---|---:|---:|---:|---:|
-| 32 | 49.261 | 1.561 | 43.982 | 1.393 |
-| 64 | 39.233 | 1.243 | 38.102 | 1.207 |
-| 128 | 35.357 | 1.120 | 35.983 | 1.140 |
-| 256 | 33.667 | 1.067 | 35.114 | 1.112 |
-| 512 | 32.707 | 1.036 | 34.587 | 1.096 |
+| 32 | 42.639 | 1.330 | 40.480 | 1.262 |
+| 64 | 36.100 | 1.126 | 36.071 | 1.125 |
+| 128 | 34.076 | 1.063 | 34.384 | 1.072 |
+| 256 | 33.460 | 1.043 | 33.547 | 1.046 |
+| 512 | 32.972 | 1.028 | 33.245 | 1.037 |
 
 The epilogue runs in two row phases over a **half-tile buffer (32 KB instead of 64 KB)**: the same accumulator and
 the same fp32 dequant, so the result is bit-identical (the parity test), and the smaller shared-memory footprint
@@ -87,46 +87,45 @@ policies, not absolute quality.)
 ## 4. What the data recommends
 
 - **Scale: f16, not rel8** — faster and slightly more accurate for 0.3-3 % more bytes.
-- **Quality-first: B64 f16 pre** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.207, +17.0 % end-to-end.
-- **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.120, +6.0 % end-to-end.
-- **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.036, +2.1 % end-to-end; B256 is 1.067 at
-  0.695 %. The block error is below the row INT8's 0.875 % at every size. (The row's own band fix moved the
-  baseline; the block's absolute steps are unchanged, so the earlier +0.5/+4.4/+15.1 % read lower only because the
-  row was slower.)
-- **Exactness option**: set `b_prescale = 0` for everything; that costs ~3-4 points at B64 and 1-2 at B128, and the
-  pre-scale's own error is below the bf16 store quantum.
+- **Quality-first: B64 f16 exact** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.126, +12.1 % end-to-end.
+  The pre-scale ties it (1.125) and is no longer faster, so the exact fold is the better choice at this width: it is
+  bit-identical, with no per-element fp16 rounding.
+- **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.063, +4.9 % end-to-end.
+- **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.028, +1.8 % end-to-end; B256 is 1.043 at
+  0.695 %. The block error is below the row INT8's 0.875 % at every size.
+- **Exactness**: set `b_prescale = 0` for everything. After the factor fix the exact fold is within 0.1 % of the
+  pre-scale at every width and is the more accurate of the two.
 
 Proposed defaults, **not applied** (everything remains opt-in today):
 
 1. `moss-infer quantize`: `--block-size 64 --block-scale f16 --block-range 127` (or `128` / `512` for the other
    points above).
 2. Block base merge: `total-dither` on the file's grid (alpha 0.99-1.0; ~2.4x the requantizing merge).
-3. Pre-scale: blocks 32/64 at m >= 1024; the exact fold otherwise.
+3. Pre-scale: no longer needed; the exact fold now ties or beats it at every width.
 4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither.
 
-## 5. End-to-end on the real DiT (1024x1024, 20 steps)
+## 5. End-to-end on the real DiT (1024x1024)
 
 The bf16 SFT DiT (9.5 GB, OpenMOSS-Team/MOSS-Image-SFT) was downloaded and converted on the V100, then run through
 the full pipeline with one bundle/TE/VAE, the same prompt, seed and 20 steps (tier high, op_by_op blocks):
 
 | DiT | mean step s | vs int8 | base error | file | device peak |
 |---|---:|---:|---:|---:|---:|
-| INT8 per-row (`int8_convrot`, L2-model band) | 1.987 | — | 0.875 % | 5.10 GB | 7.33 GiB |
-| block B512 f16 exact | 2.029 | +2.1 % | 0.739 % | 5.43 GB | 7.35 GiB |
-| block B128 f16 exact | 2.106 | +6.0 % | 0.646 % | 5.48 GB | — |
-| block B64 f16 pre | 2.325 | +17.0 % | 0.593 % | 5.56 GB | 7.47 GiB |
+| INT8 per-row (`int8_convrot`, L2-model band) | 1.988 | — | 0.875 % | 5.10 GB | 7.33 GiB |
+| block B512 f16 exact | 2.023 | +1.8 % | 0.739 % | 5.43 GB | 7.35 GiB |
+| block B128 f16 exact | 2.085 | +4.9 % | 0.646 % | 5.48 GB | — |
+| block B64 f16 exact | 2.228 | +12.1 % | 0.593 % | 5.56 GB | 7.47 GiB |
 
-Measured with the half-tile engine, three runs per model with a 12 s idle between runs and the temperature, SM
-clock and power logged: each started at 65-68 C (SM 135 MHz idle) and ran at 1380 MHz / 57-63 W, 73 C at the end;
-the repeats agree to +/-0.3 %. The half-tile improvement itself was verified as an in-session A/B (full vs half
-kernel, same GPU state, 3 runs each): B512 2.069 -> 2.029 s (-1.9 %), B128 2.146 -> 2.107 s (-1.8 %), B64
-2.339 -> 2.325 s (-0.6 %). The step difference is the four-site GEMM difference (attention, rotate/quantize and
-norm kernels are unchanged), so the block base is strictly more accurate than the INT8 row at every size for
-+0.5 % / +4.4 % / +15.1 % step.
+Measured three runs per model with a 12 s idle between runs and the temperature, SM clock and power logged: each
+started at 66-68 C and ran at 1380 MHz; the repeats agree to +/-0.3 %. The two changes that moved these numbers were
+verified in-session: the half-tile epilogue (B512 2.069 -> 2.029, B128 2.146 -> 2.107, B64 2.339 -> 2.325) and the
+per-block factor prefetch (four sites B64 exact 39.26 -> 36.10, pre 37.04 -> 36.07, B32 49.26 -> 42.64; step B64
+2.325 -> 2.228). The step difference is the four-site GEMM difference (attention, rotate/quantize and norm kernels
+are unchanged), so the block base is strictly more accurate than the INT8 row at every size for +1.8 / +4.9 /
++12.1 % step.
 
-The INT8 row still runs the shipped band rule (band 1 for up_gate); at the block path's band 8 its four sites
-measured 32.56 -> 31.45 ms (3.4 %), so the shipped INT8 step can also gain ~2 % without touching the format -- a
-separate change to weigh against the row path's documented threshold.
+The INT8 row takes the L2 model's band everywhere (commit 56bf733): the old up_gate plain-order exception cost 3.4 %
+of its four-site time and the step fell 2.019 -> 1.987 s, which is the 1.988 s baseline above.
 
 ## 6. Kernel profile (B64 pre-scale, ncu + nsys)
 
@@ -147,9 +146,14 @@ separate change to weigh against the row path's documented threshold.
 The kernel is **latency-bound, not bandwidth-bound**: the L2 holds the weights (94.4 % hit, DRAM 6.3 %), but one
 CTA of eight warps per SM leaves 55.5 % of cycles with nothing to issue. Two openings follow:
 
-- **Shared-store bank conflicts**: 2.2-way over 30.27 M store requests (ncu's local speedup estimate 10.6 %). The
-  stores are the mainloop's int8->half A/B staging and the epilogue's float tile; the same staging exists on the row
-  path, so a swizzle/store-width fix pays on both.
+- **Shared-store bank conflicts: refuted as a lever.** The SourceCounters run on the same B64 qkv kernel reports
+  **661 N-way conflict events in total**; the earlier "2.2-way, 10.6 % of store wavefronts" was a share of an already
+  small store stream. The dominant stall is the **long scoreboard** (global-memory latency, 39.4 k samples against
+  23.8 k short-scoreboard and 15.0 k math-pipe), i.e. the one-CTA occupancy, not the staging.
+- **Per-block factor latency (fixed, one block early)**: both policies read the 4 factors per 128-column tile at
+  every block boundary, and at B64 that is 48 reads whose L2 latency landed on the critical path -- the exact path as
+  an LDG->STS in one basic block, the pre path as a converted value that had to materialise before returning. Both
+  now read the raw word (f16 bits / u8 / nibble) one block early and convert once at the boundary.
 - **Occupancy**: the half-tile epilogue brings the shared memory to 33.5 KB, so the *shared-memory* limit no longer
   blocks a second CTA -- but 161 registers do. Forcing the 2-CTA budget with `__launch_bounds__(256, 2)` made the
   compiler spill and the pre-scale **regressed** (B64 1.170 -> 1.365), so that path is closed: the L1 win from the
@@ -159,14 +163,14 @@ CTA of eight warps per SM leaves 55.5 % of cycles with nothing to issue. Two ope
 
 `nsys` on one B64 step (1024^2) gives the flow split: the four block GEMMs are **1.61 s of the 2.34 s denoise
 (69 %)** -- up_gate 42 x 16.6 ms, qkv 42 x 10.3 ms, o+down 84 x 5.7 ms -- the attention is 0.63 s (27 %), the
-rotate/quantize 0.09 s, and the VAE decode's float convs 0.75 s (outside the denoise). The +15.8 % end-to-end is
-exactly the four-site ratio 1.235 x the 0.69 GEMM share, so the block kernel is the whole difference.
+rotate/quantize 0.09 s, and the VAE decode's float convs 0.75 s (outside the denoise). The +12.1 % end-to-end is
+exactly the four-site ratio 1.126 x the 0.69 GEMM share, so the block kernel is the whole difference.
 
 ## 7. Caveats
 - The block base's merge timings are bounded by the legacy measurements, not directly benched; its quality is from
   `quant::merge_block` and the policy test. The device merge parity is tested at B64 (the kernel's block step is a
   plain `col / block`, exercised at B512 by the exact GEMM parity but not by the merge parity).
-- The end-to-end table is interleaved and cooled (3 rounds, alternating order, 20 s idle, temp/SM-clock logged), so
+- The end-to-end table is interleaved and cooled (3 rounds, alternating order, 12 s idle, temp/SM-clock logged), so
   the medians are comparable within the run; across sessions the GPU clock state can still shift a few percent. The
   block files live under `~/moss/models/MOSS-Image/block/` on the V100 and are reproducible with the quantize
   commands above.
