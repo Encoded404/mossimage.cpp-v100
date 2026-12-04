@@ -6,8 +6,10 @@ ConvRot path on the same shapes: 7.86 ms qkv, 2.72 ms o, 15.34 ms up_gate (SiTU)
 four sites, 61-66 TFLOP/s. The step column projects the project's measured 1880 ms V100 step with the GEMMs at 84 %
 of it: `step = 1880 * (0.16 + 0.84 * ratio)`.
 
-Nothing below is defaulted. The legacy row INT8, the 125 grid and the pristine merge stay exactly as they are; a
-block file is produced only by an explicit `--block-*` option. The GEMM table is reproducible with
+The defaults are now the block path: `moss-infer quantize` writes a **B256 f16 127** base unless told otherwise, and
+the block base's LoRA merge defaults to **total-dither** (the row's 125 grid fails the 127 range check and falls back
+to the requantizing merge, so the legacy row is unchanged). The legacy row is the explicit path:
+`--block-scale row --block-range 125`, merge `MI_LORA_REMERGE=pristine`. The GEMM table is reproducible with
 `tools/bench-block-gemm.sh` (add `-d <container>` on a docker host; `-a` runs the pre-scale accuracy check first).
 
 ## 1. GEMM, m = 8484, f16 block step
@@ -65,7 +67,7 @@ Timing on the real INT8 DiT plus the real `amionstyle-MOSS` adapter (legacy per-
 
 | scheme | q | k | v | o | up_gate | down | per layer |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| pristine 125 (current default) | 7.43 | 7.51 | 7.42 | 7.51 | 36.31 | 31.39 | 97.6 |
+| pristine 125 (the legacy row default) | 7.43 | 7.51 | 7.42 | 7.51 | 36.31 | 31.39 | 97.6 |
 | total 127 | 3.66 | 3.69 | 3.67 | 3.67 | 16.70 | 8.67 | 40.1 |
 | delta 127 | 5.18 | 5.25 | 5.18 | 5.42 | 25.70 | 13.17 | 59.9 |
 | delta 125 | 5.19 | 5.29 | 5.19 | 5.22 | 26.01 | 13.21 | 60.1 |
@@ -80,8 +82,8 @@ drops to alpha 0.27-0.93 (the coarse grid eats the low-strength part without a d
 
 Quality on the block base (`quant::merge_block`, B64 rel8, 127, synthetic 3072^2): total and total-dither both
 realize alpha 0.9907 at full strength, but at strength 0.004 a plain total dies (alpha 0.0) while total-dither keeps
-0.9944. That is why a block base's merge default should be **total-dither on the file's 127 grid**, with no 125 grid
-needed. (The synthetic test's relative-error column is dominated by the base's own quantization; it compares
+0.9944. That is why a block base's merge default is **total-dither on the file's 127 grid** (now applied), with no
+125 grid needed. (The synthetic test's relative-error column is dominated by the base's own quantization; it compares
 policies, not absolute quality.)
 
 ## 4. What the data recommends
@@ -96,16 +98,17 @@ policies, not absolute quality.)
 - **Exactness**: set `b_prescale = 0` for everything. After the factor fix the exact fold is within 0.1 % of the
   pre-scale at every width and is the more accurate of the two.
 
-Proposed defaults, **not applied** (everything remains opt-in today):
+Defaults, **applied** (the old opt-in path is now the explicit legacy):
 
-1. `moss-infer quantize`: `--block-size 64 --block-scale f16 --block-range 127` (or `128` / `512` for the other
-   points above).
+1. `moss-infer quantize` with no block option writes **B256 f16 127** (the `--block-size 256` default; `64` / `128`
+   / `512` remain the other points above). `--block-scale row` selects the legacy per-row int8 output.
 2. Block base merge: `total-dither` on the file's grid (alpha 0.99-1.0; ~2.4x the requantizing merge).
 3. Pre-scale: keep it at B32 (40.48 vs 42.64 exact, a 5 % win); B64 is a dead tie and above that the exact fold
    wins. The current `block <= 64` policy is therefore right, with B64 the only width where the choice is neutral.
    Below m = 1024 the exact fold is clearly better, which is why the pre is gated on m >= 1024: m=1 at B128 is
    1.084 exact vs 1.243 pre, and m=64 at B64 is 0.916 exact vs 1.072 pre.
-4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither.
+4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither. Select it
+   with `--block-scale row --block-range 125` and `MI_LORA_REMERGE=pristine`.
 
 ## 5. End-to-end on the real DiT (1024x1024)
 
@@ -115,6 +118,7 @@ the full pipeline with one bundle/TE/VAE, the same prompt, seed and 20 steps (ti
 | DiT | mean step s | vs int8 | base error | file | device peak |
 |---|---:|---:|---:|---:|---:|
 | INT8 per-row (`int8_convrot`, L2-model band) | 1.988 | — | 0.875 % | 5.10 GB | 7.33 GiB |
+| **block B256 f16 exact (new default)** | **2.042** | **+2.7 %** | **0.6945 %** | **5.45 GB** | — |
 | block B512 f16 exact | 2.023 | +1.8 % | 0.739 % | 5.43 GB | 7.35 GiB |
 | block B128 f16 exact | 2.085 | +4.9 % | 0.646 % | 5.48 GB | — |
 | block B64 f16 exact | 2.228 | +12.1 % | 0.593 % | 5.56 GB | 7.47 GiB |
