@@ -520,7 +520,10 @@ struct BlockFactors {
   const void* frac = nullptr;
   int kind = 0, block = 32, parts = 1, rows = 0, n = 0, nb = 0;
 
-  __device__ __forceinline__ float at(int b, int col) const {
+  // The raw word a factor is read from: kind 0's f16 bits, kind 1's U8 code, or rel4's byte (two nibbles, even block
+  // in the low). Keeping it in a register across a block lets the read's latency land under that block's MMA; at() is
+  // the same read plus the conversion, which is what the fold uses.
+  __device__ __forceinline__ std::uint32_t raw(int b, int col) const {
     if (kind == 0 || kind == 1) {
       std::int64_t idx;
       if (parts == 1) {
@@ -532,16 +535,27 @@ struct BlockFactors {
         const std::int64_t part = col / pr;
         idx = (part * nb + b) * pr + (col - part * pr);
       }
-      if (kind == 0) {
-        return __half2float(__ushort_as_half(static_cast<const std::uint16_t*>(frac)[idx]));
-      }
-      return __fdiv_rn(static_cast<float>(static_cast<const std::uint8_t*>(frac)[idx]), 255.0f);
+      if (kind == 0) return static_cast<const std::uint16_t*>(frac)[idx];
+      return static_cast<const std::uint8_t*>(frac)[idx];
     }
     // rel4: U8 [n, ceil(nb/2)] nibbles, even block in the low nibble, output-row major.
     const std::int64_t stride = (nb + 1) / 2;
-    const std::uint8_t byte = static_cast<const std::uint8_t*>(frac)[static_cast<std::int64_t>(col) * stride + (b >> 1)];
-    return __fdiv_rn(static_cast<float>((byte >> ((b & 1) * 4)) & 0xF), 15.0f);
+    return static_cast<const std::uint8_t*>(frac)[static_cast<std::int64_t>(col) * stride + (b >> 1)];
   }
+
+  __device__ __forceinline__ float from_raw(std::uint32_t r, int b) const {
+    if (kind == 0) return __half2float(__ushort_as_half(static_cast<std::uint16_t>(r)));
+    if (kind == 1) return __fdiv_rn(static_cast<float>(static_cast<std::uint8_t>(r)), 255.0f);
+    return __fdiv_rn(static_cast<float>((r >> ((b & 1) * 4)) & 0xF), 15.0f);
+  }
+
+  // The fp16 block step as the half2 the transform multiplies by; kind 0 needs no round trip through fp32.
+  __device__ __forceinline__ __half2 factor_half2(std::uint32_t r, int b) const {
+    if (kind == 0) return __half2half2(__ushort_as_half(static_cast<std::uint16_t>(r)));
+    return __half2half2(__float2half_rn(from_raw(r, b)));
+  }
+
+  __device__ __forceinline__ float at(int b, int col) const { return from_raw(raw(b, col), b); }
 };
 
 __device__ __forceinline__ BlockFactors block_factors(const quant::Int8Operands& p) {
@@ -556,12 +570,13 @@ __device__ __forceinline__ BlockFactors block_factors(const quant::Int8Operands&
   return f;
 }
 
-// One block's factors for the tile's columns: one coalesced load for the tile (two 64-column runs for SiTU, whose
-// weight rows are the tile's hidden and gate halves), converted once here rather than per accumulator element.
+// One block's factor for a tile column, as raw bits (the caller stores it one block later, so the read's latency is
+// covered by the intervening MMA). Threads 0..127 each own one column; an out-of-range column reads as 0, which
+// converts to 0.0f for every kind.
 template <Epilogue E>
-__device__ __forceinline__ void load_block_scale(const quant::Int8Operands& p, float* scale, int b, int n0, int tid) {
-  if (tid >= kBlockBN) return;
-  const BlockFactors factors = block_factors(p);
+__device__ __forceinline__ std::uint32_t block_scale_raw(const BlockFactors& f, int b, int n0, int tid) {
+  if (tid >= kBlockBN) return 0;
+  int col = n0 + tid;
   if constexpr (E == Epilogue::kSitu) {
     // The tile load reads the weight-row halves contiguously (two coalesced 64-value runs); the factor is then stored
     // under its *logical GEMM column* (the inverse of up_gate_row's half/row split), so the fold indexes the array
@@ -569,12 +584,24 @@ __device__ __forceinline__ void load_block_scale(const quant::Int8Operands& p, f
     constexpr int kHalf = kBlockBN / 2;
     const int half = tid < kHalf ? 0 : 1;
     const int h = tid - half * kHalf;
-    const int col = (half == 0 ? n0 / 2 : n0 / 2 + int(p.n / 2)) + h;
+    col = (half == 0 ? n0 / 2 : n0 / 2 + f.n / 2) + h;
+  }
+  return col < f.n ? f.raw(b, col) : 0;
+}
+
+// One block's factors into the double-buffered shared array, converted once here rather than per accumulator element.
+template <Epilogue E>
+__device__ __forceinline__ void store_block_scale(const BlockFactors& f, float* scale, int b, int tid,
+                                                  std::uint32_t raw) {
+  if (tid >= kBlockBN) return;
+  if constexpr (E == Epilogue::kSitu) {
+    constexpr int kHalf = kBlockBN / 2;
+    const int half = tid < kHalf ? 0 : 1;
+    const int h = tid - half * kHalf;
     const int logical = (h / 4) * 8 + (h % 4) + 4 * half;
-    scale[logical] = col < p.n ? factors.at(b, col) : 0.0f;
+    scale[logical] = f.from_raw(raw, b);
   } else {
-    const int col = n0 + tid;
-    scale[tid] = col < p.n ? factors.at(b, col) : 0.0f;
+    scale[tid] = f.from_raw(raw, b);
   }
 }
 
@@ -690,13 +717,17 @@ __global__ void int8_block_kernel(quant::Int8Operands p,
   FragmentC accum;
   accum.clear();
   int total = nb * steps;
+  const BlockFactors factors = block_factors(p);
+  // Block 0's factor is read here so its latency sits under the prologue's first tile fetch; each later block's is
+  // read one block early, under that block's MMA. The store still happens before the mainloop's stage barrier, which
+  // is what publishes it to the fold (see BlockStorage).
+  std::uint32_t raw_next = block_scale_raw<E>(factors, 0, n0, tid);
   mma.prologue(a, b, total);
   mma.gmem_wait();
   for (int blk = 0; blk < nb; ++blk) {
     float* scale = storage.block_scale[blk & 1];
-    // Loaded before the mainloop: its stage barrier publishes the factors before the fold reads them, and this buffer
-    // was last read two blocks back, before a barrier every thread has since passed.
-    load_block_scale<E>(p, scale, blk, n0, tid);
+    store_block_scale<E>(factors, scale, blk, tid, raw_next);
+    raw_next = block_scale_raw<E>(factors, blk + 1 < nb ? blk + 1 : blk, n0, tid);
     FragmentC partial;
     partial.clear();
     mma.gemm_iters(steps, partial, a, b, blk + 1 == nb);
@@ -758,14 +789,15 @@ struct PreScaleB {
   int blk = 0;      // the scale block the next staged tile belongs to
   int in_block = 0; // k-tiles staged in that block; a counter, not calls / steps
   bool have = false;
-  float f[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-  float fnext[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  __half2 f2[4] = {};
+  std::uint32_t fnext[4] = {0, 0, 0, 0};
 
   CUTLASS_DEVICE Output operator()(Fragment const& src) {
     if (in_block == 0) {
-      // A block boundary. Consume the factor prefetched during the previous block (block 0 loads directly), then issue
-      // block b+1's lookup now, so its L2 latency overlaps this block's MMA instead of sitting on this call. The exact
-      // path gets the same overlap from its double-buffered shared block_scale, published by the stage barrier.
+      // A block boundary. Convert the raw factor read during the previous block (block 0 reads directly), then start
+      // block b+1's read here so its latency lands under this block's MMA. The empty asm pins that read to this point:
+      // its value is only used at the next boundary, so without it the compiler may sink the load to that use and get
+      // no overlap at all. The exact path gets the same overlap from its double-buffered shared block_scale.
       // MmaPipelined stages one extra masked tile that is never consumed; the b clamp keeps it inside the plane.
       const int b = blk < factors.nb ? blk : factors.nb - 1;
       const int next = b + 1 < factors.nb ? b + 1 : b;
@@ -776,8 +808,11 @@ struct PreScaleB {
         int row = logical;
         if constexpr (E == Epilogue::kSitu) row = qd::up_gate_row(logical, factors.n / 2);
         const bool in_range = logical < factors.n;
-        f[s] = in_range ? (have ? fnext[s] : factors.at(b, row)) : 1.0f;
-        fnext[s] = in_range ? factors.at(next, row) : 1.0f;
+        const std::uint32_t cur = in_range ? (have ? fnext[s] : factors.raw(b, row)) : 0;
+        f2[s] = factors.factor_half2(cur, b);
+        std::uint32_t v = in_range ? factors.raw(next, row) : 0;
+        asm volatile("" : "+r"(v));
+        fnext[s] = v;
       }
       have = true;
     }
@@ -785,19 +820,19 @@ struct PreScaleB {
       in_block = 0;
       ++blk;
     }
-    // The int8 -> half conversion is the shipped transform; the block step is one half2 multiply per element pair.
+    // The int8 -> half conversion is the shipped transform; the block step is one half2 multiply per element pair, and
+    // f2 is built once per block instead of re-converted from fp32 on every k-tile.
     using Converter = cutlass::NumericArrayConverter<cutlass::half_t, std::int8_t, Fragment::kElements>;
     const cutlass::Array<cutlass::half_t, Fragment::kElements> converted = Converter()(src);
     Output dst;
     CUTLASS_PRAGMA_UNROLL
     for (int s = 0; s < kRuns; ++s) {
-      const __half2 f2 = __half2half2(__float2half_rn(f[s]));
       CUTLASS_PRAGMA_UNROLL
       for (int j = 0; j < kEPA; j += 2) {
         const cutlass::half_t h0 = converted[s * kEPA + j];
         const cutlass::half_t h1 = converted[s * kEPA + j + 1];
         const __half2 pair = __hmul2(__halves2half2(reinterpret_cast<const __half&>(h0),
-                                                    reinterpret_cast<const __half&>(h1)), f2);
+                                                    reinterpret_cast<const __half&>(h1)), f2[s]);
         dst[s * kEPA + j] = cutlass::half_t(__low2half(pair));
         dst[s * kEPA + j + 1] = cutlass::half_t(__high2half(pair));
       }
