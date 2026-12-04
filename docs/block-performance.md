@@ -88,8 +88,8 @@ policies, not absolute quality.)
 
 - **Scale: f16, not rel8** — faster and slightly more accurate for 0.3-3 % more bytes.
 - **Quality-first: B64 f16 exact** — 0.593 % base, 1.031 B/elem (+3.0 % VRAM), four sites 1.126, +12.1 % end-to-end.
-  The pre-scale ties it (1.125) and is no longer faster, so the exact fold is the better choice at this width: it is
-  bit-identical, with no per-element fp16 rounding.
+  The pre-scale ties it (1.125) at this width, so the exact fold is the better choice there: bit-identical, with no
+  per-element fp16 rounding. At B32 the pre-scale still wins by 5 % and is the point to use.
 - **Balanced: B128 f16 exact** — 0.646 %, 1.016 B/elem (+1.4 %), 1.063, +4.9 % end-to-end.
 - **Speed-first: B512 f16 exact** — 0.739 %, 1.004 B/elem (+0.3 %), 1.028, +1.8 % end-to-end; B256 is 1.043 at
   0.695 %. The block error is below the row INT8's 0.875 % at every size.
@@ -101,7 +101,8 @@ Proposed defaults, **not applied** (everything remains opt-in today):
 1. `moss-infer quantize`: `--block-size 64 --block-scale f16 --block-range 127` (or `128` / `512` for the other
    points above).
 2. Block base merge: `total-dither` on the file's grid (alpha 0.99-1.0; ~2.4x the requantizing merge).
-3. Pre-scale: no longer needed; the exact fold now ties or beats it at every width.
+3. Pre-scale: keep it at B32 (40.48 vs 42.64 exact, a 5 % win); B64 is a dead tie and above that the exact fold
+   wins. The current `block <= 64` policy is therefore right, with B64 the only width where the choice is neutral.
 4. Legacy row INT8: keep 125 + pristine — the 127 grid loses the low-strength alpha without a dither.
 
 ## 5. End-to-end on the real DiT (1024x1024)
