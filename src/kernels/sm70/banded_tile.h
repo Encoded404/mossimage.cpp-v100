@@ -28,17 +28,9 @@ MI_SM70_HD inline void banded_tile(int band, int m_tiles, int n_tiles, int x, in
   nt = static_cast<int>(n);
 }
 
-// The band an unset MI_SM70_INT8_BAND selects: the L2 model's band while the grid is narrower than the device in N
-// tiles, the plain x-fastest order at or above that width. Banding trades the weight-tile sharing inside a wave, where
-// the plain order's CTAs all read the same weight tile, for activation reuse across waves, and the second only pays
-// while the grid is narrow: on a V100 at the 8484-row DiT shapes band 8 measured qkv (72 N tiles) 5.8%, o and down (24)
-// 9.2% and 4.8% faster, and up_gate (128 N tiles) 1.2% slower, which is -2.9% over the four. The threshold is the
-// device's width because that is the only boundary the measured cases leave open (72 <= 80 < 128): this is a measured
-// split, not a model of one. MI_SM70_INT8_BAND=auto keeps the model's band everywhere, =1 the plain order everywhere.
-inline int default_band(int n_tiles, int sm_count, int model_band) {
-  if (sm_count <= 0) return model_band;  // no device attribute to compare against
-  return n_tiles >= sm_count ? 1 : model_band;
-}
+// The band order is chosen in int8_gemm_sm70.cu's launches: the L2 model's band (`int8_band`) everywhere, including
+// the block path's `launch_block`. The old `default_band` exception for wide grids is gone: on the V100 band 8
+// measured up_gate 15.34 -> 14.27 ms and the four sites 32.56 -> 31.45 ms, so the exception cost the row path ~3.4 %.
 
 }  // namespace mi::kernels::sm70
 

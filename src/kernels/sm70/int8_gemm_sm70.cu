@@ -943,9 +943,10 @@ void launch(const quant::Int8Operands& p, const __nv_bfloat16* bias, const __nv_
   const int n_tiles = static_cast<int>((p.n + kBandN - 1) / kBandN);
   const qd::Problem problem{int(p.m), int(p.n), int(p.k), p.ldx};
   int band_tiles = 1;
-  if (k.band == Knobs::Band::kWave) {
-    band_tiles = default_band(n_tiles, qd::sm_count(), qd::int8_band(problem, kBandN));
-  } else if (k.band == Knobs::Band::kAuto) {
+  // The L2 model's band everywhere: the old `n_tiles >= SM count -> 1` exception was meant to keep up_gate on the
+  // plain order, but on the V100 band 8 measured up_gate 15.34 -> 14.27 ms and the four sites 32.56 -> 31.45 ms, so
+  // the exception cost the row path ~3.4 %. MI_SM70_INT8_BAND=1 still selects the plain order.
+  if (k.band == Knobs::Band::kWave || k.band == Knobs::Band::kAuto) {
     band_tiles = qd::int8_band(problem, kBandN);
   } else if (k.band == Knobs::Band::kFixed) {
     band_tiles = k.band_tiles;
