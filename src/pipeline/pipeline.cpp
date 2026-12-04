@@ -1328,7 +1328,11 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   const std::size_t host_available = planner::host_available_bytes();
   in.budgets.host_available = host_available == 0 ? 0 : host_available + counted_again;  // 0: unknown
   in.budgets.host_total = planner::host_total_bytes();
-  in.budgets.host_private_now = r.memory.host_private_start > held_host ? r.memory.host_private_start - held_host : 0;
+  // Sample the baseline now, not at the call's start: setup_models may have switched the DiT's merged adapters (and
+  // rebuilt their pristine copies), so the pre-switch start includes host memory the post-switch `held_host` no longer
+  // describes. The plan adds the new held set on top of this baseline.
+  const std::size_t host_private_now = planner::process_host_memory().private_bytes;
+  in.budgets.host_private_now = host_private_now > held_host ? host_private_now - held_host : 0;
   in.budgets.host_budget = m.options.host_ram_budget;
   in.mode = m.options.mode;
   in.attention = r.tier.attention;
