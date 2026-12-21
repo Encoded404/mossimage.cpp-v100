@@ -207,6 +207,9 @@ enum class BaseFormat : std::uint8_t { kBf16, kInt8, kInt8Plain, kInt4, kNvfp4, 
 struct LoadOptions {
   bool strict = false;            // throw LoraError instead of reporting unknown keys or warnings
   bool int8_block_gemms = false;  // the base stores the block GEMMs as INT8: merged adapters there are requantized
+  // Keep the pristine base weights of merged modules for in-place re-merges. False: merge the loaded base in place and
+  // let a strength or placement change reload the DiT (the low-RAM path; no whole-model host copy).
+  bool keep_pristine = true;
   Placement placement = Placement::kDefault;
   // Each block linear's stored format (empty: every block linear INT8 with int8_block_gemms, else bf16).
   std::function<BaseFormat(std::string_view module)> base_format{};

@@ -265,7 +265,7 @@ class MossDit {
 
   // Uploads the transformer groups (globals, text_embedder and the resident blocks) of `index` into the
   // arena's persistent region and waits until they are resident; streamed blocks are validated (and copied
-  // to pinned host memory for StreamSource::kHostPinned). direct_io: O_DIRECT reads (bypass the page cache)
+  // to pinned host memory for StreamSource::kHostPinned, or for the host_blocks bits of kMixed). direct_io: O_DIRECT reads (bypass the page cache)
   // instead of buffered reads for the load. host_files (optional, must outlive the constructor only): weight files
   // held in host memory, read from there instead of the files (the same bytes: a soft-unloaded model's re-upload). The arena and index must outlive the model. `cancel` (optional,
   // must outlive the model) is checked before every weight group is read and between the blocks of every
@@ -273,8 +273,8 @@ class MossDit {
   // merges (optional, runtime LoRA, models/lora): the stack's adapters that are merged rather than side-branched
   // (LyCORIS / full deltas, non-block targets) are merged into the weights at load: bf16 in fp32 then rounded, INT8
   // block GEMMs dequantized, merged and requantized (lossy). A streamed block with merges needs
-  // StreamSource::kHostPinned (its merged pinned copy; std::invalid_argument for kFile). The stack must outlive the
-  // constructor only.
+  // StreamSource::kHostPinned or its bit in StreamSource::kMixed's host_blocks (its merged pinned copy;
+  // std::invalid_argument for kFile or an unset kMixed bit). The stack must outlive the constructor only.
   MossDit(const weights::ModelIndex& index, runtime::DeviceArena& arena, runtime::StreamSet& streams,
           bool direct_io = false, const std::atomic<bool>* cancel = nullptr, const Residency& residency = {},
           const lora::LoraStack* merges = nullptr, const weights::HostFiles* host_files = nullptr);

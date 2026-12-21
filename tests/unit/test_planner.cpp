@@ -832,6 +832,30 @@ TEST(Planner, HostPinnedSourceForColdWeights) {
   EXPECT_LE(min.host_private_bytes, gib(4.0));
 }
 
+// A merged runtime-LoRA block streams from a pinned host copy while the unmerged blocks keep reading the files. The
+// mixed source must cost only the merged block's host bytes, not the whole streamed set.
+TEST(Planner, MixedSourceChargesOnlyHostedBlocks) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 15};
+  s.vram_free_gib = 7.3;
+  s.streaming = true;
+  s.te_cached = true;
+  s.mode = Mode::kMinMemory;
+  PlanInputs in = s.inputs();
+  in.caps.dit_file_source = false;
+  in.caps.dit_mixed_source = true;
+  const std::size_t ring = std::size_t{64} << 20;
+  const std::size_t merged = in.shapes.dit_block_bytes;
+  in.caps.dit_mixed_host_bytes = [=](int) { return ring + merged; };
+  const ExecutionPlan p = plan(in);
+  expect_consistent(p);
+  EXPECT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_NE(p.explanation.find("mix of the files"), std::string::npos) << p.explanation;
+  EXPECT_LE(p.host_private_bytes, in.budgets.host_private_now + ring + merged + in.workspaces.host_buffers +
+                                     p.cache.host_bytes + (std::size_t{1} << 20));
+}
+
 // M3: the pipeline's keep-or-reload decision with a fixed budget. Requests alternate between 1024^2 and 2048^2 (which
 // want different numbers of resident blocks) and the free device memory swings by +-150 MiB; the simulated pipeline
 // reloads the DiT whenever the chosen plan's residency differs from the loaded one or needs a larger arena. With

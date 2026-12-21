@@ -1208,12 +1208,17 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     merge(m);
     return m;
   };
-  if (merges != nullptr && residency.streamed() && residency.source == StreamSource::kFile) {
+  if (merges != nullptr && residency.streamed()) {
     const auto mask = resident_mask(residency.resident_blocks);
     for (int b = 0; b < kLayers; ++b) {
-      if (!mask.test(static_cast<std::size_t>(b)) && block_has_merges(*merges, b)) {
+      if (mask.test(static_cast<std::size_t>(b)) || !block_has_merges(*merges, b)) continue;
+      const bool hosted = residency.source == StreamSource::kHostPinned ||
+                          (residency.source == StreamSource::kMixed &&
+                           residency.host_blocks.test(static_cast<std::size_t>(b)));
+      if (!hosted) {
         throw std::invalid_argument("mi::moss_dit: streamed block " + std::to_string(b) +
-                                    " has merged LoRA adapters: stream from a pinned host copy (StreamSource::kHostPinned)");
+                                    " has merged LoRA adapters: stream it from a pinned host copy "
+                                    "(StreamSource::kHostPinned or its bit in StreamSource::kMixed)");
       }
     }
   }

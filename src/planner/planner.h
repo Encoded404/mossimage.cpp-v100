@@ -75,6 +75,7 @@ enum class DitResidency {
 enum class DitSource {
   kFile,        // the weight files through small pinned rings: page cache (file-backed, not private) or disk
   kHostPinned,  // a pinned host copy of the streamed blocks (host private memory: their full size)
+  kMixed,       // the files for unmerged blocks and a pinned host copy for the merged ones
 };
 // Precision of the DiT's block linears, from the loaded file (P6): bf16 (the bundle, or a bf16 single file), INT8
 // ConvRot (a file with any INT8 linear; mixed files that keep some linears bf16 count as int8), INT4 ConvRot (a file
@@ -302,6 +303,10 @@ struct Capabilities {
   // Streamed blocks may come from the weight files (false: only from a pinned host copy, e.g. blocks that carry merged
   // runtime-LoRA weights, which the files do not hold).
   bool dit_file_source = true;
+  // Merged runtime-LoRA blocks may stream from a pinned host copy while the unmerged ones keep reading the files.
+  bool dit_mixed_source = false;
+  // kMixed: total host bytes the streamed blocks hold for `resident_blocks` (pinned copies plus the file readers' rings).
+  std::function<std::size_t(int resident_blocks)> dit_mixed_host_bytes;
   // The GPU runs INT4 tensor-core MMA natively (moss_dit::int4_mma_native: compute capability 8.x). Without it the INT4
   // linears run the INT8 GEMMs on unpacked operands, and are costed at that speed.
   bool int4_mma_native = true;

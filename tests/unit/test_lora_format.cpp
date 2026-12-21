@@ -109,6 +109,27 @@ TEST(LoraFormat, KeySpellingsAndScales) {
   EXPECT_EQ(s.merge_modules(), (std::vector<std::string>{"shared_block_modulation", "text_embedder.blocks.1.ffn_down"}));
 }
 
+TEST(LoraFormat, LowRamDropsPristineCopies) {
+  TempDir dir("lora_pristine");
+  write_st(dir.path() / "a.safetensors",
+           low_rank("transformer.layers.0.proj.q", ".lora_A.weight", ".lora_B.weight", kD, kD, 4, 31));
+  LoadOptions opt;
+  opt.placement = Placement::kMerge;
+  opt.keep_pristine = false;
+  const LoraStack s = open1(dir.path() / "a.safetensors", 1.0f, opt);
+  ASSERT_EQ(s.adapters().size(), 1u);
+  EXPECT_FALSE(s.adapters()[0].side_branch);
+  EXPECT_FALSE(s.adapters()[0].keep_pristine);
+  EXPECT_FALSE(s.keeps_pristine("layers.0.proj.q"));
+
+  LoadOptions normal;
+  normal.placement = Placement::kMerge;
+  const LoraStack t = open1(dir.path() / "a.safetensors", 1.0f, normal);
+  ASSERT_EQ(t.adapters().size(), 1u);
+  EXPECT_TRUE(t.adapters()[0].keep_pristine);
+  EXPECT_TRUE(t.keeps_pristine("layers.0.proj.q"));
+}
+
 TEST(LoraFormat, PeftMetadataAlpha) {
   TempDir dir("lora_meta");
   write_st(dir.path() / "p.safetensors", low_rank("transformer.layers.0.proj.k", ".lora_A.weight", ".lora_B.weight", kD, kD, 16, 1),

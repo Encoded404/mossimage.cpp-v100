@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bitset>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -35,6 +36,7 @@
 #include "models/qwen35_text/text_encoder.h"
 #include "pipeline/embedding_cache.h"
 #include "pipeline/hardware_profile.h"
+#include "pipeline/lora_premerge.h"
 #include "pipeline/pipeline_impl.h"
 #include "pipeline/quality_report.h"
 #include "pipeline/report_json.h"
@@ -878,7 +880,23 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   Timings& tm = r.timings;
   m.check_component_files();
   Bundle& b = m.bundle(req.model, tm.index_load_s);
-  DitSource& src = m.dit_source(b, tm.index_load_s);
+  // A single-file DiT with runtime LoRAs can be merged once into the cache and then stream as a normal merged file. The
+  // control adapter is excluded (its LoRA part joins the stack later); min_memory takes this path when cache_dir is set.
+  // min_memory only does this on sm_7x, where every runtime LoRA is merged anyway; on newer GPUs the default side
+  // branch already avoids the host copies, and an explicit --lora-premerge opts into baking the whole stack.
+  const bool premerge_enabled = !req.loras.empty() && !req.control.enabled() &&
+                                (m.options.lora_premerge ||
+                                 (m.options.mode == planner::Mode::kMinMemory && kernels::sm75::turing()));
+  std::optional<LoraPremerge> premerge;
+  if (premerge_enabled) {
+    const auto t0p = Clock::now();
+    premerge = premerge_lora_cache(m.options.dit_file, m.options.cache_dir, req.loras, m.options.lora_strict,
+                                   !m.options.plan_only);
+    if (premerge) tm.lora_load_s += since(t0p);
+  }
+  const bool premerged = premerge.has_value();
+  DitSource& src = premerged ? m.dit_file_source_at(premerge->file, tm.index_load_s)
+                             : m.dit_source(b, tm.index_load_s);
   const TeSource& tes = m.te_source(b, tm.index_load_s);
   const VaeSource& vs = m.vae_source(b, tm.index_load_s);
   r.te_source = util::path_utf8(tes.path);
@@ -1019,7 +1037,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   // updates the side branches in place and re-merges merged adapters from the pristine weights. The loaded DiT carries
   // merged adapters of the files in `merge_key`. A new stack is built into locals and committed only once it is complete.
   std::string merge_key;
-  if (!lora_requested) {
+  if (!lora_requested || premerged) {
     if (m.dit) m.dit->set_lora(nullptr);
     m.lora_sb.reset();
     m.lora_stack.reset();
@@ -1044,6 +1062,9 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
       lora::LoadOptions lo;
       lo.strict = m.options.lora_strict;
       lo.int8_block_gemms = src.precision != planner::Precision::kBf16;
+      // min_memory: do not keep a whole-model pristine base for in-place re-merges. A strength change reloads the DiT
+      // instead (the merged load path already supports it); this is what lets merged LoRAs fit the 4 GiB host target.
+      lo.keep_pristine = m.options.mode != planner::Mode::kMinMemory;
       lo.placement = req.lora_placement;
       if (const quant::QuantIndex* qi = src.quant.get(); qi != nullptr) {
         lo.base_format = [qi](std::string_view module) {
@@ -1155,6 +1176,19 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     if (m.time_embedding) {
       for (const std::string& w : moss_dit::shadowed_by_time_embedding(*m.lora_stack)) r.lora_warnings.push_back(w);
     }
+    if (m.options.mode == planner::Mode::kMinMemory && !m.lora_stack->merge_modules().empty()) {
+      r.lora_notes.push_back("min_memory: merged LoRA weights keep no pristine base; a strength or placement change reloads the DiT");
+    }
+  }
+  if (premerged) {
+    r.loras = premerge->reports;
+    for (const lora::FileReport& f : r.loras) {
+      for (const std::string& w : f.warnings) r.lora_warnings.push_back(f.file + ": " + w);
+      for (const std::string& n : f.notes) r.lora_notes.push_back(f.file + ": " + n);
+    }
+    r.lora_notes.push_back("runtime LoRA(s) premerged into " + util::path_utf8(premerge->file) + " (" +
+                           (premerge->reused ? "cache hit" : "cache miss, merged now") +
+                           "); the DiT streams from that file with no pristine or pinned host copy");
   }
   return {&b, &src, &tes, &vs, ctl, merge_key};
 }
@@ -1305,8 +1339,23 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   // path, so kInt8GemmSpeedup (measured with native INT8 MMA) does not apply there: price the two at parity.
   in.caps.int8_gemm_speedup = kernels::sm75::turing() ? 1.0 : planner::kInt8GemmSpeedup;
   if (m.lora_stack) {
+    std::bitset<moss_dit::kNumBlocks> merged_blocks;
     for (int bi = 0; bi < moss_dit::kLayers; ++bi) {
-      if (moss_dit::MossDit::block_has_merges(*m.lora_stack, bi)) in.caps.dit_file_source = false;
+      if (moss_dit::MossDit::block_has_merges(*m.lora_stack, bi)) merged_blocks.set(static_cast<std::size_t>(bi));
+    }
+    if (merged_blocks.any()) {
+      // A merged block is not in the file: it streams from its pinned host copy. The other blocks can stay file-backed,
+      // so the planner gets both the pure host source and the mixed one (the latter costs only the merged blocks' host
+      // bytes).
+      in.caps.dit_file_source = false;
+      in.caps.dit_mixed_source = true;
+      in.caps.dit_mixed_host_bytes = [index = src.index, merged_blocks](int resident_blocks) {
+        moss_dit::Residency res;
+        res.resident_blocks = resident_blocks;
+        res.source = moss_dit::StreamSource::kMixed;
+        res.host_blocks = merged_blocks;
+        return moss_dit::BlockWeights::host_bytes(*index, res);
+      };
     }
   }
   in.caps.dit_graph_bytes = block_path == moss_dit::BlockPath::kFusedGraphs ? moss_dit::graph_cache_bytes() : 0;
@@ -1391,7 +1440,9 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
       held.dit.residency = planner::DitResidency::kStreamed;
       held.dit.resident_blocks = loaded.resident_blocks;
       held.dit.buffers = loaded.buffers;
-      held.dit.source = loaded.source == moss_dit::StreamSource::kHostPinned ? planner::DitSource::kHostPinned : planner::DitSource::kFile;
+      held.dit.source = loaded.source == moss_dit::StreamSource::kHostPinned ? planner::DitSource::kHostPinned
+                        : loaded.source == moss_dit::StreamSource::kMixed    ? planner::DitSource::kMixed
+                                                                            : planner::DitSource::kFile;
     }
     r.plan = planner::prefer_held(in, std::move(r.plan), held, &kept);
   }

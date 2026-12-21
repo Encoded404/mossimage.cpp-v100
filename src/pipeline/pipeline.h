@@ -307,6 +307,11 @@ struct PipelineOptions {
   // Read when the pipeline is constructed (moss_dit::DistillError for a bad file).
   std::filesystem::path time_embedding_file;
   bool lora_strict = false;  // lora::LoadOptions::strict: unknown LoRA keys and lossy merges are errors
+  // A single-file DiT with runtime LoRAs can be merged once into <cache_dir>/lora/ and loaded from there: the cache
+  // streams as a normal merged DiT (no pristine or pinned host copy). `min_memory` also takes this path on sm_7x when
+  // cache_dir is set. Ignored for a bundle directory, the control adapter's LoRA part, edit adapters and formats without
+  // a merge.
+  bool lora_premerge = false;
   // Whether a host-resident text encoder may hold a pinned copy (planner::TeHostPin, planner.h's file comment): auto
   // (default) where the machine clearly has the room, on whenever it fits the host limit, off never. A pinned copy
   // whose allocation fails falls back to streaming (Result::te_note says so).

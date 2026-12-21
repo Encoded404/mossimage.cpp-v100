@@ -1,3 +1,4 @@
+cmake_policy(SET CMP0007 NEW)  # keep the empty --extra field of the "model" case
 # ctest driver for cli_check_verdict (CMakeLists.txt):
 #   cmake -DMOSS_INFER=<moss-infer> -P check_verdict.cmake
 # `moss-infer check` answers a refused request with its JSON verdict on stdout and exit status 1, also for what

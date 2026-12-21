@@ -263,6 +263,16 @@ TEST_F(DitStreamTest, StreamedBitIdenticalToResident) {
   add("21 resident, 3 buffers, file x4, O_DIRECT", 21, 3, StreamSource::kFile, 4, true);
   add("36 resident, 4 buffers, file x2", 36, 4, StreamSource::kFile, 2, false);
   add("0 resident, 3 buffers, host pinned", 0, 3, StreamSource::kHostPinned, 1, false);
+  {
+    Residency mixed;
+    mixed.resident_blocks = 0;
+    mixed.buffers = 3;
+    mixed.source = StreamSource::kMixed;
+    mixed.host_blocks.set(0);
+    mixed.host_blocks.set(20);
+    mixed.host_blocks.set(41);
+    variants.push_back({"0 resident, 3 buffers, mixed", mixed});
+  }
 
   const std::size_t block = mi::moss_dit::BlockWeights::block_device_bytes(*index_);
   for (const Variant& v : variants) {

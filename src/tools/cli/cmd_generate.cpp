@@ -50,7 +50,7 @@ constexpr const char* kUsage =
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
     "                           --tier reference|high|turbo [--attention auto|exact|q8|q8_fp8|q8_fp16|...]\n"
     "                           [--preview <preview.png> [--preview-every N]] [--lora <file> [--lora-scale S]]...\n"
-    "                           [--lora-strict] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
+    "                           [--lora-strict] [--lora-premerge] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
     "                           [--init-image <png|jpg> [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]]\n"
     "                           [--hires <W>x<H>|<scale> [--hires-strength X] [--hires-steps N]]\n"
     "                           [--cfg-truncation X] [--step-cache off|fbcache] [--step-cache-threshold X]\n"
@@ -115,6 +115,8 @@ constexpr const char* kUsage =
     "of 16; the adapter was trained at 256), each side rounded to 16, never upscaled, and VAE-encoded once; every\n"
     "row then attends to the reference tokens (at most 16384 in all). Not with --slg-scale > 0; --skip-layers (the\n"
     "edit workflow's 22) skips only the rows, not the references.\n"
+    "--lora-premerge merges a single-file DiT with the runtime LoRA(s) once into <cache_dir>/lora/ and loads that file:\n"
+    "the cache has no pristine or pinned host copy. --mode min_memory takes it automatically when --cache-dir is set.\n"
     "--lora-placement sets where low-rank adapters on the DiT blocks go: side_branch (fast loads, instant strength\n"
     "changes, a per-step cost: ~5 % on bf16, ~12 % on INT8 for the edit adapter), merge (merged at load: no per-step\n"
     "cost; bf16 on the GPU, ~1 s; INT8 requantized at load on the GPU; refused on INT4 / NVFP4) or default\n"
@@ -350,7 +352,8 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   std::vector<std::pair<std::string, std::string>> flags;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
-    if (a == "--direct-io" || a == "--buffered-io" || a == "--quiet" || a == "--no-metadata" || a == "--lora-strict") {
+    if (a == "--direct-io" || a == "--buffered-io" || a == "--quiet" || a == "--no-metadata" || a == "--lora-strict" ||
+        a == "--lora-premerge") {
       flags.emplace_back(a, "");
       continue;
     }
@@ -423,6 +426,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
         req.loras.back().strength = static_cast<float>(to_double(f, v));
       }
       else if (f == "--lora-strict") options.lora_strict = true;
+      else if (f == "--lora-premerge") options.lora_premerge = true;
       else if (f == "--control") req.control.adapter = path_arg(v, f);
       else if (f == "--control-scale") req.control.lora_strength = static_cast<float>(to_double(f, v));
       else if (f == "--control-image") {

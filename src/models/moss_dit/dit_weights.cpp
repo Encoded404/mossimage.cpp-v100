@@ -86,7 +86,22 @@ std::size_t ring_slot_bytes(const Residency& r) {
   return runtime::align_up(r.chunk_bytes + weights::kDirectAlign, weights::kDirectAlign);
 }
 
-int reader_count(const Residency& r) { return r.source == StreamSource::kFile ? r.reader_threads : 1; }
+bool has_file_blocks(const Residency& r) {
+  if (r.source == StreamSource::kFile) return true;
+  if (r.source == StreamSource::kMixed) {
+    const std::bitset<kNumBlocks> host = resident_mask(r.resident_blocks);
+    for (int i = 0; i < kNumBlocks; ++i) {
+      if (!host.test(static_cast<std::size_t>(i)) && !r.host_blocks.test(static_cast<std::size_t>(i))) return true;
+    }
+    return false;
+  }
+  return false;
+}
+bool host_block(const Residency& r, int i) {
+  return r.source == StreamSource::kHostPinned ||
+         (r.source == StreamSource::kMixed && r.host_blocks.test(static_cast<std::size_t>(i)));
+}
+int reader_count(const Residency& r) { return has_file_blocks(r) ? r.reader_threads : 1; }
 
 // Device block buffers a pass carves: no more than there are streamed blocks.
 int buffer_count(const Residency& r) { return r.streamed() ? std::min(r.buffers, kNumBlocks - r.resident_blocks) : 0; }
@@ -169,6 +184,7 @@ const char* stream_source_name(StreamSource s) {
   switch (s) {
     case StreamSource::kFile: return "file";
     case StreamSource::kHostPinned: return "host_pinned";
+    case StreamSource::kMixed: return "mixed";
   }
   return "?";
 }
@@ -594,14 +610,17 @@ std::size_t BlockWeights::buffer_bytes(const weights::ModelIndex& index, const R
 std::size_t BlockWeights::host_bytes(const weights::ModelIndex& index, const Residency& residency) {
   check_residency(residency);
   if (!residency.streamed()) return 0;
-  if (residency.source == StreamSource::kFile) {
-    return static_cast<std::size_t>(residency.reader_threads) * static_cast<std::size_t>(residency.ring_slots) *
-           ring_slot_bytes(residency);
-  }
-  const auto mask = resident_mask(residency.resident_blocks);
+  const auto resident = resident_mask(residency.resident_blocks);
   std::size_t total = 0;
+  if (has_file_blocks(residency)) {
+    total += static_cast<std::size_t>(residency.reader_threads) * static_cast<std::size_t>(residency.ring_slots) *
+             ring_slot_bytes(residency);
+  }
+  if (residency.source == StreamSource::kFile) return total;
   for (int i = 0; i < kNumBlocks; ++i) {
-    if (!mask.test(static_cast<std::size_t>(i))) total += weights::host_group_bytes(block_group(index, i));
+    if (!resident.test(static_cast<std::size_t>(i)) && host_block(residency, i)) {
+      total += weights::host_group_bytes(block_group(index, i));
+    }
   }
   return total;
 }
@@ -639,9 +658,11 @@ BlockWeights::BlockWeights(const weights::ModelIndex& index, runtime::DeviceAren
       }
       seq_of_[static_cast<std::size_t>(i)] = static_cast<int>(streamed_.size());
       streamed_.push_back(i);
-      if (residency.source == StreamSource::kHostPinned) {
+      if (host_block(residency, i)) {
         host_.push_back(weights::load_group_to_host(*readers_, ordered_.back(), weights::HostMemory::kPinned));
         if (host_transform) host_transform(host_.back().tensors);
+      } else {
+        host_.emplace_back();
       }
     }
     if (residency.streamed()) create_streaming_resources();
@@ -692,7 +713,7 @@ void BlockWeights::create_streaming_resources() {
       MI_CUDA_CHECK(cudaEventCreate(&me.copy_begin.emplace_back()));
       MI_CUDA_CHECK(cudaEventCreate(&me.copy_end.emplace_back()));
     }
-    if (residency_.source == StreamSource::kFile) {
+    if (has_file_blocks(residency_)) {
       me.ring = std::make_unique<runtime::PinnedRing>(me.stream, static_cast<std::size_t>(residency_.ring_slots),
                                                       ring_slot_bytes(residency_));
     }
@@ -760,10 +781,10 @@ void BlockWeights::reader_loop(std::size_t r, const std::vector<std::vector<Chun
       sync.check();
       if (hook_) hook_(static_cast<int>(r), streamed_[j]);
       const Chunk& c = chunks[j][i];
-      if (residency_.source == StreamSource::kFile) {
-        me.ring->copy_range(readers_->get(c.tensor->file), c.tensor->offset + c.rel, c.size, c.dst);
-      } else {
+      if (c.host != nullptr) {
         MI_CUDA_CHECK(cudaMemcpyAsync(c.dst, c.host, c.size, cudaMemcpyHostToDevice, me.stream));
+      } else {
+        me.ring->copy_range(readers_->get(c.tensor->file), c.tensor->offset + c.rel, c.size, c.dst);
       }
     }
     MI_CUDA_CHECK(cudaEventRecord(me.copy_end[j], me.stream));
@@ -832,7 +853,7 @@ BlockWeights::Pass::Pass(BlockWeights& w, cudaStream_t stream, const std::atomic
     views_.push_back(w.make_views(block, weights::plan_group_upload(g, bufs[j % nbuf], w.block_bytes_, pieces)));
     for (const weights::UploadPiece& piece : pieces) {
       const std::byte* host = nullptr;
-      if (!w.host_.empty()) host = static_cast<const std::byte*>(w.host_[j].tensors.at(piece.tensor->name).data);
+      if (!w.host_[j].tensors.empty()) host = static_cast<const std::byte*>(w.host_[j].tensors.at(piece.tensor->name).data);
       for (std::uint64_t rel = 0; rel < piece.tensor->nbytes; rel += w.residency_.chunk_bytes) {
         const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(w.residency_.chunk_bytes, piece.tensor->nbytes - rel));
         chunks_[j].push_back({piece.tensor, rel, n, piece.dst + rel, host == nullptr ? nullptr : host + rel});

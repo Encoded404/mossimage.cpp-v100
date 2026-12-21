@@ -4,7 +4,9 @@
 // copied every forward() into a few device block buffers carved from the arena stack:
 //   - source kFile: reader threads pread the safetensors files (buffered, so a warm page cache serves them from RAM;
 //     O_DIRECT with direct_io) into their own pinned rings and copy on their own streams;
-//   - source kHostPinned: a pinned host copy of the streamed blocks (made at load) is DMA'd by one copy stream.
+//   - source kHostPinned: a pinned host copy of the streamed blocks (made at load) is DMA'd by one copy stream;
+//   - source kMixed: the host_blocks bits stream from such a pinned copy, the others from the files. This lets a
+//     block with merged runtime LoRAs use the copy without making every unmerged block pay for one.
 // Streamed block j of a forward goes to buffer j % buffers, so buffers - 1 blocks are copied ahead of the one the
 // compute stream runs. The compute stream waits on the copy-done events of a block before running it; a reader
 // waits on the compute-done event of the block that last used a buffer before overwriting it. Every row of the step
@@ -49,6 +51,7 @@ inline constexpr int kNumBlocks = 42;  // == kLayers (moss_dit.h)
 enum class StreamSource {
   kFile,        // the weight files through pinned rings (page cache, or O_DIRECT with direct_io)
   kHostPinned,  // a pinned host copy of the streamed blocks, DMA'd directly (host memory: their full size)
+  kMixed,       // kHostPinned for the streamed blocks in host_blocks, the files for the others
 };
 const char* stream_source_name(StreamSource s);
 
@@ -61,6 +64,9 @@ struct Residency {
   int reader_threads = 4;            // kFile: concurrent readers, each with its own pinned ring and copy stream
   std::size_t chunk_bytes = std::size_t{4} << 20;  // read/copy granularity
   int ring_slots = 4;                // kFile: pinned slots per reader ring
+  // kMixed: the streamed blocks that come from the pinned host copy (unset bits read the weight files). A block with
+  // merged runtime LoRAs must be set; the others can stay file-backed.
+  std::bitset<kNumBlocks> host_blocks;
 
   bool streamed() const { return resident_blocks < kNumBlocks; }
   bool operator==(const Residency&) const = default;
@@ -341,7 +347,7 @@ class BlockWeights {
   std::map<std::string, Tensor> row_scale_f32_;
   std::vector<int> streamed_;                  // streamed block indices, ascending (the sequence)
   std::vector<int> seq_of_;                    // block -> sequence index, -1 when resident
-  std::vector<weights::HostGroup> host_;       // kHostPinned: per sequence index
+  std::vector<weights::HostGroup> host_;       // per sequence index; empty for a file-sourced block
   std::unique_ptr<weights::ReaderCache> readers_;
   std::vector<std::unique_ptr<Reader>> rd_;
   std::vector<cudaEvent_t> compute_done_;      // per buffer

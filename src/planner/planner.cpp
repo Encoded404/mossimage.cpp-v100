@@ -343,7 +343,13 @@ class Planner {
     // Streamed DiT blocks are read from the weight files (page cache: file-backed, not private) into the readers'
     // rings, or held as a pinned host copy.
     if (c.dit.residency == DitResidency::kStreamed) {
-      host += c.dit.source == DitSource::kFile ? in_.caps.dit_ring_bytes : dit_streamed_bytes(c.dit);
+      if (c.dit.source == DitSource::kFile) {
+        host += in_.caps.dit_ring_bytes;
+      } else if (c.dit.source == DitSource::kMixed && in_.caps.dit_mixed_host_bytes) {
+        host += in_.caps.dit_mixed_host_bytes(c.dit.resident_blocks);
+      } else {
+        host += dit_streamed_bytes(c.dit);
+      }
     }
     c.host_without_cache = host;
 
@@ -421,8 +427,10 @@ class Planner {
         // Without the file source (runtime LoRA merges on the blocks): the pinned host copy only.
         std::vector<DitSource> sources;
         if (in_.caps.dit_file_source) sources.push_back(DitSource::kFile);
+        if (in_.caps.dit_mixed_source) sources.push_back(DitSource::kMixed);
         if (in_.caps.dit_host_pinned &&
-            (!in_.caps.dit_file_source || !r_.dit_weights_cached || in_.mode == Mode::kMaxSpeed)) {
+            ((!in_.caps.dit_file_source && !in_.caps.dit_mixed_source) || !r_.dit_weights_cached ||
+             in_.mode == Mode::kMaxSpeed)) {
           sources.push_back(DitSource::kHostPinned);
         }
         for (const DitSource src : sources) {
@@ -520,6 +528,7 @@ class Planner {
         std::snprintf(rate, sizeof(rate), "%.2f GB per step in ~%.2f s against ~%.2f s of compute: ~%.0f%% of the copy hidden",
                       static_cast<double>(d.stream_bytes) / 1e9, d.transfer_s, d.compute_s, 100.0 * d.hidden);
         const std::string from = d.source == DitSource::kHostPinned ? "a pinned host copy (" + gib(d.stream_bytes) + ")"
+                                 : d.source == DitSource::kMixed    ? std::string("a mix of the files and a pinned host copy")
                                  : r_.dit_weights_cached            ? std::string("the weight files (page cache)")
                                                                     : std::string("the weight files (cold: disk)");
         return "streamed " + precision_text() + ": " + std::to_string(d.resident_blocks) + " of " + std::to_string(s_.dit_blocks) +
@@ -830,6 +839,7 @@ const char* source_name(DitSource s) {
   switch (s) {
     case DitSource::kFile: return "file";
     case DitSource::kHostPinned: return "host_pinned";
+    case DitSource::kMixed: return "mixed";
   }
   return "?";
 }

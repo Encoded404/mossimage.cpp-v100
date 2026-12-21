@@ -674,9 +674,11 @@ struct Pipeline::Impl {
     });
   }
   // options.dit_file's DiT (opened before the bundle is indexed: Impl::bundle).
-  DitSource& dit_file_source(double& load_s) {
-    return cached_dit(file_key(options.dit_file), load_s,
-                      [&] { return open_dit_file(options.dit_file, options.tier, options.cache_dir, convert_hooks, options.plan_only); });
+  DitSource& dit_file_source(double& load_s) { return dit_file_source_at(options.dit_file, load_s); }
+  DitSource& dit_file_source_at(const std::filesystem::path& file, double& load_s) {
+    return cached_dit(file_key(file), load_s, [&] {
+      return open_dit_file(file, options.tier, options.cache_dir, convert_hooks, options.plan_only);
+    });
   }
   template <class Open>
   DitSource& cached_dit(const std::string& key, double& load_s, Open&& open) {
@@ -950,7 +952,14 @@ struct Pipeline::Impl {
     if (d.residency != planner::DitResidency::kStreamed) return r;
     r.resident_blocks = d.resident_blocks;
     r.buffers = d.buffers;
-    r.source = d.source == planner::DitSource::kHostPinned ? moss_dit::StreamSource::kHostPinned : moss_dit::StreamSource::kFile;
+    r.source = d.source == planner::DitSource::kHostPinned ? moss_dit::StreamSource::kHostPinned
+               : d.source == planner::DitSource::kMixed    ? moss_dit::StreamSource::kMixed
+                                                           : moss_dit::StreamSource::kFile;
+    if (r.source == moss_dit::StreamSource::kMixed && lora_stack) {
+      for (int b = 0; b < moss_dit::kLayers; ++b) {
+        if (moss_dit::MossDit::block_has_merges(*lora_stack, b)) r.host_blocks.set(static_cast<std::size_t>(b));
+      }
+    }
     r.direct_io = options.direct_io;
     return r;
   }

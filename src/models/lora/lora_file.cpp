@@ -564,7 +564,8 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
           t.side_branch = false;
         }
         // A merged block module of an edit adapter keeps no pristine copy (every block linear: the whole DiT's size).
-        t.keep_pristine = !(edit && !t.side_branch && tm->block >= 0);
+        // The caller can also drop every merged module's pristine copy for a low-RAM run (LoadOptions::keep_pristine).
+        t.keep_pristine = options.keep_pristine && !(edit && !t.side_branch && tm->block >= 0);
         if (!t.side_branch && tm->block >= 0 && base == BaseFormat::kInt8) ++int8_merges;
         file_adapters.push_back(std::move(t));
       }
