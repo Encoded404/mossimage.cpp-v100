@@ -283,12 +283,19 @@ TEST(DitLoadIo, StreamedBlocksChooseByPageCache) {
   using mi::pipeline::choose_dit_load_io;
   using mi::pipeline::DitIoInputs;
   DitIoInputs f;
-  f.cached_fraction = 0.4;
+  f.cached_fraction = 0.05;
   f.bytes = 5'446'000'000;
   auto d = choose_dit_load_io(f, true);
   EXPECT_TRUE(d.direct);
   EXPECT_FALSE(d.warm);
-  EXPECT_NE(d.note.find("streamed blocks: 60% of the DiT's files are not in the page cache"), std::string::npos) << d.note;
+  EXPECT_NE(d.note.find("streamed blocks: at most 10% of the DiT's files are in the page cache; direct read"),
+            std::string::npos) << d.note;
+  // A partially cached file stays buffered: direct would throw away the cached hits on every step.
+  f.cached_fraction = 0.4;
+  d = choose_dit_load_io(f, true);
+  EXPECT_FALSE(d.direct);
+  EXPECT_NE(d.note.find("streamed blocks: 40% of the DiT's files are in the page cache; buffered reads"), std::string::npos)
+      << d.note;
   // Warm: buffered unless both warm rates are measured and direct wins them.
   f.cached_fraction = 0.97;
   d = choose_dit_load_io(f, true);

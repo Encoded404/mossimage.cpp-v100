@@ -143,9 +143,14 @@ DitIoDecision choose_dit_load_io(const DitIoInputs& in, bool streamed) {
                                         "streamed blocks", 100.0 * in.cached_fraction);
       return {false, text, true};
     }
+    if (in.cached_fraction > kDitStreamDirectMaxCachedFraction) {
+      std::snprintf(text, sizeof(text), "streamed blocks: %.0f%% of the DiT's files are in the page cache; buffered "
+                                        "reads", 100.0 * in.cached_fraction);
+      return {false, text, false};
+    }
     if (in.cached_fraction >= 0) {
-      std::snprintf(text, sizeof(text), "streamed blocks: %.0f%% of the DiT's files are not in the page cache; direct "
-                                        "read", 100.0 * (1.0 - in.cached_fraction));
+      std::snprintf(text, sizeof(text), "streamed blocks: at most %.0f%% of the DiT's files are in the page cache; "
+                                        "direct read", 100.0 * kDitStreamDirectMaxCachedFraction);
       return {true, text, false};
     }
     if (in.buffered_gbps > 0 && in.direct_gbps > 0 && in.buffered_gbps > in.direct_gbps) {

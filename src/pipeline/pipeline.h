@@ -644,6 +644,10 @@ DitFileInfo inspect_dit_file(const weights::SafetensorsFile& header,
 // the same measured/default rule as a load. It does not explore a missing warm rate: streamed blocks are not loads and
 // do not feed the load-rate learner.
 inline constexpr double kDitCachedFraction = 0.9;
+// Streamed file blocks reread the same files every step: auto direct I/O is chosen only while at most this fraction is
+// in the page cache, because bypassing a partial cache throws away hits on every step. Loads can explore the two modes
+// and be measured; streaming does not.
+inline constexpr double kDitStreamDirectMaxCachedFraction = 0.1;
 inline constexpr std::uint64_t kDitLoadMeasureBytes = std::uint64_t{1} << 30;  // smaller loads are not measured
 struct DitIoInputs {
   bool forced_direct = false, forced_buffered = false;
