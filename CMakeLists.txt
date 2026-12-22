@@ -213,6 +213,8 @@ if(MOSSINFER_TESTS)
     list(FILTER MOSSINFER_TEST_SOURCES EXCLUDE REGEX ".*/tests/unit/test_(c_api|c_api_check|c_api_inspect|component_api|component_gpu|progress_model)\\.cpp$")
   endif()
   add_executable(mossinfer_tests ${MOSSINFER_TEST_SOURCES})
+  # The test executable compiles CUDA sources; clang's default PIE link needs their relocations to be PIC.
+  set_target_properties(mossinfer_tests PROPERTIES POSITION_INDEPENDENT_CODE ON)
   if(MOSSINFER_SM70)
     target_compile_definitions(mossinfer_tests PRIVATE MOSSINFER_HAVE_SM70=1)
   endif()
