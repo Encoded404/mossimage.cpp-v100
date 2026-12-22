@@ -125,7 +125,7 @@ if((MOSSINFER_SM75 OR MOSSINFER_SM70) AND _mi_sm75_present)
   # architectures, so a Turing device cannot run them; this tool builds its own host reference.
   if(MOSSINFER_SM75 AND EXISTS ${CMAKE_SOURCE_DIR}/tools/sm75_check.cu)
     add_executable(sm75_check ${CMAKE_SOURCE_DIR}/tools/sm75_check.cu)
-    set_target_properties(sm75_check PROPERTIES CUDA_ARCHITECTURES 75)
+    set_target_properties(sm75_check PROPERTIES CUDA_ARCHITECTURES 75 POSITION_INDEPENDENT_CODE ON)
     target_include_directories(sm75_check PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
     target_link_libraries(sm75_check PRIVATE mossinfer_core)
     target_compile_options(sm75_check PRIVATE --expt-relaxed-constexpr -lineinfo ${MOSSINFER_CUDA_HOST_WARN})
