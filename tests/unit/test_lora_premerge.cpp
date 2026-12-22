@@ -2,7 +2,6 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -205,12 +204,9 @@ TEST(LoraPremerge, MergesSmallBlockFile) {
   pristine.k = k;
   pristine.nb = nb;
   pristine.q.resize(static_cast<std::size_t>(pristine.q_bytes()));
-  for (std::size_t i = 0; i < pristine.q.size(); ++i) pristine.q[i] = static_cast<std::int8_t>(q[i]);
+  weights::FileReader(base).read_at(wt->offset, pristine.q.data(), pristine.q.size());
   pristine.scale.resize(static_cast<std::size_t>(pristine.scale_count()));
-  for (std::size_t i = 0; i < pristine.scale.size(); ++i) {
-    const __half f = __float2half_rn(scale[i]);
-    std::memcpy(&pristine.scale[i], &f, sizeof(std::uint16_t));
-  }
+  weights::FileReader(base).read_at(sc->offset, pristine.scale.data(), pristine.scale.size() * sizeof(std::uint16_t));
   quant::BlockTensor want = pristine;
   mi::lora::merge_total_block(stack, module, pristine, want, true);
   const weights::SafetensorsFile merged(out);
