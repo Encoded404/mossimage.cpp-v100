@@ -119,7 +119,7 @@ MOSSINFER_API const char* mi_last_error_message(void);
 /* mi_engine_params.dit_file / text_encoder_file / vae_file: single component files, ComfyUI / community INT8 ConvRot
  * and W4A8 files included. */
 #define MI_CAP_MODEL_FILES 0x4u
-#define MI_CAP_LORA 0x8u           /* mi_gen_params.loras, mi_engine_params.lora_strict, mi_result_lora() */
+#define MI_CAP_LORA 0x8u           /* mi_gen_params.loras, mi_engine_params.lora_strict / lora_pristine / lora_premerge, mi_result_lora() */
 #define MI_CAP_TIERS 0x10u         /* mi_engine_params.tier / attention, mi_result_tier() */
 #define MI_CAP_SAMPLERS 0x20u      /* the samplers after MI_SAMPLER_AB2, the schedulers and the noise options */
 #define MI_CAP_IMAGE_INPUT 0x40u   /* img2img and inpainting: mi_gen_params.init_image / mask, mi_result_image() */
@@ -314,6 +314,26 @@ typedef enum mi_te_host_pin {
   MI_TE_HOST_PIN_MAX_ENUM = 0x7fffffff
 } mi_te_host_pin;
 
+/* Whether merged runtime LoRA modules keep pristine base weights (mi_engine_params.lora_pristine). AUTOMATIC keeps
+ * them when the selected mode's host target allows and drops them under host pressure; KEEP/DROP force the choice. A
+ * dropped pristine copy means a strength or placement change reloads the DiT. */
+typedef enum mi_lora_pristine {
+  MI_LORA_PRISTINE_AUTO = 0, /* default: keep within the host target, drop under pressure */
+  MI_LORA_PRISTINE_KEEP = 1, /* always keep the merged base weights */
+  MI_LORA_PRISTINE_DROP = 2, /* never keep them */
+  MI_LORA_PRISTINE_MAX_ENUM = 0x7fffffff
+} mi_lora_pristine;
+
+/* Premerged single-file DiT cache policy (mi_engine_params.lora_premerge). AUTOMATIC uses an existing cache under host
+ * pressure and builds one when the runtime-merge path still does not fit; FORCE builds/uses it before planning; OFF
+ * disables the automatic path. */
+typedef enum mi_lora_premerge {
+  MI_LORA_PREMERGE_AUTO = 0,  /* default: use/build only when the host budget needs it */
+  MI_LORA_PREMERGE_FORCE = 1, /* merge into the cache before planning */
+  MI_LORA_PREMERGE_OFF = 2,   /* never use the automatic premerge cache */
+  MI_LORA_PREMERGE_MAX_ENUM = 0x7fffffff
+} mi_lora_premerge;
+
 typedef struct mi_engine_params {
   size_t struct_size;
   const char* model_path;          /* required: bundle directory */
@@ -356,10 +376,13 @@ typedef struct mi_engine_params {
   size_t certificate_dirs_count;
   mi_direct_io dit_direct_io;      /* default MI_DIRECT_IO_AUTO; see mi_direct_io for its interplay with direct_io */
   mi_te_host_pin te_host_pin;      /* default MI_TE_HOST_PIN_AUTO */
+  /* Fields after the 160-byte layout (this revision). */
+  mi_lora_pristine lora_pristine;  /* default MI_LORA_PRISTINE_AUTO */
+  mi_lora_premerge lora_premerge;  /* default MI_LORA_PREMERGE_AUTO */
 } mi_engine_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_engine_params) of the
- * caller's header: 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
+ * caller's header: 168, 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
 MOSSINFER_API mi_status mi_engine_params_init(mi_engine_params* params, size_t struct_size);
 
 /* Creates an engine on `params->device_index`. Checks the parameters, the model path and that the component files exist

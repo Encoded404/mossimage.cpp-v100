@@ -688,6 +688,18 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
   o.tier = to_tier(p.tier);
   o.attention = to_attention(p.attention);
   o.lora_strict = p.lora_strict != 0;
+  switch (p.lora_pristine) {
+    case MI_LORA_PRISTINE_AUTO: o.lora_pristine = pipeline::LoraPristine::kAuto; break;
+    case MI_LORA_PRISTINE_KEEP: o.lora_pristine = pipeline::LoraPristine::kKeep; break;
+    case MI_LORA_PRISTINE_DROP: o.lora_pristine = pipeline::LoraPristine::kDrop; break;
+    default: unknown("lora_pristine", static_cast<int>(p.lora_pristine));
+  }
+  switch (p.lora_premerge) {
+    case MI_LORA_PREMERGE_AUTO: o.lora_premerge = false; o.lora_premerge_auto = true; break;
+    case MI_LORA_PREMERGE_FORCE: o.lora_premerge = true; o.lora_premerge_auto = true; break;
+    case MI_LORA_PREMERGE_OFF: o.lora_premerge = false; o.lora_premerge_auto = false; break;
+    default: unknown("lora_premerge", static_cast<int>(p.lora_premerge));
+  }
   // certificate_dirs / certificate_dirs_count: reserved since 2.0, ignored.
   switch (p.dit_direct_io) {
     case MI_DIRECT_IO_AUTO: o.dit_load_direct_io = std::nullopt; break;  // adaptive

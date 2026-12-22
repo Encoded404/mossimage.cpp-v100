@@ -78,7 +78,7 @@ int main(void) {
   FIELD(mi_probe_info, cublaslt_path, 600);
   FIELD(mi_probe_info, cublaslt_error, 1112);
 
-  SIZE(mi_engine_params, 160);
+  SIZE(mi_engine_params, 168);
   FIELD(mi_engine_params, struct_size, 0);
   FIELD(mi_engine_params, model_path, 8);
   FIELD(mi_engine_params, model_format, 16);
@@ -106,6 +106,8 @@ int main(void) {
   FIELD(mi_engine_params, certificate_dirs_count, 144);
   FIELD(mi_engine_params, dit_direct_io, 152);
   FIELD(mi_engine_params, te_host_pin, 156);
+  FIELD(mi_engine_params, lora_pristine, 160);
+  FIELD(mi_engine_params, lora_premerge, 164);
 
   SIZE(mi_progress, 56);
   FIELD(mi_progress, struct_size, 0);

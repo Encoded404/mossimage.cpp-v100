@@ -72,6 +72,11 @@ The premerge cache is also the practical form of the usual fix for a fixed LoRA 
 (either with this cache or with `moss-infer quantize ... --lora` from a bf16 source), then run without `--lora`.
 Changing strengths needs a different cache entry or a fresh bake.
 
+Callers that cannot set the C ABI fields or CLI flags can use environment defaults: `MI_LORA_PRISTINE=auto|keep|drop`
+and `MI_LORA_PREMERGE=auto|force|off`. They apply only while the corresponding option is still the automatic default;
+an explicit `--lora-pristine keep|drop`, `--lora-premerge`, `--no-lora-premerge`, or C ABI `KEEP`/`DROP`/`FORCE`/`OFF`
+wins.
+
 ### Block base (`int8_block`)
 
 A block-quantized INT8 base (`docs/block-format.md`) is merged by the same schemes; its policies live in

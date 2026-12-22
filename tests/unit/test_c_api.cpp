@@ -219,6 +219,11 @@ TEST(CApi, DefaultsMirrorThePipeline) {
   EXPECT_EQ(e.attention, MI_ATTENTION_DEFAULT);
   EXPECT_FALSE(o.attention.has_value());
   EXPECT_EQ(e.lora_strict, o.lora_strict ? 1 : 0);
+  EXPECT_EQ(e.lora_pristine, MI_LORA_PRISTINE_AUTO);
+  EXPECT_EQ(o.lora_pristine, mi::pipeline::LoraPristine::kAuto);
+  EXPECT_EQ(e.lora_premerge, MI_LORA_PREMERGE_AUTO);
+  EXPECT_FALSE(o.lora_premerge);
+  EXPECT_TRUE(o.lora_premerge_auto);
   EXPECT_EQ(e._reserved2, 0);
   EXPECT_EQ(e.time_embedding_file, nullptr);
   EXPECT_TRUE(o.time_embedding_file.empty());
@@ -360,6 +365,17 @@ TEST(CApi, EnumsMapToThePipeline) {
   e = engine_defaults();
   e.lora_strict = 1;
   EXPECT_TRUE(mi::api::to_options(e).lora_strict);
+  e = engine_defaults();
+  e.lora_pristine = MI_LORA_PRISTINE_KEEP;
+  EXPECT_EQ(mi::api::to_options(e).lora_pristine, mi::pipeline::LoraPristine::kKeep);
+  e.lora_pristine = MI_LORA_PRISTINE_DROP;
+  EXPECT_EQ(mi::api::to_options(e).lora_pristine, mi::pipeline::LoraPristine::kDrop);
+  e = engine_defaults();
+  e.lora_premerge = MI_LORA_PREMERGE_FORCE;
+  EXPECT_TRUE(mi::api::to_options(e).lora_premerge);
+  e.lora_premerge = MI_LORA_PREMERGE_OFF;
+  EXPECT_FALSE(mi::api::to_options(e).lora_premerge);
+  EXPECT_FALSE(mi::api::to_options(e).lora_premerge_auto);
 }
 
 // The 0.1 sizes (mi_engine_params 80, mi_gen_params 168) are accepted: init fills only that prefix, and the library
@@ -418,8 +434,19 @@ TEST(CApi, OldStructSizes) {
   EXPECT_NE(last_error().find("_reserved2"), std::string::npos) << last_error();
   for (const std::size_t bad : {kEngine01 - 8, kEngine01 + 8, sizeof e + 8}) {
     EXPECT_EQ(mi_engine_params_init(&e, bad), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("80, 120, 136 or 160"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
   }
+  // The 160-byte 2.0 layout has no LoRA policy fields: init writes only its prefix and create reads only that prefix
+  // (the garbage tail's unknown enum values are not seen; the new fields take their automatic defaults).
+  std::memset(&e, 0x5a, sizeof e);
+  ASSERT_EQ(mi_engine_params_init(&e, 160), MI_OK) << last_error();
+  bytes = reinterpret_cast<const unsigned char*>(&e);
+  for (std::size_t i = 160; i < sizeof e; ++i) ASSERT_EQ(bytes[i], 0x5a) << "byte " << i << " written";
+  e.model_path = missing.c_str();
+  engine = nullptr;
+  EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_NE(last_error().find("not found"), std::string::npos) << last_error();
+  EXPECT_EQ(engine, nullptr);
 }
 
 // Runtime LoRAs and the dataspace file are checked without a GPU, their files included.
@@ -1028,6 +1055,10 @@ TEST(CApi, InvalidEngineParams) {
       {"unknown format", with([](mi_engine_params& p) { p.model_format = static_cast<mi_model_format>(9); }),
        MI_ERR_INVALID_ARGUMENT, "model_format"},
       {"unknown mode", with([](mi_engine_params& p) { p.mode = static_cast<mi_mode>(5); }), MI_ERR_INVALID_ARGUMENT, "mode"},
+      {"unknown lora pristine", with([](mi_engine_params& p) { p.lora_pristine = static_cast<mi_lora_pristine>(5); }),
+       MI_ERR_INVALID_ARGUMENT, "lora_pristine"},
+      {"unknown lora premerge", with([](mi_engine_params& p) { p.lora_premerge = static_cast<mi_lora_premerge>(5); }),
+       MI_ERR_INVALID_ARGUMENT, "lora_premerge"},
       {"unknown block path", with([](mi_engine_params& p) { p.block_path = static_cast<mi_block_path>(4); }),
        MI_ERR_INVALID_ARGUMENT, "block_path: unknown value 4"},
       {"block path max enum", with([](mi_engine_params& p) { p.block_path = MI_BLOCK_PATH_MAX_ENUM; }),
@@ -2331,7 +2362,7 @@ TEST(CApi, EngineParams110Fields) {
   EXPECT_EQ(engine, nullptr);
   old.struct_size = kEngine100 + 8;
   EXPECT_EQ(mi_engine_create(&old, &engine), MI_ERR_ABI_MISMATCH);
-  EXPECT_NE(last_error().find("80, 120, 136 or 160"), std::string::npos) << last_error();
+  EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
 }
 
 // mi_timings, mi_memory_stats and mi_accel_info grew in 1.1: the current sizes get every field, the earlier sizes (128,

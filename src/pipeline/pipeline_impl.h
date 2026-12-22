@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -532,7 +534,35 @@ struct Pipeline::Impl {
   // Per generate() call.
   MemoryStats* mem = nullptr;
 
+  // Environment fallbacks for callers that cannot set the newer C ABI fields: only when the corresponding option is
+  // still its automatic default. Explicit KEEP/DROP/FORCE/OFF settings always win.
+  static void apply_lora_policy_env(PipelineOptions& o) {
+    if (o.lora_pristine == LoraPristine::kAuto) {
+      const char* v = std::getenv("MI_LORA_PRISTINE");
+      if (v != nullptr && *v != '\0') {
+        if (std::string_view(v) == "auto") o.lora_pristine = LoraPristine::kAuto;
+        else if (std::string_view(v) == "keep") o.lora_pristine = LoraPristine::kKeep;
+        else if (std::string_view(v) == "drop") o.lora_pristine = LoraPristine::kDrop;
+        else throw std::invalid_argument("MI_LORA_PRISTINE: expected auto, keep or drop");
+      }
+    }
+    if (!o.lora_premerge && o.lora_premerge_auto) {
+      const char* v = std::getenv("MI_LORA_PREMERGE");
+      if (v != nullptr && *v != '\0') {
+        if (std::string_view(v) == "auto") {
+        } else if (std::string_view(v) == "force") {
+          o.lora_premerge = true;
+        } else if (std::string_view(v) == "off") {
+          o.lora_premerge_auto = false;
+        } else {
+          throw std::invalid_argument("MI_LORA_PREMERGE: expected auto, force or off");
+        }
+      }
+    }
+  }
+
   explicit Impl(PipelineOptions o) : options(std::move(o)) {
+    apply_lora_policy_env(options);
     check_option_paths(options);  // before the cache folder or a time embedding is touched
     free_at_start = runtime::DeviceArena::free_device_bytes();
     if (options.embedding_cache) {
