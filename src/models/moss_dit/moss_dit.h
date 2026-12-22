@@ -423,6 +423,8 @@ class MossDit {
   const StreamStats& last_stream_stats() { return blocks_->last_stats(); }
   const StreamStats& total_stream_stats() { return blocks_->total_stats(); }
   void reset_stream_stats() { blocks_->reset_total(); }
+  // Change only the streamed file blocks' direct-I/O mode, without reloading the resident blocks (see BlockWeights).
+  void set_stream_direct_io(bool direct) { blocks_->set_direct_io(direct); }
   // Fault injection on the streaming copy path (tests).
   void set_copy_hook(CopyHook hook) { blocks_->set_copy_hook(std::move(hook)); }
 

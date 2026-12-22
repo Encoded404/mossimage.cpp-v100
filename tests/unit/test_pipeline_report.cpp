@@ -133,6 +133,8 @@ TEST(PipelineReport, FieldsAreValidJsonWithEveryKey) {
   EXPECT_EQ(ds.at("resident_blocks").as_int(), 20);
   EXPECT_EQ(ds.at("buffers").as_int(), 3);
   EXPECT_EQ(ds.at("source").as_string(), "host_pinned");
+  EXPECT_TRUE(ds.find("io") != nullptr);
+  EXPECT_TRUE(ds.at("io").is_null());  // host_pinned streamed blocks do not read the files
   EXPECT_EQ(ds.at("bytes").as_int(), 12345678901);
   EXPECT_EQ(ds.at("stalls").as_int(), 4);
   EXPECT_EQ(ds.at("hidden").as_double(), 0.75);  // 1 - 0.125 / 0.5

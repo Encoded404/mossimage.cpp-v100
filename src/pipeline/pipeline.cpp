@@ -114,7 +114,7 @@ bool merge_memo_unaffordable(const planner::ExecutionPlan& plan, std::size_t hos
   return plan.host_private_bytes > plan.host_held_target_bytes || (host_budget != 0 && plan.host_private_bytes > host_budget);
 }
 
-DitIoDecision choose_dit_load_io(const DitIoInputs& in) {
+DitIoDecision choose_dit_load_io(const DitIoInputs& in, bool streamed) {
   const bool warm = in.cached_fraction >= kDitCachedFraction;
   if (in.forced_buffered) return {false, "buffered reads requested", warm};
   if (in.forced_direct) {
@@ -122,6 +122,39 @@ DitIoDecision choose_dit_load_io(const DitIoInputs& in) {
   }
   if (!in.support.supported) return {false, in.support.reason, warm};
   char text[240];
+  if (streamed) {
+    // Streamed blocks reread the same files every step. A warm file should be served by the page cache; a cold or
+    // partially cached one uses direct I/O; an unknown residency uses the measured load rates when both are known,
+    // else the cold-cache default. There is no "explore the other warm mode once": that is for loads the learner feeds.
+    if (in.direct_refused) {
+      return {false, "streamed blocks: an O_DIRECT open of these files was refused; buffered reads", warm};
+    }
+    const bool both_warm = in.direct_gbps > 0 && in.buffered_warm_gbps > 0;
+    if (warm) {
+      if (both_warm) {
+        const bool direct = planner::warm_dit_load_direct(in.direct_gbps, in.buffered_warm_gbps, in.warm_direct_before);
+        std::snprintf(text, sizeof(text),
+                      "%.0f%% of the DiT's files are in the page cache; streamed warm: %s measured %.1f GB/s vs %s %.1f GB/s",
+                      100.0 * in.cached_fraction, direct ? "direct" : "buffered", direct ? in.direct_gbps : in.buffered_warm_gbps,
+                      direct ? "buffered" : "direct", direct ? in.buffered_warm_gbps : in.direct_gbps);
+        return {direct, text, true};
+      }
+      std::snprintf(text, sizeof(text), "%.0f%% of the DiT's files are in the page cache; buffered reads serve the "
+                                        "streamed blocks", 100.0 * in.cached_fraction);
+      return {false, text, true};
+    }
+    if (in.cached_fraction >= 0) {
+      std::snprintf(text, sizeof(text), "streamed blocks: %.0f%% of the DiT's files are not in the page cache; direct "
+                                        "read", 100.0 * (1.0 - in.cached_fraction));
+      return {true, text, false};
+    }
+    if (in.buffered_gbps > 0 && in.direct_gbps > 0 && in.buffered_gbps > in.direct_gbps) {
+      std::snprintf(text, sizeof(text), "streamed blocks: page-cache residency unknown; buffered loads measured faster "
+                                        "(%.1f GB/s against %.1f GB/s direct)", in.buffered_gbps, in.direct_gbps);
+      return {false, text, false};
+    }
+    return {true, "streamed blocks: page-cache residency unknown; direct, the cold-cache choice", false};
+  }
   // Both warm rates measured: the faster mode, unless the hysteresis keeps the one in use (said so).
   const bool both = in.direct_gbps > 0 && in.buffered_warm_gbps > 0;
   const bool warm_direct = both && planner::warm_dit_load_direct(in.direct_gbps, in.buffered_warm_gbps, in.warm_direct_before);
@@ -2226,7 +2259,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   // The plan's arena.
   m.setup_arena(plan, kept, need_dit, drop_resident, r);
 
-  const moss_dit::Residency residency = m.dit_residency(plan.dit);
+  const moss_dit::Residency residency = m.dit_residency(*srcp, plan.dit);
   // Loads the DiT when it is not resident (first use, or parked / dropped since) and sets this request's options.
   const auto prepare_dit = [&]() {
     return m.prepare_dit(*srcp, residency, denoise_need, dit_call, merge_key, control.cancel, control.dit_linear_inputs, r);
@@ -2525,6 +2558,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
       ds.resident_blocks = residency.resident_blocks;
       ds.buffers = residency.buffers;
       ds.source = moss_dit::stream_source_name(residency.source);
+      ds.io = residency.source == moss_dit::StreamSource::kHostPinned ? "" : (residency.direct_io ? "direct" : "buffered");
       m.dit->reset_stream_stats();
     }
     moss_dit::StreamStats seen;

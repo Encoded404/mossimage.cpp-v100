@@ -259,6 +259,9 @@ class BlockWeights {
   BlockWeights& operator=(const BlockWeights&) = delete;
 
   const Residency& residency() const { return residency_; }
+  // Change only the file reads' I/O mode of a streamed provider in place (the resident blocks stay uploaded; the next
+  // forward's readers open in the new mode). Used when a generation's planned residency differs only by direct_io.
+  void set_direct_io(bool direct);
   // buffer_bytes() of this provider: the stack bytes a forward's streaming pass adds.
   std::size_t buffer_bytes() const { return buffer_bytes(index_, residency_); }
   bool resident(int block) const { return mask_.test(static_cast<std::size_t>(block)); }

@@ -62,6 +62,10 @@ class ReaderCache {
   explicit ReaderCache(const ModelIndex& index, bool direct = true, const HostFiles* host = nullptr)
       : index_(index), direct_(direct), host_(host) {}
   const FileReader& get(std::uint32_t file_id);
+  // Switch subsequent opens between direct and buffered reads: drops the cached readers so the next get() opens the
+  // files in the new mode. For a model kept loaded across calls whose residency only changed its I/O mode; no reader
+  // may be in use while this is called.
+  void set_direct(bool direct);
   const ModelIndex& index() const { return index_; }
   // Whether every reader opened so far reads with direct I/O (FileReader::direct(); false when none was opened).
   bool all_direct();

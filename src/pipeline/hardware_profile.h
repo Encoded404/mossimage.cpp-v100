@@ -84,6 +84,8 @@ class ProfileLearner {
   // dit_load_gbps(false), warm and cold mixed (the choice where residency is unknown). True when stored() changed.
   bool observe_dit_load_rate(bool direct, double gbps, bool warm);
   double dit_load_gbps(bool direct) const;
+  // One page-cache residency observation for the DiT's weight files (known cached fraction; a vote).
+  void observe_dit_cached(bool cached) { dit_cached_.vote(cached); }
   // One file-streamed text-encoder pass (planner::weights_cached_from_stream): a vote.
   void observe_te_stream(bool cached);
   // After every generation: counts generations without evidence for the re-check.

@@ -977,7 +977,7 @@ struct Pipeline::Impl {
     }
   }
 
-  moss_dit::Residency dit_residency(const planner::DitPlan& d) const {
+  moss_dit::Residency dit_residency(const DitSource& src, const planner::DitPlan& d) {
     moss_dit::Residency r;
     if (d.residency != planner::DitResidency::kStreamed) return r;
     r.resident_blocks = d.resident_blocks;
@@ -990,7 +990,10 @@ struct Pipeline::Impl {
         if (moss_dit::MossDit::block_has_merges(*lora_stack, b)) r.host_blocks.set(static_cast<std::size_t>(b));
       }
     }
-    r.direct_io = options.direct_io;
+    // Streamed blocks choose their I/O mode like a DiT load (dit_direct_io): a cold/partially cached file on a small
+    // host is read direct, a warm one buffered. The host-pinned source reads the files once to build its copy and
+    // uses the load decision rather than the per-step stream decision.
+    r.direct_io = dit_direct_io(src, false, r.source != moss_dit::StreamSource::kHostPinned).direct;
     return r;
   }
 
@@ -1099,7 +1102,7 @@ struct Pipeline::Impl {
     }
     // The median step's rate: the first step may read blocks the page cache did not hold yet.
     const DitStreamStats& st = r.dit_stream;
-    if (st.streamed && st.source == "file" && st.steps.size() >= 2 && !options.direct_io) {
+    if (st.streamed && st.source == "file" && st.io != "direct" && st.steps.size() >= 2 && !options.direct_io) {
       std::vector<double> rates;
       for (std::size_t i = 1; i < st.steps.size(); ++i) rates.push_back(st.steps[i].gbps);
       std::sort(rates.begin(), rates.end());
@@ -1154,7 +1157,7 @@ struct Pipeline::Impl {
   // How a load of `src` from its files reads them (choose_dit_load_io on what this machine says now: the files'
   // direct-I/O support, checked once per source; their page-cache residency, per load; the learner's load rates and its
   // warm choice).
-  DitIoDecision dit_direct_io(const DitSource& src, bool parked) const {
+  DitIoDecision dit_direct_io(const DitSource& src, bool parked, bool streamed = false) {
     DitIoInputs in;
     in.forced_direct = options.direct_io || options.dit_load_direct_io == true;
     in.forced_buffered = !options.direct_io && options.dit_load_direct_io == false;
@@ -1193,7 +1196,12 @@ struct Pipeline::Impl {
         in.warm_direct_before = learner->current().warm_direct;
       }
     }
-    return choose_dit_load_io(in);
+    const DitIoDecision d = choose_dit_load_io(in, streamed);
+    // A direct read does not feed the buffered stream/load rate learners, but its known page-cache fraction still
+    // tells the residency verdict whether the files are cached (otherwise a cold host that always reads direct would
+    // leave the verdict at its initial "cached" forever).
+    if (learner && d.direct && in.cached_fraction >= 0) learner->observe_dit_cached(in.cached_fraction >= kDitCachedFraction);
+    return d;
   }
 
   // The plan counts the DiT and every resident model, so a resident DiT is never expected to be dropped here; when
@@ -1204,7 +1212,16 @@ struct Pipeline::Impl {
   void ensure_dit(DitSource& src, const moss_dit::Residency& residency, std::size_t stack_need, const std::atomic<bool>* cancel,
                   Timings& tm, DitLoadReport& load, const lora::LoraStack* merges, const std::string& merge_key) {
     stack_need += moss_dit::MossDit::stream_workspace_bytes(*src.index, residency);
-    const bool same = dit && dit_src == &src && dit->residency() == residency && dit_merge_key == merge_key;
+    // A per-generation I/O-mode change is not a different residency: keep the resident blocks and switch the streamed
+    // readers in place (clearing the readers is safe here, before any forward runs). Compare everything except
+    // direct_io for that decision.
+    bool same = false;
+    if (dit && dit_src == &src && dit_merge_key == merge_key) {
+      moss_dit::Residency loaded = dit->residency();
+      loaded.direct_io = residency.direct_io;
+      same = loaded == residency;
+      if (same) dit->set_stream_direct_io(residency.direct_io);
+    }
     if (same && arena->available() >= stack_need) return;
     const std::size_t persistent = moss_dit::MossDit::persistent_bytes(*src.index, residency);
     if (dit || arena->available() < persistent + stack_need) reset_arena(arena->capacity(), dit && !same);

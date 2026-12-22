@@ -103,6 +103,13 @@ const FileReader& ReaderCache::get(std::uint32_t file_id) {
   return *it->second;
 }
 
+void ReaderCache::set_direct(bool direct) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (direct_ == direct) return;
+  direct_ = direct;
+  readers_.clear();
+}
+
 bool ReaderCache::all_direct() {
   std::lock_guard<std::mutex> lock(mu_);
   if (readers_.empty()) return false;

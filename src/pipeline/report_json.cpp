@@ -269,7 +269,8 @@ ReportParts report_parts(const Request& q, const Result& r, std::string_view lat
   // P4 step 28: DiT block streaming, per step and over the run (hidden = fraction of the copy time behind compute).
   const auto& ds = r.dit_stream;
   o << " \"dit_stream\": {\"streamed\": " << tf(ds.streamed) << ", \"resident_blocks\": " << ds.resident_blocks
-    << ", \"buffers\": " << ds.buffers << ", \"source\": " << json_escape(ds.source) << ", \"bytes\": " << ds.bytes
+    << ", \"buffers\": " << ds.buffers << ", \"source\": " << json_escape(ds.source)
+    << ", \"io\": " << (ds.io.empty() ? std::string("null") : json_escape(ds.io)) << ", \"bytes\": " << ds.bytes
     << ", \"copy_s\": " << num(ds.copy_s) << ", \"stall_s\": " << num(ds.stall_s) << ", \"stalls\": " << ds.stalls
     << ", \"h2d_gbps\": " << num(ds.gbps()) << ", \"hidden\": " << num(ds.hidden()) << ", \"steps\": [";
   for (std::size_t i = 0; i < ds.steps.size(); ++i) {

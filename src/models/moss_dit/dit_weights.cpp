@@ -570,6 +570,12 @@ struct BlockWeights::Sync {
   }
 };
 
+void BlockWeights::set_direct_io(bool direct) {
+  if (residency_.direct_io == direct) return;
+  residency_.direct_io = direct;
+  if (readers_) readers_->set_direct(direct);
+}
+
 std::size_t BlockWeights::block_device_bytes(const weights::ModelIndex& index) {
   std::size_t bytes = 0;
   for (int i = 0; i < kNumBlocks; ++i) bytes = std::max(bytes, weights::group_device_bytes(block_group(index, i)));

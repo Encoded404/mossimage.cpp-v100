@@ -277,8 +277,9 @@ struct PipelineOptions {
   // buffered loads are measured faster than direct ones); then buffered. With the files in the page cache the learned
   // load rates decide once both modes were measured from it (each is tried once when only the other is known), and a
   // parking reload reads direct when they chose direct (choose_dit_load_io). false = buffered; true = direct I/O (a
-  // refused open still reads buffered). direct_io implies true. Streamed DiT blocks keep reading buffered every step (the page
-  // cache serves them) unless direct_io. Result::dit_load reports what a load used and why.
+  // refused open still reads buffered). direct_io implies true. Streamed DiT blocks from the files follow the same
+  // decision per generation (warm files buffered; cold or partially cached files direct); Result::dit_load reports what
+  // a load used and why, and Result::dit_stream.io reports the streamed blocks' mode.
   std::optional<bool> dit_load_direct_io;
   bool embedding_cache = true;
   std::filesystem::path cache_dir;  // embedding-cache disk spill; empty = memory only
@@ -396,6 +397,7 @@ struct DitStreamStats {
   int resident_blocks = 0;
   int buffers = 0;
   std::string source;      // "file" (page cache or disk) or "host_pinned"
+  std::string io;          // file/mixed streamed blocks: "direct" or "buffered"; empty for the other sources
   std::uint64_t bytes = 0;  // copied to the device over every step
   double copy_s = 0;        // copy streams busy
   double stall_s = 0;       // compute stream waiting for streamed weights
@@ -637,6 +639,10 @@ DitFileInfo inspect_dit_file(const weights::SafetensorsFile& header,
 //   - a parking reload: buffered, so the page cache keeps the files for the next one, unless both warm rates are known
 //     and direct is the warm choice;
 //   - less resident: direct; residency unknown (Windows): buffered only once the mixed buffered rate beats direct.
+// `streamed` asks for the streamed-block choice: a warm file is served buffered (unless both warm rates are known and
+// direct is the measured warm choice), a cold/partially cached file is read direct, and an unknown residency follows
+// the same measured/default rule as a load. It does not explore a missing warm rate: streamed blocks are not loads and
+// do not feed the load-rate learner.
 inline constexpr double kDitCachedFraction = 0.9;
 inline constexpr std::uint64_t kDitLoadMeasureBytes = std::uint64_t{1} << 30;  // smaller loads are not measured
 struct DitIoInputs {
@@ -654,7 +660,7 @@ struct DitIoDecision {
   std::string note;   // why buffered, or what decided (empty for a plain direct load)
   bool warm = false;  // at least kDitCachedFraction resident: a buffered load's rate is a warm one
 };
-DitIoDecision choose_dit_load_io(const DitIoInputs& in);
+DitIoDecision choose_dit_load_io(const DitIoInputs& in, bool streamed = false);
 
 // Whether a loaded DiT's merge memo (MossDit::memo_bytes, a control adapter's switch-back bits) is dropped before this
 // plan runs: the plan's host-private estimate (which holds the memo) is over the target its configuration is held to

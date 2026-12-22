@@ -276,6 +276,64 @@ TEST(DitLoadIo, WarmChoiceIsMeasured) {
   EXPECT_EQ(choose_dit_load_io(f).note, "x.safetensors is on a RAM file system");
 }
 
+// Streamed blocks reread the files every step: a cold/partially cached file uses direct I/O; a warm one is buffered
+// unless both warm rates were measured and direct is the warm choice; an unknown residency uses the measured mixed
+// rates or the cold default. The decision never explores a missing warm rate (streaming is not a load-rate sample).
+TEST(DitLoadIo, StreamedBlocksChooseByPageCache) {
+  using mi::pipeline::choose_dit_load_io;
+  using mi::pipeline::DitIoInputs;
+  DitIoInputs f;
+  f.cached_fraction = 0.4;
+  f.bytes = 5'446'000'000;
+  auto d = choose_dit_load_io(f, true);
+  EXPECT_TRUE(d.direct);
+  EXPECT_FALSE(d.warm);
+  EXPECT_NE(d.note.find("streamed blocks: 60% of the DiT's files are not in the page cache"), std::string::npos) << d.note;
+  // Warm: buffered unless both warm rates are measured and direct wins them.
+  f.cached_fraction = 0.97;
+  d = choose_dit_load_io(f, true);
+  EXPECT_FALSE(d.direct);
+  EXPECT_TRUE(d.warm);
+  EXPECT_NE(d.note.find("buffered reads serve the streamed blocks"), std::string::npos) << d.note;
+  f.direct_gbps = 9.2;  // one known: no exploration for streamed blocks
+  d = choose_dit_load_io(f, true);
+  EXPECT_FALSE(d.direct);
+  EXPECT_EQ(d.note.find("this once"), std::string::npos) << d.note;
+  f.buffered_warm_gbps = 4.3;
+  d = choose_dit_load_io(f, true);
+  EXPECT_TRUE(d.direct);
+  EXPECT_NE(d.note.find("streamed warm: direct measured 9.2 GB/s vs buffered 4.3 GB/s"), std::string::npos) << d.note;
+  f.direct_gbps = 3.0;
+  d = choose_dit_load_io(f, true);
+  EXPECT_FALSE(d.direct);
+  // Unknown residency: the mixed rates if both are known, else the cold default.
+  f.cached_fraction = -1.0;
+  f.direct_gbps = 4.0;
+  f.buffered_gbps = 12.0;
+  d = choose_dit_load_io(f, true);
+  EXPECT_FALSE(d.direct);
+  EXPECT_NE(d.note.find("buffered loads measured faster"), std::string::npos) << d.note;
+  f.buffered_gbps = 2.0;
+  d = choose_dit_load_io(f, true);
+  EXPECT_TRUE(d.direct);
+  EXPECT_NE(d.note.find("page-cache residency unknown; direct, the cold-cache choice"), std::string::npos) << d.note;
+  // Forced modes and unsupported files keep their meaning.
+  f.forced_buffered = true;
+  EXPECT_FALSE(choose_dit_load_io(f, true).direct);
+  f.forced_buffered = false;
+  f.direct_refused = true;
+  d = choose_dit_load_io(f, true);
+  EXPECT_FALSE(d.direct);
+  EXPECT_NE(d.note.find("an O_DIRECT open of these files was refused"), std::string::npos) << d.note;
+  f.direct_refused = false;
+  f.forced_direct = true;
+  EXPECT_TRUE(choose_dit_load_io(f, true).direct);
+  f.forced_direct = false;
+  f.support = {false, "x.safetensors is on a RAM file system"};
+  EXPECT_FALSE(choose_dit_load_io(f, true).direct);
+  EXPECT_EQ(choose_dit_load_io(f, true).note, "x.safetensors is on a RAM file system");
+}
+
 // The merge memo goes when the plan is over the target its configuration is held to, or over an explicit budget.
 TEST(DitLoadIo, MergeMemoDropRule) {
   mi::planner::ExecutionPlan p;

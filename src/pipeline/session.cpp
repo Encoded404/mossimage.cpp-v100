@@ -664,7 +664,7 @@ void Session::begin_run(const RunSpec& spec) {
   }
   // A streamed DiT runs a latent batch as one batched forward (one pass of the weights per step), whose tokens are the
   // batch's sum: the cap validate() applied per latent then applies to the sum.
-  R.batched = R.latents > 1 && m.dit_residency(r.plan.dit).streamed();
+  R.batched = R.latents > 1 && m.dit_residency(*models.src, r.plan.dit).streamed();
   if (R.batched) {
     const std::int64_t tokens = largest_forward_tokens(spec, g, true);
     if (tokens > kMaxCallTokens) {
@@ -689,7 +689,7 @@ void Session::begin_run(const RunSpec& spec) {
     if (s.cancelled()) throw SessionCancelled("the run was cancelled");
   }
   s.enter(Phase::kDitLoad);
-  const moss_dit::Residency residency = m.dit_residency(r.plan.dit);
+  const moss_dit::Residency residency = m.dit_residency(*models.src, r.plan.dit);
   if (!m.prepare_dit(*models.src, residency, denoise, d, models.merge_key, s.gate.cancel_flag(), {}, r)) {
     throw SessionCancelled("the DiT load was cancelled");
   }
