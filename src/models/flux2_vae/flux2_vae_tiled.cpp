@@ -395,6 +395,12 @@ class Planner {
     const Regions r = place_head(fixed_, block, work);
     p.workspace_bytes = r.block + r.work + fixed_.aux + fixed_.gn + fixed_.rgb;
     p.relative_cost = total / untiled_work_;
+    p.checkpoint_block_bytes = r.block;
+    p.tile_buffer_bytes = r.work;
+    p.fixed_aux_bytes = fixed_.aux;
+    p.fixed_gn_bytes = fixed_.gn;
+    p.fixed_rgb_bytes = fixed_.rgb;
+    p.head_inside_block = r.head_inside;
     return p;
   }
 
@@ -684,6 +690,19 @@ std::string TilePlan::describe() const {
     s += sg.band_rows >= rows ? "whole" : "x" + std::to_string((rows + sg.band_rows - 1) / sg.band_rows);
   }
   return s;
+}
+
+std::string TilePlan::workspace_breakdown() const {
+  const double gib = 1024.0 * 1024.0 * 1024.0;
+  char buf[256];
+  std::snprintf(buf, sizeof(buf),
+                "checkpoint %.3f GiB, tile buffers %.3f GiB, fixed %.3f GiB (aux %.3f, groupnorm %.3f, rgb %.3f); "
+                "head %s",
+                static_cast<double>(checkpoint_block_bytes) / gib, static_cast<double>(tile_buffer_bytes) / gib,
+                static_cast<double>(fixed_aux_bytes + fixed_gn_bytes + fixed_rgb_bytes) / gib,
+                static_cast<double>(fixed_aux_bytes) / gib, static_cast<double>(fixed_gn_bytes) / gib,
+                static_cast<double>(fixed_rgb_bytes) / gib, head_inside_block ? "inside checkpoint block" : "in tile buffers");
+  return buf;
 }
 
 std::optional<TilePlan> Flux2VaeDecoder::plan_tiled(const DecoderConfig& config, std::int64_t height, std::int64_t width,

@@ -144,8 +144,18 @@ struct TilePlan {
   std::vector<Segment> segments;
   std::size_t workspace_bytes = 0;  // stack bytes decode_tiled allocates
   double relative_cost = 0;         // estimated tail work (conv MACs + memory traffic) vs the untiled tail
+  // Breakdown of workspace_bytes (the fields sum to it): the checkpoint/overlay block (including the untiled head
+  // when it fits there), the tile-buffer region (including the head when it lives outside the block), and the fixed
+  // aux/GroupNorm/RGB staging regions. head_inside_block says which region absorbed the head.
+  std::size_t checkpoint_block_bytes = 0;
+  std::size_t tile_buffer_bytes = 0;
+  std::size_t fixed_aux_bytes = 0;
+  std::size_t fixed_gn_bytes = 0;
+  std::size_t fixed_rgb_bytes = 0;
+  bool head_inside_block = false;
 
   std::string describe() const;
+  std::string workspace_breakdown() const;
 };
 
 class TiledRunner;

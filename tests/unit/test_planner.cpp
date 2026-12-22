@@ -1106,6 +1106,96 @@ ModelShapes int8_shapes() {
   return s;
 }
 
+// The target machine: 2.4 GiB free VRAM, 4 GiB host RAM, INT8 ConvRot DiT, balanced mode. The planner must produce a
+// feasible streamed plan and its decode must be tiled (the ~0.49 GiB / 64 px-band regime the V100 log showed). The host
+// limit comes from MemAvailable (3.0 GiB available after the process baseline), not the balanced 8 GiB preset.
+TEST(Planner, LowVramLowRamV100Scenario) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 2.4;
+  s.host_available_gib = 3.0;
+  s.host_now_gib = 0.8;
+  s.streaming = true;
+  s.dit_weights_cached = false;
+  s.hardware = dev_box();
+  s.hardware.bf16_tflops = 50.0;  // a plausible learned V100 dense rate; the VAE rate is calibrated separately
+  PlanInputs in = s.inputs();
+  in.shapes = int8_shapes();
+  in.budgets.host_total = gib(4.0);
+  in.caps.vae_decode_tflops = kVoltaVaeDecodeTflops;
+  const ExecutionPlan p = plan(in);
+  expect_consistent(p);
+  EXPECT_EQ(p.dit.residency, DitResidency::kStreamed) << p.explanation;
+  EXPECT_EQ(p.dit.source, DitSource::kFile) << p.explanation;
+  EXPECT_GE(p.dit.buffers, 2) << p.explanation;
+  EXPECT_EQ(p.vae.kind, VaeDecodeKind::kTiled) << p.explanation;
+  EXPECT_GT(p.vae.tile, 0) << p.explanation;
+  EXPECT_NE(p.explanation.find("exact tiled decode"), std::string::npos) << p.explanation;
+  EXPECT_LE(p.arena_bytes, p.arena_cap_bytes);
+  EXPECT_LE(p.host_private_bytes, p.host_limit_bytes);
+}
+
+// An intermediate resident-block count can beat both endpoints: at 0 resident blocks the decode gets a large band but
+// the stream copies every step; at the maximum count the decode drops to a small, expensive band. The planner must
+// consider the counts in between (the old code evaluated only 0 and the maximum). The stand-in decode makes the band
+// boundary explicit: >= 0.9 GiB of room gets a 256 px band at 1.2x, otherwise a 64 px band at 3.8x.
+TEST(Planner, IntermediateResidentBlockCountBeatsEndpoints) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 2.4;
+  s.host_available_gib = 3.0;
+  s.host_now_gib = 0.8;
+  s.streaming = true;
+  s.dit_weights_cached = true;
+  s.hardware = dev_box();
+  PlanInputs in = s.inputs();
+  in.shapes = int8_shapes();
+  in.budgets.host_total = gib(4.0);
+  in.request.steps = 4;  // keep the stream-copy saving small enough that the decode band dominates
+  in.caps.vae_decode_tflops = 0.0;  // use the dev box's dense rate for this synthetic boundary test
+  in.workspaces.decode_tiled = [](std::size_t budget) -> std::optional<TiledDecode> {
+    TiledDecode t;
+    if (budget >= (std::size_t{9} << 30) / 10) {  // 0.9 GiB: a large band
+      t.tile = 256;
+      t.bytes = std::size_t{7} << 27;  // 0.875 GiB
+      t.cost = 1.2;
+    } else {
+      t.tile = 64;
+      t.bytes = std::size_t{3} << 27;  // 0.375 GiB
+      t.cost = 3.8;
+    }
+    return t;
+  };
+  const ExecutionPlan p = plan(in);
+  expect_consistent(p);
+  EXPECT_EQ(p.dit.residency, DitResidency::kStreamed) << p.explanation;
+  EXPECT_EQ(p.dit.resident_blocks, 2) << p.explanation;  // 0 and the maximum (4) are the old endpoints; 2 keeps the band
+  EXPECT_EQ(p.vae.tile, 256) << p.explanation;
+  EXPECT_NE(p.explanation.find("256 px row bands"), std::string::npos) << p.explanation;
+}
+
+// The VAE decode uses its own calibrated rate (Capabilities::vae_decode_tflops) instead of the dense-GEMM rate when one
+// is set; the V100 calibration is in the planner's constants.
+TEST(Planner, VaeDecodeUsesItsOwnRate) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 12.0;
+  s.hardware = dev_box();
+  s.tiles = false;  // untiled so the decode time is directly comparable
+  PlanInputs slow = s.inputs();
+  slow.caps.vae_decode_tflops = 20.0;
+  PlanInputs fast = slow;
+  fast.caps.vae_decode_tflops = 60.0;
+  const ExecutionPlan a = plan(slow);
+  const ExecutionPlan b = plan(fast);
+  ASSERT_TRUE(a.vae.run && b.vae.run);
+  EXPECT_NEAR(a.time.decode_s / b.time.decode_s, 3.0, 1e-6) << a.explanation << "\n" << b.explanation;
+  EXPECT_NEAR(kVoltaVaeDecodeTflops, 47.5, 1e-9);
+}
+
 TEST(Planner, Int8DitKeepsMoreBlocksResidentAndCostsLess) {
   Scenario sc;
   sc.size = 1024;

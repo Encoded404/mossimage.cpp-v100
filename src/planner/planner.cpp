@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -298,8 +299,9 @@ class Planner {
 
   double decode_seconds(const VaePlan& v) const {
     if (!v.run) return 0;
+    const double decode_tflops = in_.caps.vae_decode_tflops > 0 ? in_.caps.vae_decode_tflops : tflops();
     const double untiled = static_cast<double>(r_.height) * static_cast<double>(r_.width) / 1e6 * kDecodeSecondsPerMegapixel *
-                           kDecodeReferenceTflops / tflops();
+                           kDecodeReferenceTflops / std::max(1e-3, decode_tflops);
     return untiled * (v.kind == VaeDecodeKind::kUntiled ? 1.0 : v.cost);
   }
 
@@ -323,12 +325,19 @@ class Planner {
         std::optional<TiledDecode> t;
         const std::size_t room = c.vae.smallest ? sat_sub(std::max(c.peaks.text_encoder, c.peaks.denoise), resident)
                                                 : sat_sub(cap_, resident + kArenaSlack);
-        if (room > 0) t = in_.workspaces.decode_tiled(room);
-        if (!t) t = in_.workspaces.decode_tiled(0);
+        if (room > 0) t = decode_tiled(room);
+        if (!t) t = decode_tiled(0);
         if (!t) throw std::invalid_argument("planner: the tiled decode query has no smallest schedule");
         c.vae.stack_bytes = t->bytes;
         c.vae.tile = t->tile;
         c.vae.cost = t->cost;
+        c.vae.latent_bytes = t->latent_bytes;
+        c.vae.checkpoint_block_bytes = t->checkpoint_block_bytes;
+        c.vae.tile_buffer_bytes = t->tile_buffer_bytes;
+        c.vae.fixed_aux_bytes = t->fixed_aux_bytes;
+        c.vae.fixed_gn_bytes = t->fixed_gn_bytes;
+        c.vae.fixed_rgb_bytes = t->fixed_rgb_bytes;
+        c.vae.head_inside_block = t->head_inside_block;
       }
       c.peaks.decode = resident + c.vae.stack_bytes;
     }
@@ -440,13 +449,17 @@ class Planner {
             c.dit.buffers = buffers;
             c.dit.prefetch_blocks = buffers - 1;
             c.dit.source = src;
+            // Every feasible resident-block count is a candidate: an intermediate count can trade one
+            // resident block for a much larger VAE decode band (evaluate re-plans the tiled decode against
+            // the room left). blocks_that_fit gives the maximum; smaller counts cannot exceed the cap.
             evaluate(c);
             out.push_back(c);
             const int extra = blocks_that_fit(c);
-            if (extra > 0) {
-              c.dit.resident_blocks = extra;
-              evaluate(c);
-              out.push_back(c);
+            for (int n = 1; n <= extra; ++n) {
+              Candidate t = c;
+              t.dit.resident_blocks = n;
+              evaluate(t);
+              out.push_back(t);
             }
           }
         }
@@ -467,12 +480,26 @@ class Planner {
     return out;
   }
 
+  // The tiled decode plan for `room` bytes of arena, memoized: the full resident-block sweep calls evaluate() once
+  // per count and each evaluation re-plans the VAE decode; the same room recurs across te/vae/source candidates.
+  std::optional<TiledDecode> decode_tiled(std::size_t room) const {
+    if (!in_.workspaces.decode_tiled) return std::nullopt;
+    auto it = decode_cache_.find(room);
+    if (it == decode_cache_.end()) it = decode_cache_.emplace(room, in_.workspaces.decode_tiled(room)).first;
+    return it->second;
+  }
+
   // Resident blocks to add to the 0-resident candidate `c` so that it still fits the cap (< every block). Each one
   // adds its bytes to every phase except where a tiled decode gives the room back, so step down from the linear
   // estimate until the candidate fits.
   int blocks_that_fit(const Candidate& c) const {
     if (c.device() >= cap_ || s_.dit_block_bytes == 0) return 0;
-    int n = static_cast<int>(std::min<std::size_t>((cap_ - c.arena) / s_.dit_block_bytes, static_cast<std::size_t>(s_.dit_blocks - 1)));
+    // A tiled decode can shrink when the room it is planned in shrinks, so start from the non-decode phases' peak
+    // (which only grows with resident blocks) rather than from c.arena (which may be a larger decode peak that the
+    // extra block takes back). Step down until the complete candidate fits.
+    const std::size_t base = std::max(c.peaks.text_encoder, c.peaks.denoise);
+    if (base >= cap_) return 0;
+    int n = static_cast<int>(std::min<std::size_t>((cap_ - base) / s_.dit_block_bytes, static_cast<std::size_t>(s_.dit_blocks - 1)));
     for (; n > 0; --n) {
       Candidate t = c;
       t.dit.resident_blocks = n;
@@ -561,8 +588,14 @@ class Planner {
     if (v.kind == VaeDecodeKind::kUntiled) return "untiled decode";
     char cost[16];
     std::snprintf(cost, sizeof(cost), "%.2f", v.cost);
-    return "exact tiled decode, " + std::to_string(v.tile) + " px row bands (" + gib(v.stack_bytes) + ", ~" + cost +
-           "x the untiled time)";
+    std::string s = "exact tiled decode, " + std::to_string(v.tile) + " px row bands (" + gib(v.stack_bytes) + ", ~" +
+                    cost + "x the untiled time)";
+    if (v.checkpoint_block_bytes + v.tile_buffer_bytes + v.fixed_aux_bytes + v.fixed_gn_bytes + v.fixed_rgb_bytes > 0) {
+      s += " [latents " + gib(v.latent_bytes) + ", checkpoint " + gib(v.checkpoint_block_bytes) + ", tile buffers " +
+           gib(v.tile_buffer_bytes) + ", fixed " + gib(v.fixed_aux_bytes + v.fixed_gn_bytes + v.fixed_rgb_bytes) +
+           (v.head_inside_block ? "; head in checkpoint]" : "; head in tile buffers]");
+    }
+    return s;
   }
 
   std::string describe_peaks(const Candidate& c) const {
@@ -721,6 +754,7 @@ class Planner {
   std::size_t host_limit_ = 0;
   std::size_t host_target_ = 0;
   std::size_t system_limit_ = 0;  // what the system allows (MemAvailable based) even under an explicit host budget
+  mutable std::map<std::size_t, std::optional<TiledDecode>> decode_cache_;  // tiled decode query by arena room
 };
 
 std::string json_string(const std::string& s) {
@@ -1105,7 +1139,12 @@ std::string ExecutionPlan::to_json() const {
        "\", \"buffers\": " + std::to_string(te.buffers) + ", \"pinned\": " + b2s(te.pinned) + "}";
   o += ", \"vae\": {\"run\": " + std::string(b2s(vae.run)) + ", \"tiled\": " + b2s(vae.kind == VaeDecodeKind::kTiled) +
        ", \"tile\": " + std::to_string(vae.tile) + ", \"stack_bytes\": " + std::to_string(vae.stack_bytes) +
-       ", \"relative_cost\": " + json_num(vae.cost) + "}";
+       ", \"relative_cost\": " + json_num(vae.cost) +
+       ", \"workspace\": {\"latent\": " + std::to_string(vae.latent_bytes) + ", \"checkpoint_block\": " +
+       std::to_string(vae.checkpoint_block_bytes) + ", \"tile_buffers\": " + std::to_string(vae.tile_buffer_bytes) +
+       ", \"fixed_aux\": " + std::to_string(vae.fixed_aux_bytes) + ", \"fixed_gn\": " +
+       std::to_string(vae.fixed_gn_bytes) + ", \"fixed_rgb\": " + std::to_string(vae.fixed_rgb_bytes) +
+       ", \"head_inside_block\": " + b2s(vae.head_inside_block) + "}}";
   o += ", \"embedding_cache\": {\"enabled\": " + std::string(b2s(cache.enabled)) + ", \"host_bytes\": " +
        std::to_string(cache.host_bytes) + ", \"keep_negative\": " + b2s(cache.keep_negative) + ", \"disk_spill\": " +
        b2s(cache.disk_spill) + "}";

@@ -24,6 +24,7 @@
 
 #include "core/cuda_check.h"
 #include "kernels/nvfp4/nvfp4.h"
+#include "kernels/sm70/sm70.h"
 #include "mossinfer/mossinfer.h"
 #include "models/flux2_vae/flux2_vae.h"
 #include "models/flux2_vae/vae_file.h"
@@ -1300,7 +1301,18 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
         tp = flux2_vae::Flux2VaeDecoder::plan_tiled(vs.config, dh, dw, kDecodeMode, budget - dec_latent);
       }
       if (!tp) return std::nullopt;
-      return planner::TiledDecode{dec_latent + tp->workspace_bytes, tp->relative_cost, tp->tile};
+      planner::TiledDecode d;
+      d.bytes = dec_latent + tp->workspace_bytes;
+      d.cost = tp->relative_cost;
+      d.tile = tp->tile;
+      d.latent_bytes = dec_latent;
+      d.checkpoint_block_bytes = tp->checkpoint_block_bytes;
+      d.tile_buffer_bytes = tp->tile_buffer_bytes;
+      d.fixed_aux_bytes = tp->fixed_aux_bytes;
+      d.fixed_gn_bytes = tp->fixed_gn_bytes;
+      d.fixed_rgb_bytes = tp->fixed_rgb_bytes;
+      d.head_inside_block = tp->head_inside_block;
+      return d;
     };
   }
   in.workspaces.host_buffers = c.host_buffers;
@@ -1341,6 +1353,9 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
   // P6 cost model: compute capability 7.x runs the INT8 ConvRot GEMMs on fp16 tensor cores, the same units as the bf16
   // path, so kInt8GemmSpeedup (measured with native INT8 MMA) does not apply there: price the two at parity.
   in.caps.int8_gemm_speedup = kernels::sm75::turing() ? 1.0 : planner::kInt8GemmSpeedup;
+  // Volta's reference VAE decode runs the FP32 SIMT path (docs/sm70.md), not the tensor-core path the dense-GEMM rate
+  // describes; use the V100-calibrated whole-decode rate rather than the learned bf16 GEMM rate.
+  if (kernels::sm70::volta()) in.caps.vae_decode_tflops = planner::kVoltaVaeDecodeTflops;
   if (m.lora_stack) {
     std::bitset<moss_dit::kNumBlocks> merged_blocks;
     for (int bi = 0; bi < moss_dit::kLayers; ++bi) {

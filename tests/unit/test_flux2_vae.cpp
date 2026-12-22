@@ -484,7 +484,11 @@ TEST(Flux2VaeTiledPlan, BudgetsAndQueries) {
       for (const int tile : {8, 16, 64, 128, 256}) {
         const mi::flux2_vae::TilePlan p = Flux2VaeDecoder::plan_tiled_min_memory(DecoderConfig::small(), s.h, s.w, mode, tile);
         EXPECT_EQ(p.workspace_bytes, Flux2VaeDecoder::tiled_workspace_bytes(DecoderConfig::small(), s.h, s.w, tile, mode));
+        EXPECT_EQ(p.workspace_bytes, p.checkpoint_block_bytes + p.tile_buffer_bytes + p.fixed_aux_bytes + p.fixed_gn_bytes +
+                                         p.fixed_rgb_bytes);
+        EXPECT_NE(p.workspace_breakdown().find("checkpoint"), std::string::npos);
         std::printf("[flux2_vae]   min memory  %s\n", p.describe().c_str());
+        std::printf("[flux2_vae]     workspace %s\n", p.workspace_breakdown().c_str());
       }
       for (const double gib : {0.75, 1.0, 1.5, 2.0}) {
         const auto budget = static_cast<std::size_t>(gib * kGiB);
@@ -494,7 +498,10 @@ TEST(Flux2VaeTiledPlan, BudgetsAndQueries) {
           continue;
         }
         EXPECT_LE(p->workspace_bytes, budget);
+        EXPECT_EQ(p->workspace_bytes, p->checkpoint_block_bytes + p->tile_buffer_bytes + p->fixed_aux_bytes +
+                                          p->fixed_gn_bytes + p->fixed_rgb_bytes);
         std::printf("[flux2_vae]   budget %.2f GiB: %s\n", gib, p->describe().c_str());
+        std::printf("[flux2_vae]     workspace %s\n", p->workspace_breakdown().c_str());
       }
     }
   }

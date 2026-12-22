@@ -240,9 +240,18 @@ bool weights_cached_from_stream(std::uint64_t bytes, double load_s, double wait_
 
 // One exact tiled-decode schedule.
 struct TiledDecode {
-  std::size_t bytes = 0;  // decode-phase stack bytes
+  std::size_t bytes = 0;  // decode-phase stack bytes (latents + tiled workspace)
   double cost = 1.0;      // decode time relative to the untiled decode
   int tile = 0;           // band height in image pixels
+  // Breakdown of `bytes` when the query provides it (0 when it does not). The tiled workspace fields sum to
+  // bytes - latent_bytes; when latent_bytes is 0 they simply sum to bytes.
+  std::size_t latent_bytes = 0;
+  std::size_t checkpoint_block_bytes = 0;
+  std::size_t tile_buffer_bytes = 0;
+  std::size_t fixed_aux_bytes = 0;
+  std::size_t fixed_gn_bytes = 0;
+  std::size_t fixed_rgb_bytes = 0;
+  bool head_inside_block = false;
 };
 
 // Exact arena stack bytes of each phase, from the models' workspace queries.
@@ -272,6 +281,11 @@ inline constexpr double kInt8GemmSpeedup = 2.7;
 // 1.19x, B32 pre 1.37x, and the small-m 64x128 exact path 0.96-1.58x. The production mix (B64 pre at m >= 1024,
 // exact otherwise) is priced at 1.22; TODO: refine per block size once the shapes carry it.
 inline constexpr double kInt8BlockGemmSpeedFactor = 1.0 / 1.22;
+// Effective whole-decode rate of the V100's FP32 SIMT VAE path, in the same units as HardwareProfile::bf16_tflops
+// (the planner's decode cost is kDecodeSecondsPerMegapixel * kDecodeReferenceTflops / decode_tflops). Calibrated from
+// the measured 0.53 s untiled decode at 1024^2 in docs/sm70.md (1.048576 MP * 0.6 * 40 / 0.53 = 47.5); it is separate
+// from the learned dense-GEMM rate because the VAE tail does not run on tensor cores on compute capability 7.x.
+inline constexpr double kVoltaVaeDecodeTflops = 47.5;
 
 // What the engine build implements; the planner only chooses among these.
 struct Capabilities {
@@ -314,6 +328,10 @@ struct Capabilities {
   // are costed at their measured rate. Without them an NVFP4 DiT is refused (resolve_tier); a plan made anyway costs
   // them at the INT8 rate, never faster than measured.
   bool nvfp4_native = false;
+  // Effective whole-decode rate for the VAE decoder (same units as HardwareProfile::bf16_tflops); 0: use the dense-GEMM
+  // rate. Volta overrides it with kVoltaVaeDecodeTflops because its VAE runs the FP32 SIMT path rather than the
+  // bf16/TF32 tensor-core path the dense GEMM rate describes.
+  double vae_decode_tflops = 0.0;
 };
 
 struct Budgets {
@@ -368,6 +386,14 @@ struct VaePlan {
   int tile = 0;              // tiled: band height in image pixels (full-width row bands)
   std::size_t stack_bytes = 0;  // decode-phase stack bytes
   double cost = 1.0;         // time relative to the untiled decode
+  // Tiled workspace breakdown (zeros for untiled); see TiledDecode.
+  std::size_t latent_bytes = 0;
+  std::size_t checkpoint_block_bytes = 0;
+  std::size_t tile_buffer_bytes = 0;
+  std::size_t fixed_aux_bytes = 0;
+  std::size_t fixed_gn_bytes = 0;
+  std::size_t fixed_rgb_bytes = 0;
+  bool head_inside_block = false;
 };
 
 struct CachePolicy {
