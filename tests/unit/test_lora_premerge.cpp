@@ -222,6 +222,37 @@ TEST(LoraPremerge, MergesSmallBlockFile) {
   EXPECT_EQ(got_s, want.scale);
 }
 
+TEST(LoraPremerge, ProbeReportsReadinessAndCacheIsReused) {
+  TempDir dir("lora_premerge_probe");
+  constexpr std::int64_t n = 3072, k = 3072, r = 2;
+  const std::filesystem::path base = dir.path() / "base.safetensors";
+  const std::filesystem::path lora = dir.path() / "adapter.safetensors";
+  const std::filesystem::path cache = dir.path() / "cache";
+  write_st(base, {{"layers.0.proj.q.weight", DType::kBF16, {n, k}, std::vector<float>(static_cast<std::size_t>(n * k), 0.0f)}});
+  write_st(lora, {{"layers.0.proj.q.lora_A.weight", DType::kBF16, {r, k}, std::vector<float>(static_cast<std::size_t>(r * k), 0.0f)},
+                  {"layers.0.proj.q.lora_B.weight", DType::kBF16, {n, r}, std::vector<float>(static_cast<std::size_t>(n * r), 0.0f)}});
+  const mi::lora::LoraSpec spec{lora, 1.0f};
+  const std::span<const mi::lora::LoraSpec> loras(&spec, 1);
+
+  const auto probe = probe_lora_premerge(base, cache, loras, false);
+  ASSERT_TRUE(probe.has_value());
+  EXPECT_FALSE(probe->ready);
+  EXPECT_FALSE(probe->reused);
+  EXPECT_FALSE(std::filesystem::exists(cache));  // the probe is read-only
+
+  const auto built = premerge_lora_cache(base, cache, loras, false, true);
+  ASSERT_TRUE(built.has_value());
+  EXPECT_TRUE(built->ready);
+  EXPECT_FALSE(built->reused);
+  EXPECT_TRUE(std::filesystem::is_regular_file(built->file));
+
+  const auto hit = probe_lora_premerge(base, cache, loras, false);
+  ASSERT_TRUE(hit.has_value());
+  EXPECT_TRUE(hit->ready);
+  EXPECT_TRUE(hit->reused);
+  EXPECT_EQ(hit->file, built->file);
+}
+
 TEST(LoraPremerge, LeavesUnsupportedBasesOnRuntimePath) {
   TempDir dir("lora_premerge");
   const std::filesystem::path lora = dir.path() / "adapter.safetensors";
@@ -245,6 +276,12 @@ TEST(LoraPremerge, LeavesUnsupportedBasesOnRuntimePath) {
   EXPECT_FALSE(premerge_lora_cache(base, {}, loras, false, true).has_value());
   const std::span<const mi::lora::LoraSpec> none;
   EXPECT_FALSE(premerge_lora_cache(base, cache, none, false, true).has_value());
+
+  // The read-only planning probe refuses the same bases and never creates its cache folder.
+  const std::filesystem::path probe_cache = dir.path() / "probe_cache";
+  EXPECT_FALSE(probe_lora_premerge(base, probe_cache, loras, false).has_value());
+  EXPECT_FALSE(probe_lora_premerge(dir.path(), probe_cache, loras, false).has_value());
+  EXPECT_FALSE(std::filesystem::exists(probe_cache));
 }
 
 }  // namespace

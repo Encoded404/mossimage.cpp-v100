@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "models/lora/lora.h"
+#include "models/moss_dit/moss_dit.h"
 #include "test_lora_util.h"
 #include "test_util.h"
 #include "weights/quant/quant_codec.h"
@@ -124,10 +125,47 @@ TEST(LoraFormat, LowRamDropsPristineCopies) {
 
   LoadOptions normal;
   normal.placement = Placement::kMerge;
-  const LoraStack t = open1(dir.path() / "a.safetensors", 1.0f, normal);
+  LoraStack t = open1(dir.path() / "a.safetensors", 1.0f, normal);
   ASSERT_EQ(t.adapters().size(), 1u);
   EXPECT_TRUE(t.adapters()[0].keep_pristine);
   EXPECT_TRUE(t.keeps_pristine("layers.0.proj.q"));
+  t.set_keep_pristine(false);
+  EXPECT_FALSE(t.keeps_pristine("layers.0.proj.q"));
+  t.set_keep_pristine(true);
+  EXPECT_TRUE(t.keeps_pristine("layers.0.proj.q"));
+}
+
+TEST(LoraFormat, PristineByteAccountingFollowsPolicy) {
+  TempDir dir("lora_pristine_bytes");
+  write_st(dir.path() / "a.safetensors",
+           low_rank("transformer.layers.0.proj.q", ".lora_A.weight", ".lora_B.weight", kD, kD, 4, 41));
+  LoadOptions off;
+  off.placement = Placement::kMerge;
+  off.keep_pristine = false;
+  const LoraStack dropped = open1(dir.path() / "a.safetensors", 1.0f, off);
+  EXPECT_EQ(mi::moss_dit::MossDit::pristine_bytes(dropped, nullptr), 0u);
+  const std::size_t all = mi::moss_dit::MossDit::pristine_bytes_all(dropped, nullptr);
+  EXPECT_GT(all, 0u);
+  LoadOptions on;
+  on.placement = Placement::kMerge;
+  const LoraStack kept = open1(dir.path() / "a.safetensors", 1.0f, on);
+  EXPECT_EQ(mi::moss_dit::MossDit::pristine_bytes(kept, nullptr), all);
+}
+
+TEST(LoraFormat, EditBlockPristineEligibilityIsIntrinsic) {
+  TempDir dir("lora_edit_pristine");
+  const std::string edit_meta = R"({"adapter_config":"{\"format\": \"moss-edit-lora\", \"modules\": {\"layers.0.proj.q\": {\"alpha\": 4}}}"})";
+  write_st(dir.path() / "edit.safetensors",
+           low_rank("layers.0.proj.q", ".lora_A", ".lora_B", kD, kD, 4, 3), edit_meta);
+  LoadOptions opt;
+  opt.placement = Placement::kMerge;
+  LoraStack s = open1(dir.path() / "edit.safetensors", 1.0f, opt);
+  ASSERT_EQ(s.adapters().size(), 1u);
+  EXPECT_FALSE(s.adapters()[0].side_branch);
+  EXPECT_FALSE(s.adapters()[0].pristine_eligible);
+  EXPECT_FALSE(s.keeps_pristine("layers.0.proj.q"));
+  s.set_keep_pristine(true);
+  EXPECT_FALSE(s.keeps_pristine("layers.0.proj.q"));
 }
 
 TEST(LoraFormat, PeftMetadataAlpha) {

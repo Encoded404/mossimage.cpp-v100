@@ -45,23 +45,28 @@ exactly. With neither set, the default is 125 and `pristine`, which is deliberat
 Three runtime-LoRA paths avoid the two large host allocations a V100 merge normally makes: the pristine base weights
 kept for in-place re-merges, and the pinned host copy of streamed blocks that carry merged adapters.
 
-- **`--mode min_memory` drops the merged pristine copies.** `LoadOptions::keep_pristine` is false for the run, so the
-  loaded base is merged in place and no whole-model pristine copy is kept. A strength or placement change reloads the
-  DiT instead of re-merging it. This is the default for `min_memory`; `balanced` and `max_speed` keep the old
-  behavior. `lora_notes` says when it applied.
+- **Pristine copies follow the host budget across modes.** `--lora-pristine auto|keep|drop` controls them. `auto` is
+  the default: `min_memory` starts without pristine copies, while `balanced` and `max_speed` keep them when the mode's
+  host target allows and drop them automatically under pressure. Dropping them merges the loaded base in place; a
+  strength or placement change then reloads the DiT instead of re-merging it. `keep` and `drop` override the automatic
+  choice. `lora_notes` says when a drop applied. `LoadOptions::keep_pristine` remains the stack-level switch.
 - **Unmerged blocks no longer become host-pinned because another block was merged.** The streamed DiT can mix
   sources: blocks with merged adapters use their pinned host copy, and the other blocks keep reading the weight files
   through the normal reader rings. The planner prices only the hosted blocks
   (`Capabilities.dit_mixed_source` / `dit_mixed_host_bytes`). A fully merged full-DiT LoRA still needs its pinned
   copy unless one of the other two paths applies.
-- **`--lora-premerge` (and `min_memory` on sm_7x with `--cache-dir` set) writes the merged single-file DiT under
-  `<cache-dir>/lora/`.** The cache key covers the base file, every adapter file and strength, and the merge-policy
-  knobs; the file is written atomically and then loaded as a normal file-streamed DiT, so the runtime run keeps neither
-  pristine weights nor a pinned merged copy. A cache hit skips the merge entirely. The option is ignored for bundle
-  directories, INT4 / NVFP4 bases, edit adapters (whose metadata marks them edit-capable), the control adapter's LoRA
-  part, and a cache directory that cannot be used; those keep the normal runtime path. The first run copies the base
-  file once (about the 5.04 GB INT8 DiT on the V100 workflow), so leave disk space for one cached file per LoRA set
-  and strength.
+- **A premerged single-file DiT is used under pressure in any mode, or on request.** `--lora-premerge` forces the
+  merge into `<cache-dir>/lora/` before planning. Otherwise the planner evaluates an existing cache in every mode and,
+  when the runtime-merge plans still exceed the host budget, builds one automatically on a real run if
+  `lora_premerge_auto` is on (the default); `--no-lora-premerge` disables that automatic path. Automatic premerge is
+  limited to single-file DiTs whose runtime LoRA stack is all merged (no side branches), with no control or edit
+  adapter. The cache key covers the base file, every adapter file and strength, and the merge-policy knobs; the file is
+  written atomically and then loaded as a normal file-streamed DiT, so the runtime run keeps neither pristine weights
+  nor a pinned merged copy. A cache hit skips the merge entirely. The option is ignored for bundle directories, INT4 /
+  NVFP4 bases, edit adapters (whose metadata marks them edit-capable), the control adapter's LoRA part, and a cache
+  directory that cannot be used; those keep the normal runtime path. The first run copies the base file once (about the
+  5.04 GB INT8 DiT on the V100 workflow), so leave disk space for one cached file per LoRA set and strength. A plan-only
+  check never creates the cache and reports a selected premerge as hypothetical.
 
 The premerge cache is also the practical form of the usual fix for a fixed LoRA stack: merge it into the INT8 DiT once
 (either with this cache or with `moss-infer quantize ... --lora` from a bf16 source), then run without `--lora`.

@@ -223,8 +223,16 @@ void premerge_file(const fs::path& base_file, const fs::path& out_file, const qu
   if (!out) throw weights::IoError(util::path_utf8(out_file) + ": cannot write the premerge output");
 }
 
-std::optional<LoraPremerge> premerge_lora_cache(const fs::path& base_file, const fs::path& cache_dir,
-                                                std::span<const lora::LoraSpec> loras, bool strict, bool allow_write) {
+namespace {
+struct PreparedPremerge {
+  fs::path file;
+  util::FileInfo base_info;
+  std::unique_ptr<quant::QuantModel> qm;
+  std::unique_ptr<lora::LoraStack> stack;
+};
+
+std::optional<PreparedPremerge> prepare_premerge(const fs::path& base_file, const fs::path& cache_dir,
+                                                  std::span<const lora::LoraSpec> loras, bool strict) {
   if (base_file.empty() || cache_dir.empty() || loras.empty()) return std::nullopt;
   const util::FileInfo base_info = util::file_info(base_file);
   if (!base_info.regular() || weights::is_gguf_file(base_file)) return std::nullopt;
@@ -259,32 +267,70 @@ std::optional<LoraPremerge> premerge_lora_cache(const fs::path& base_file, const
     if (a.side_branch) return std::nullopt;
     if (a.keep_pristine) return std::nullopt;  // only the low-RAM merge path needs no pristine copy
   }
+  // Every module the stack would rewrite must actually be a supported linear of this base; a sparse header without
+  // the MOSS linears is not a DiT the cache can serve.
+  for (const std::string& module : stack.merge_modules()) {
+    if (qm->find_linear(module) == nullptr) return std::nullopt;
+  }
 
   const fs::path dir = cache_dir / "lora";
   const std::string key = key_text(base_file, base_info, loras);
   const std::string h = hex64(xxh64(key.data(), key.size()));
-  const fs::path file = dir / (safe_stem(base_file) + "-" + h + ".safetensors");
-  std::error_code ec;
-  const util::FileInfo cached = util::file_info(file);
-  if (cached.regular() && cached.size == base_info.size) {
-    try {
-      const weights::SafetensorsFile check(file);
-      (void)check;
-      LoraPremerge out;
-      out.file = file;
-      out.reports = stack.reports();
-      out.reused = true;
-      return out;
-    } catch (const std::exception&) {
-      if (allow_write) fs::remove(file, ec);  // a corrupt or half-replaced entry is rebuilt below
-    }
+  PreparedPremerge out;
+  out.file = dir / (safe_stem(base_file) + "-" + h + ".safetensors");
+  out.base_info = base_info;
+  out.qm = std::move(qm);
+  out.stack = std::make_unique<lora::LoraStack>(std::move(stack));
+  return out;
+}
+
+bool cached_file_ready(const PreparedPremerge& p) {
+  const util::FileInfo cached = util::file_info(p.file);
+  if (!cached.regular() || cached.size != p.base_info.size) return false;
+  try {
+    const weights::SafetensorsFile check(p.file);
+    (void)check;
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+}  // namespace
+
+std::optional<LoraPremerge> probe_lora_premerge(const fs::path& base_file, const fs::path& cache_dir,
+                                                std::span<const lora::LoraSpec> loras, bool strict) {
+  std::optional<PreparedPremerge> p = prepare_premerge(base_file, cache_dir, loras, strict);
+  if (!p) return std::nullopt;
+  const bool ready = cached_file_ready(*p);
+  LoraPremerge out;
+  out.file = p->file;
+  out.reports = p->stack->reports();
+  out.reused = ready;
+  out.ready = ready;
+  return out;
+}
+
+std::optional<LoraPremerge> premerge_lora_cache(const fs::path& base_file, const fs::path& cache_dir,
+                                                std::span<const lora::LoraSpec> loras, bool strict, bool allow_write) {
+  std::optional<PreparedPremerge> p = prepare_premerge(base_file, cache_dir, loras, strict);
+  if (!p) return std::nullopt;
+  if (cached_file_ready(*p)) {
+    LoraPremerge out;
+    out.file = p->file;
+    out.reports = p->stack->reports();
+    out.reused = true;
+    out.ready = true;
+    return out;
   }
   if (!allow_write) return std::nullopt;
-  if (!util::make_directories(dir)) return std::nullopt;
+  std::error_code ec;
+  // A corrupt or half-replaced entry is rebuilt below; remove it first when overwriting is allowed.
+  if (util::file_info(p->file).regular()) fs::remove(p->file, ec);
+  if (!util::make_directories(p->file.parent_path())) return std::nullopt;
 
   const auto unique = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
                       static_cast<unsigned long long>(std::random_device{}());
-  const fs::path tmp = dir / (file.filename().string() + ".tmp-" + hex64(unique));
+  const fs::path tmp = p->file.parent_path() / (p->file.filename().string() + ".tmp-" + hex64(unique));
   struct Remove {
     fs::path p;
     ~Remove() {
@@ -293,18 +339,19 @@ std::optional<LoraPremerge> premerge_lora_cache(const fs::path& base_file, const
     }
   } remove_tmp{tmp};
   try {
-    premerge_file(base_file, tmp, *qm, stack);
+    premerge_file(base_file, tmp, *p->qm, *p->stack);
     // Validate the rewritten container before publishing it.
     { const weights::SafetensorsFile check(tmp); (void)check; }
-    util::rename_replace(tmp, file, ec);
+    util::rename_replace(tmp, p->file, ec);
     if (ec) return std::nullopt;
   } catch (const std::exception&) {
     return std::nullopt;
   }
   LoraPremerge out;
-  out.file = file;
-  out.reports = stack.reports();
+  out.file = p->file;
+  out.reports = p->stack->reports();
   out.reused = false;
+  out.ready = true;
   return out;
 }
 

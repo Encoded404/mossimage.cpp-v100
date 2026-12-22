@@ -1276,6 +1276,8 @@ struct Pipeline::Impl {
     const VaeSource* vs = nullptr;
     const control::ControlFile* ctl = nullptr;  // the request's control adapter (nullptr: none)
     std::string merge_key;                      // the LoRA files merged into the DiT (empty: none)
+    std::vector<lora::LoraSpec> loras;          // the request's runtime LoRA files (no control adapters)
+    bool control = false;                       // req.control.enabled(): automatic premerge is disabled
   };
   CallModels setup_models(const Request& req, Result& r);
   // setup_models with the call's GGUF conversion hooks (convert_hooks) set for its duration.
@@ -1328,7 +1330,7 @@ struct Pipeline::Impl {
     bool kept = false;
     bool drop_resident = false;
   };
-  Planned plan_call(const CallModels& models, const PlanCall& c, moss_dit::BlockPath block_path, Result& r);
+  Planned plan_call(CallModels& models, const PlanCall& c, moss_dit::BlockPath block_path, Result& r);
   // The plan's arena: a larger existing one is kept unless the call needs less than arena_shrink_below of it and the
   // plan does not keep the loaded DiT.
   void setup_arena(const planner::ExecutionPlan& plan, bool kept, bool need_dit, bool drop_resident, Result& r);

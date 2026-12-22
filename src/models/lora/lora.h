@@ -122,8 +122,10 @@ struct Adapter {
   double alpha_scale = 1.0;   // alpha / rank (1 without alpha), in double as ComfyUI's Python float
   bool side_branch = false;   // applied by the side branch (else merged at load)
   // Merged without a pristine copy of its module (a block module of a merged moss-edit-lora file: its strength or
-  // placement changes reload the model instead of re-merging).
+  // placement changes reload the model instead of re-merging). `pristine_eligible` is false for that intrinsic case;
+  // a runtime memory policy may set `keep_pristine` false and later restore it only when this is true.
   bool keep_pristine = true;
+  bool pristine_eligible = true;
   // kLowRank: {down [r, k], up [stored_rows, r]}
   // kLoHa:    {w1a [stored_rows, r1], w1b [r1, k], w2a [stored_rows, r2], w2b [r2, k]}
   // kLoKr:    w1 = {w1 [a, b]} or {w1a [a, r], w1b [r, b]}, then w2 = {w2 [c, d]} or {w2a [c, r'], w2b [r', d]},
@@ -234,6 +236,9 @@ class LoraStack {
   float strength(int lora) const { return specs_.at(static_cast<std::size_t>(lora)).strength; }
   // A merged adapter only follows a strength change when its module is merged again from the base weights.
   void set_strength(int lora, float strength);
+  // Runtime memory policy: keep or drop pristine copies of every merged module that is eligible to keep one. An adapter
+  // that cannot keep a pristine copy (a merged block module of an edit adapter) stays ineligible.
+  void set_keep_pristine(bool keep);
   // strength * alpha_scale, the delta's coefficient of an additive adapter. A DoRA adapter's delta uses its
   // alpha_scale alone (its strength moves the decomposed row instead: see the merge helpers below).
   float coef(const Adapter& a) const;
@@ -248,6 +253,9 @@ class LoraStack {
   bool has_merge(std::string_view module) const;
   // Whether a merged `module` keeps a pristine copy (false when an adapter on it has Adapter::keep_pristine false).
   bool keeps_pristine(std::string_view module) const;
+  // Whether every merged adapter on `module` is intrinsically allowed to keep a pristine copy (the edit-block case is
+  // always ineligible, independent of the current runtime policy).
+  bool pristine_eligible(std::string_view module) const;
   // Adapters on `module` in stack order (file order, then the file's own order).
   std::vector<const Adapter*> adapters_of(std::string_view module) const;
 

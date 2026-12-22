@@ -880,13 +880,10 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
   Timings& tm = r.timings;
   m.check_component_files();
   Bundle& b = m.bundle(req.model, tm.index_load_s);
-  // A single-file DiT with runtime LoRAs can be merged once into the cache and then stream as a normal merged file. The
-  // control adapter is excluded (its LoRA part joins the stack later); min_memory takes this path when cache_dir is set.
-  // min_memory only does this on sm_7x, where every runtime LoRA is merged anyway; on newer GPUs the default side
-  // branch already avoids the host copies, and an explicit --lora-premerge opts into baking the whole stack.
-  const bool premerge_enabled = !req.loras.empty() && !req.control.enabled() &&
-                                (m.options.lora_premerge ||
-                                 (m.options.mode == planner::Mode::kMinMemory && kernels::sm75::turing()));
+  // An explicit --lora-premerge merges a single-file DiT with the runtime LoRA(s) once into the cache and loads that
+  // file. Automatic premerge under host pressure is selected by the planner after it has compared the runtime-merge
+  // variants; only the explicit force path runs before planning.
+  const bool premerge_enabled = !req.loras.empty() && !req.control.enabled() && m.options.lora_premerge;
   std::optional<LoraPremerge> premerge;
   if (premerge_enabled) {
     const auto t0p = Clock::now();
@@ -1176,9 +1173,6 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     if (m.time_embedding) {
       for (const std::string& w : moss_dit::shadowed_by_time_embedding(*m.lora_stack)) r.lora_warnings.push_back(w);
     }
-    if (m.options.mode == planner::Mode::kMinMemory && !m.lora_stack->merge_modules().empty()) {
-      r.lora_notes.push_back("min_memory: merged LoRA weights keep no pristine base; a strength or placement change reloads the DiT");
-    }
   }
   if (premerged) {
     r.loras = premerge->reports;
@@ -1190,7 +1184,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
                            (premerge->reused ? "cache hit" : "cache miss, merged now") +
                            "); the DiT streams from that file with no pristine or pinned host copy");
   }
-  return {&b, &src, &tes, &vs, ctl, merge_key};
+  return {&b, &src, &tes, &vs, ctl, merge_key, req.loras, req.control.enabled()};
 }
 
 void Pipeline::Impl::switch_merges(const std::string& merge_key, Timings& tm) {
@@ -1241,14 +1235,14 @@ Pipeline::Impl::CallDit Pipeline::Impl::setup_dit_call(const DitSource& src, Res
   return d;
 }
 
-Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, const PlanCall& c,
+Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const PlanCall& c,
                                                   moss_dit::BlockPath block_path, Result& r) {
   Impl& m = *this;
   const Bundle& b = *models.b;
   const DitSource& src = *models.src;
   const TeSource& tes = *models.tes;
   const VaeSource& vs = *models.vs;
-  const std::string& merge_key = models.merge_key;
+  const std::string base_merge_key = models.merge_key;
   const EncoderSource* enc_src = c.encoder;
   const std::vector<std::int64_t>& te_lengths = c.te_lengths;
   const bool need_dit = c.need_dit;
@@ -1311,8 +1305,17 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   }
   in.workspaces.host_buffers = c.host_buffers;
   // The pristine copies of LoRA-merged modules the DiT keeps on the host (held_host_bytes takes a loaded DiT's out of
-  // the baseline, so they count once).
-  if (!merge_key.empty()) in.workspaces.host_buffers += moss_dit::MossDit::pristine_bytes(*m.lora_stack, src.quant.get());
+  // the baseline, so they count once). The policy variants below add either all eligible copies or none.
+  const std::size_t host_buffers_base = c.host_buffers;
+  const std::size_t pristine_current =
+      !base_merge_key.empty() && m.lora_stack
+          ? moss_dit::MossDit::pristine_bytes(*m.lora_stack, src.quant.get())
+          : 0;
+  const std::size_t pristine_all =
+      !base_merge_key.empty() && m.lora_stack
+          ? moss_dit::MossDit::pristine_bytes_all(*m.lora_stack, src.quant.get())
+          : 0;
+  in.workspaces.host_buffers += pristine_current;
   in.caps.te_max_buffers = 2;
   in.caps.te_ring_bytes = Impl::te_host(tes, m.te_options(tes, planner::TeResidency::kStreamed, 2, false));
   in.caps.te_host_resident = true;
@@ -1395,58 +1398,220 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
     in.caps.dit_graph_bytes = 0;
     in.caps.dit_ring_bytes = 0;
   }
-  bool drop_resident = false;
-  // Merged LoRA blocks stream only from a pinned host copy: when the host cannot hold it the plan fails, naming what
-  // would fit instead (the placement is never switched on the request's behalf). Named only for a host shortfall with
-  // a low-rank block adapter merged, the one kind merged by its placement (LoHa / LoKr / full deltas merge under every
-  // placement).
-  const auto planned = [&] {
+
+  enum class Policy { kPristine, kNoPristine, kPremerge };
+  struct Candidate {
+    Policy policy = Policy::kPristine;
+    std::string merge_key;
+    planner::PlanInputs in;
+    planner::ExecutionPlan plan;
+    bool drop_resident = false;
+    bool kept = false;
+    std::optional<LoraPremerge> premerge;
+  };
+
+  const bool auto_policy = m.options.lora_pristine == LoraPristine::kAuto;
+  const bool allow_pristine =
+      m.options.lora_pristine == LoraPristine::kKeep || (auto_policy && m.options.mode != planner::Mode::kMinMemory);
+  const bool allow_no_pristine = m.options.lora_pristine != LoraPristine::kKeep;
+  const bool all_merged = m.lora_stack && std::none_of(m.lora_stack->adapters().begin(), m.lora_stack->adapters().end(),
+                                                       [](const lora::Adapter& a) { return a.side_branch; });
+  const bool allow_premerge = need_dit && all_merged && !base_merge_key.empty() && !models.control &&
+                              !m.options.dit_file.empty() && !m.options.cache_dir.empty() &&
+                              (m.options.lora_premerge || (m.options.lora_premerge_auto && m.options.lora_pristine != LoraPristine::kKeep));
+  std::optional<LoraPremerge> premerge_probe;
+  if (allow_premerge) {
     try {
-      return planner::plan(in);
-    } catch (const planner::BudgetError& e) {
-      if (in.caps.dit_file_source || !m.lora_stack || e.required_host <= e.host_limit) throw;
-      const auto& adapters = m.lora_stack->adapters();
-      if (std::none_of(adapters.begin(), adapters.end(), [&](const lora::Adapter& a) {
-            const lora::TargetModule* t = m.lora_stack->model().find(a.module);
-            return a.kind == lora::AdapterKind::kLowRank && !a.side_branch && t != nullptr && t->block >= 0;
-          })) {
-        throw;
+      premerge_probe = probe_lora_premerge(m.options.dit_file, m.options.cache_dir, models.loras, m.options.lora_strict);
+    } catch (const std::exception&) {
+      premerge_probe.reset();  // the runtime path is still available; a broken cache base is not a reason to fail here
+    }
+  }
+  const auto effective_key = [&](Policy policy) {
+    if (policy == Policy::kPremerge || base_merge_key.empty()) return std::string();
+    if (policy != Policy::kNoPristine) return base_merge_key;
+    // Without pristine copies a strength change cannot be merged in place: the strength signature in the key makes the
+    // loaded DiT reload with the new stack instead of serving the old bits.
+    std::string key = base_merge_key + "|pristine=off";
+    if (m.lora_stack) {
+      std::vector<bool> merged_file(static_cast<std::size_t>(m.lora_stack->files()), false);
+      for (const lora::Adapter& a : m.lora_stack->adapters()) {
+        if (!a.side_branch) merged_file[static_cast<std::size_t>(a.lora)] = true;
       }
-      throw planner::BudgetError(std::string(e.what()) +
-                                     " (merged LoRA blocks stream from a pinned host copy: use lora_placement side_branch, "
-                                     "a larger host_ram_budget, or a DiT file with the adapter baked in: moss-infer "
-                                     "quantize --lora)",
-                                 e.required_arena, e.arena_cap, e.required_host, e.host_limit);
+      for (int i = 0; i < m.lora_stack->files(); ++i) {
+        if (!merged_file[static_cast<std::size_t>(i)]) continue;
+        char strength[32];
+        std::snprintf(strength, sizeof(strength), "|%a", static_cast<double>(m.lora_stack->strength(i)));
+        key += strength;
+      }
+    }
+    return key;
+  };
+  // Merge only a host-shortfall hint for a merged low-rank block; the placement itself is never switched for the caller.
+  const auto plan_attempt = [&](planner::PlanInputs& v) -> std::pair<planner::ExecutionPlan, bool> {
+    const auto attempt = [&] {
+      try {
+        return planner::plan(v);
+      } catch (const planner::BudgetError& e) {
+        if (v.caps.dit_file_source || !m.lora_stack || e.required_host <= e.host_limit) throw;
+        const auto& adapters = m.lora_stack->adapters();
+        if (std::none_of(adapters.begin(), adapters.end(), [&](const lora::Adapter& a) {
+              const lora::TargetModule* t = m.lora_stack->model().find(a.module);
+              return a.kind == lora::AdapterKind::kLowRank && !a.side_branch && t != nullptr && t->block >= 0;
+            })) {
+          throw;
+        }
+        throw planner::BudgetError(std::string(e.what()) +
+                                       " (merged LoRA blocks stream from a pinned host copy: use --lora-premerge with "
+                                       "--cache-dir, lora_placement side_branch on sm_80+, a larger host_ram_budget, or a "
+                                       "DiT file with the adapter baked in: moss-infer quantize --lora)",
+                                   e.required_arena, e.arena_cap, e.required_host, e.host_limit);
+      }
+    };
+    try {
+      return {attempt(), false};
+    } catch (const planner::BudgetError&) {
+      if (held_vae == 0) throw;
+      v.shapes.vae_bytes = needed_vae > 0 ? needed_vae : dec_bytes;
+      v.request.vae_resident = needed_vae > 0;
+      return {attempt(), true};
     }
   };
-  try {
-    r.plan = planned();
-  } catch (const planner::BudgetError&) {
-    if (held_vae == 0) throw;
-    in.shapes.vae_bytes = needed_vae > 0 ? needed_vae : dec_bytes;
-    in.request.vae_resident = needed_vae > 0;
-    r.plan = planned();
-    drop_resident = true;
-  }
-  // A loaded DiT stays (in its held arena, with its residency) unless the request's own plan saves more than reloading
-  // it costs: no reload churn when request sizes alternate or the free device memory moves a little.
-  bool kept = false;
-  if (need_dit && m.arena && m.dit && m.dit_src == &src && m.dit_merge_key == merge_key && !drop_resident) {
-    const moss_dit::Residency& loaded = m.dit->residency();
-    planner::HeldDit held;
-    held.arena_bytes = m.arena->capacity();
-    held.graph_bytes = m.dit->graph_bytes();
-    if (loaded.streamed()) {
-      held.dit.residency = planner::DitResidency::kStreamed;
-      held.dit.resident_blocks = loaded.resident_blocks;
-      held.dit.buffers = loaded.buffers;
-      held.dit.source = loaded.source == moss_dit::StreamSource::kHostPinned ? planner::DitSource::kHostPinned
-                        : loaded.source == moss_dit::StreamSource::kMixed    ? planner::DitSource::kMixed
-                                                                            : planner::DitSource::kFile;
+
+  std::vector<Candidate> candidates;
+  std::exception_ptr last_error;
+  const auto add = [&](Policy policy) {
+    Candidate cand;
+    cand.policy = policy;
+    cand.merge_key = effective_key(policy);
+    cand.in = in;
+    if (policy == Policy::kPristine) {
+      cand.in.workspaces.host_buffers = host_buffers_base + pristine_all;
+    } else {
+      cand.in.workspaces.host_buffers = host_buffers_base;
     }
-    r.plan = planner::prefer_held(in, std::move(r.plan), held, &kept);
+    if (policy == Policy::kPremerge) {
+      // A premerged file is an ordinary merged DiT: all blocks come from that file, and the host pins nothing.
+      cand.in.caps.dit_file_source = true;
+      cand.in.caps.dit_mixed_source = false;
+      cand.in.caps.dit_host_pinned = false;
+      cand.premerge = premerge_probe;
+    }
+    try {
+      auto [plan, dropped] = plan_attempt(cand.in);
+      cand.plan = std::move(plan);
+      cand.drop_resident = dropped;
+      // A loaded DiT stays in its held arena unless the source or the merge policy no longer matches. Premerge changes
+      // the source file, so it never keeps the loaded DiT.
+      if (policy != Policy::kPremerge && need_dit && m.arena && m.dit && m.dit_src == models.src &&
+          m.dit_merge_key == cand.merge_key && !cand.drop_resident) {
+        const moss_dit::Residency& loaded = m.dit->residency();
+        planner::HeldDit held;
+        held.arena_bytes = m.arena->capacity();
+        held.graph_bytes = m.dit->graph_bytes();
+        if (loaded.streamed()) {
+          held.dit.residency = planner::DitResidency::kStreamed;
+          held.dit.resident_blocks = loaded.resident_blocks;
+          held.dit.buffers = loaded.buffers;
+          held.dit.source = loaded.source == moss_dit::StreamSource::kHostPinned ? planner::DitSource::kHostPinned
+                            : loaded.source == moss_dit::StreamSource::kMixed    ? planner::DitSource::kMixed
+                                                                                : planner::DitSource::kFile;
+        }
+        cand.plan = planner::prefer_held(cand.in, std::move(cand.plan), held, &cand.kept);
+      }
+      candidates.push_back(std::move(cand));
+    } catch (const planner::BudgetError&) {
+      last_error = std::current_exception();
+    }
+  };
+  if (allow_pristine) add(Policy::kPristine);
+  if (allow_no_pristine) add(Policy::kNoPristine);
+  if (premerge_probe) add(Policy::kPremerge);
+  if (candidates.empty()) std::rethrow_exception(last_error ? last_error : std::make_exception_ptr(
+      planner::BudgetError("no LoRA host-memory plan", 0, 0, 0, 0)));
+
+  const auto choose = [&](const std::vector<const Candidate*>& cs) -> const Candidate* {
+    for (const Candidate* cand : cs) {
+      if (cand->plan.host_private_bytes <= cand->plan.host_target_bytes) return cand;
+    }
+    return cs.empty() ? nullptr : cs.back();
+  };
+  std::vector<const Candidate*> all;
+  for (const Candidate& cand : candidates) all.push_back(&cand);
+  const Candidate* chosen = choose(all);
+  std::string lora_explanation;
+  if (chosen != nullptr && chosen->policy == Policy::kPremerge) {
+    // A missing cache is built only when the premerge plan is actually selected. Plan-only keeps the hypothetical
+    // file plan (the cache is not created by a check), while a real run builds it; a failed build falls back.
+    std::optional<LoraPremerge> built = chosen->premerge;
+    if (!m.options.plan_only && built && !built->ready) {
+      const auto t0p = Clock::now();
+      built = premerge_lora_cache(m.options.dit_file, m.options.cache_dir, models.loras, m.options.lora_strict, true);
+      r.timings.lora_load_s += since(t0p);
+    }
+    if (!m.options.plan_only && (!built || !built->ready)) {
+      std::vector<const Candidate*> alternatives;
+      for (const Candidate& cand : candidates) {
+        if (cand.policy != Policy::kPremerge) alternatives.push_back(&cand);
+      }
+      const Candidate* fallback = choose(alternatives);
+      if (fallback == nullptr) {
+        if (last_error) std::rethrow_exception(last_error);
+        throw planner::BudgetError("LoRA premerge cache could not be created and no runtime LoRA plan fits the host budget",
+                                   0, 0, chosen->plan.host_private_bytes, chosen->plan.host_target_bytes);
+      }
+      chosen = fallback;
+    } else {
+      if (!built) {
+        if (last_error) std::rethrow_exception(last_error);
+        throw planner::BudgetError("LoRA premerge cache could not be created", 0, 0, chosen->plan.host_private_bytes,
+                                   chosen->plan.host_target_bytes);
+      }
+      if (m.options.plan_only) {
+        r.dit_source = util::path_utf8(built->file);
+        r.loras = built->reports;
+        r.lora_notes.push_back("LoRA premerge would store the merged DiT at " + util::path_utf8(built->file) +
+                               " (" + (built->ready ? "cache hit" : "cache miss, would be built") +
+                               "); check does not create the file");
+        lora_explanation += "\nLoRA: the plan uses a premerged DiT file (not created by a check).";
+      } else {
+        DitSource& merged = m.dit_file_source_at(built->file, r.timings.index_load_s);
+        models.src = &merged;
+        models.merge_key.clear();
+        r.dit_source = util::path_utf8(merged.path);
+        r.dit_linears = merged.linears;
+        r.dit_format = merged.format;
+        r.dit_baked_edit = merged.baked_edit;
+        r.loras = built->reports;
+        if (m.lora_stack) m.lora_stack.reset();
+        if (m.lora_sb) m.lora_sb.reset();
+        if (m.dit_host) {
+          m.dit_host.reset();
+          m.dit_host_src = nullptr;
+        }
+        r.lora_notes.push_back("LoRA premerge: merged into " + util::path_utf8(built->file) + " (" +
+                               (built->reused ? "cache hit" : "cache miss, merged now") +
+                               "); the DiT streams from that file with no pristine or pinned host copy");
+        lora_explanation += "\nLoRA: premerged into " + util::path_utf8(built->file) + ".";
+      }
+    }
   }
-  return {kept, drop_resident};
+
+  if (chosen->policy != Policy::kPremerge) {
+    if (!m.options.plan_only && m.lora_stack) {
+      m.lora_stack->set_keep_pristine(chosen->policy == Policy::kPristine);
+    }
+    models.merge_key = chosen->merge_key;
+    if (chosen->policy == Policy::kNoPristine && pristine_all > 0) {
+      r.lora_notes.push_back("LoRA host budget: merged bases keep no pristine copies; a strength or placement change reloads the DiT");
+      lora_explanation += "\nLoRA: pristine merged-base copies dropped for the host budget.";
+    }
+  } else if (!m.options.plan_only) {
+    models.merge_key.clear();
+  }
+  r.plan = chosen->plan;
+  r.plan.explanation += lora_explanation;
+  return {chosen->kept, chosen->drop_resident};
 }
 
 void Pipeline::Impl::setup_arena(const planner::ExecutionPlan& plan, bool kept, bool need_dit, bool drop_resident, Result& r) {
@@ -1693,13 +1858,13 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     r.cancelled = true;
     return finish();
   }
-  const Impl::CallModels models = *setup;
+  Impl::CallModels models = *setup;
   Bundle& b = *models.b;
-  DitSource& src = *models.src;
+  DitSource* srcp = models.src;
   const TeSource& tes = *models.tes;
   const VaeSource& vs = *models.vs;
   const control::ControlFile* ctl = models.ctl;
-  const std::string& merge_key = models.merge_key;
+  std::string merge_key = models.merge_key;
   if (req.seed >= 0) {
     r.seed = static_cast<std::uint64_t>(req.seed);
   } else {
@@ -1773,7 +1938,13 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   }
   const bool need_dit = sched1.num_steps() > 0 || (hires && sched2.num_steps() > 0);
   // A loaded DiT whose merged adapters differ from this request's (Impl::switch_merges).
-  if (need_dit && m.dit && m.dit_src == &src && m.dit_merge_key != merge_key) m.switch_merges(merge_key, tm);
+  {
+    // A policy-only suffix (the DiT was loaded without pristine LoRA bases) is not a different set of merges: the
+    // planner compares the full key after choosing this request's policy, and reloads only if the policy changes.
+    const bool same_merges = m.dit_merge_key == merge_key ||
+                             (!merge_key.empty() && m.dit_merge_key.starts_with(merge_key + "|pristine=off"));
+    if (need_dit && m.dit && m.dit_src == srcp && !same_merges) m.switch_merges(merge_key, tm);
+  }
   // Control images are encoded once per pass size (not without a sampling step).
   const bool ctl_encode = ctl != nullptr && !req.control.images.empty() && need_dit;
   // Reference images: encoded once per request (not without a sampling step), their keys and values once per pass.
@@ -1868,14 +2039,14 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
 
   // Machine profile and block path (the first call probes and self-checks; both are cached), the request's fused route,
   // attention and compute config.
-  if (src.pending) {
+  if (srcp->pending) {
     // Pipeline::check of an unconverted GGUF DiT: everything above ran; what follows sizes the DiT.
-    r.gguf_pending = src.pending;
+    r.gguf_pending = srcp->pending;
     tm.total_s = since(t_total);
     m.mem = nullptr;
     return r;
   }
-  const Impl::CallDit dit_call = m.setup_dit_call(src, r);
+  const Impl::CallDit dit_call = m.setup_dit_call(*srcp, r);
   const moss_dit::BlockPath block_path = dit_call.block_path;
   const moss_dit::FusedRouteSnapshot& route = dit_call.route;
 
@@ -1975,7 +2146,9 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   // Throws planner::BudgetError before any heavy work.
   const Impl::Planned planned = m.plan_call(models, pc, block_path, r);
   const bool kept = planned.kept, drop_resident = planned.drop_resident;
-  m.explain_models(src, r);
+  srcp = models.src;
+  merge_key = models.merge_key;
+  m.explain_models(*srcp, r);
   if (!need_dit) r.plan.explanation += "\nNo sampling step (denoise strength 0): the DiT is neither planned nor loaded.";
   if (req.init_image != nullptr || hires) {
     std::string what = r.image_mode;
@@ -2008,7 +2181,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
                           std::to_string(ref_tokens) + " tokens: their keys and values (" + cache +
                           ") computed once per pass, every row attending to them; VAE encoder from " +
                           r.vae_encoder_source + ".";
-    bool edit_adapter = !src.baked_edit.empty();  // a DiT file with an edit adapter baked in (quantize --lora)
+    bool edit_adapter = !srcp->baked_edit.empty();  // a DiT file with an edit adapter baked in (quantize --lora)
     for (const lora::FileReport& f : r.loras) edit_adapter = edit_adapter || f.format == "moss-edit-lora";
     if (!edit_adapter) {
       r.reference_warnings.push_back("reference images without a moss-edit-lora adapter: the base model was not trained "
@@ -2041,7 +2214,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
   const moss_dit::Residency residency = m.dit_residency(plan.dit);
   // Loads the DiT when it is not resident (first use, or parked / dropped since) and sets this request's options.
   const auto prepare_dit = [&]() {
-    return m.prepare_dit(src, residency, denoise_need, dit_call, merge_key, control.cancel, control.dit_linear_inputs, r);
+    return m.prepare_dit(*srcp, residency, denoise_need, dit_call, merge_key, control.cancel, control.dit_linear_inputs, r);
   };
 
   if (preload) {

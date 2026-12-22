@@ -297,7 +297,7 @@ struct Session::State {
 
   // The session request with shape `sh` at H x W planned as Pipeline::run plans it (plan_call; te_lengths empty: an
   // embedding-cache hit), into r.plan. `encoder`: the VAE encoder the call uses.
-  Pipeline::Impl::Planned plan(const Pipeline::Impl::CallModels& models, const Pipeline::Impl::CallDit& d, const Shape& sh,
+  Pipeline::Impl::Planned plan(Pipeline::Impl::CallModels& models, const Pipeline::Impl::CallDit& d, const Shape& sh,
                                int H, int W, const EncoderSource* encoder, std::vector<std::int64_t> te_lengths,
                                std::size_t& denoise, Result& r, std::size_t staging_growth = 0) const {
     const bool ctl_encode = models.ctl != nullptr && !request.control.images.empty();
@@ -339,7 +339,10 @@ struct Session::State {
     GgufConvertHooks hooks{gate.cancel_flag(), {}};
     if (options.on_phase) hooks.progress = [this](double) { return options.on_phase(Phase::kDitLoad); };
     Pipeline::Impl::CallModels models = m.setup_models(q, r, std::move(hooks));
-    if (for_run && m.dit && m.dit_src == models.src && m.dit_merge_key != models.merge_key) m.switch_merges(models.merge_key, r.timings);
+    const bool same_merges = m.dit_merge_key == models.merge_key ||
+                             (!models.merge_key.empty() &&
+                              m.dit_merge_key.starts_with(models.merge_key + "|pristine=off"));
+    if (for_run && m.dit && m.dit_src == models.src && !same_merges) m.switch_merges(models.merge_key, r.timings);
     return models;
   }
 
@@ -498,7 +501,7 @@ std::vector<std::shared_ptr<const Conditioning>> Session::encode_texts(std::span
   Result r;
   s.start_report(r);
   State::CallScope scope(m, r);
-  const Pipeline::Impl::CallModels models = s.models_for(s.request, r);
+  Pipeline::Impl::CallModels models = s.models_for(s.request, r);
   const TeSource& tes = *models.tes;
   std::vector<std::shared_ptr<Conditioning>> out(prompts.size());
   std::vector<EmbeddingKey> keys(prompts.size());
@@ -603,7 +606,7 @@ void Session::begin_run(const RunSpec& spec) {
   const Shape sh = run_shape(spec, g, n, false);
 
   // Models, the DiT's call setup and the plan, as Pipeline::run plans the equivalent request.
-  const Pipeline::Impl::CallModels models = s.models_for(req, r, true);
+  Pipeline::Impl::CallModels models = s.models_for(req, r, true);
   const Request previous = std::exchange(s.request, req);  // the plan reads the run's control images
   struct Restore {
     State& s;
@@ -1183,7 +1186,7 @@ void Session::vae_encode(const Image& image, const Tensor& latents) {
   s.start_report(r);
   State::CallScope scope(m, r);
   s.enter(Phase::kDecode);
-  const Pipeline::Impl::CallModels models = s.models_for(s.request, r);
+  Pipeline::Impl::CallModels models = s.models_for(s.request, r);
   if (!s.shape) s.shape = s.request_shape(*models.b);
   const Pipeline::Impl::CallDit d = m.setup_dit_call(*models.src, r);
   const EncoderSource& enc = m.encoder_source(*models.b, r.timings.index_load_s);
@@ -1221,7 +1224,7 @@ void Session::vae_decode(const Tensor& latents, const Tensor& rgb) {
   s.start_report(r);
   State::CallScope scope(m, r);
   s.enter(Phase::kDecode);
-  const Pipeline::Impl::CallModels models = s.models_for(s.request, r);
+  Pipeline::Impl::CallModels models = s.models_for(s.request, r);
   if (!s.shape) s.shape = s.request_shape(*models.b);
   const Pipeline::Impl::CallDit d = m.setup_dit_call(*models.src, r);
   std::size_t denoise = 0;

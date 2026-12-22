@@ -565,7 +565,8 @@ LoraStack::LoraStack(std::span<const LoraSpec> specs, const TargetModel& model, 
         }
         // A merged block module of an edit adapter keeps no pristine copy (every block linear: the whole DiT's size).
         // The caller can also drop every merged module's pristine copy for a low-RAM run (LoadOptions::keep_pristine).
-        t.keep_pristine = options.keep_pristine && !(edit && !t.side_branch && tm->block >= 0);
+        t.pristine_eligible = !(edit && !t.side_branch && tm->block >= 0);
+        t.keep_pristine = options.keep_pristine && t.pristine_eligible;
         if (!t.side_branch && tm->block >= 0 && base == BaseFormat::kInt8) ++int8_merges;
         file_adapters.push_back(std::move(t));
       }
@@ -657,6 +658,15 @@ std::vector<std::string> LoraStack::remerge_modules(std::span<const int> loras) 
 bool LoraStack::keeps_pristine(std::string_view module) const {
   return std::none_of(adapters_.begin(), adapters_.end(),
                       [&](const Adapter& a) { return !a.side_branch && !a.keep_pristine && a.module == module; });
+}
+
+bool LoraStack::pristine_eligible(std::string_view module) const {
+  return std::none_of(adapters_.begin(), adapters_.end(),
+                      [&](const Adapter& a) { return !a.side_branch && !a.pristine_eligible && a.module == module; });
+}
+
+void LoraStack::set_keep_pristine(bool keep) {
+  for (Adapter& a : adapters_) a.keep_pristine = keep && a.pristine_eligible;
 }
 
 bool LoraStack::has_merge(std::string_view module) const {

@@ -291,6 +291,8 @@ class MossDit {
   // Host bytes of the pristine copies a model loaded with `stack`'s merges keeps (bf16 n*k*2 (+ bias), INT8 n*k + 4n, a
   // block base its stored q/scale/frac/residual arrays), and what this model keeps now.
   static std::size_t pristine_bytes(const lora::LoraStack& stack, const quant::QuantIndex* quant);
+  // The pristine bytes the stack would keep if the runtime policy allowed every eligible merged module to keep one.
+  static std::size_t pristine_bytes_all(const lora::LoraStack& stack, const quant::QuantIndex* quant);
   std::size_t pristine_bytes() const;
   MossDit(const MossDit&) = delete;
   MossDit& operator=(const MossDit&) = delete;

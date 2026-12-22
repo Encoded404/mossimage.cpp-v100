@@ -254,6 +254,11 @@ std::vector<int> parse_layer_list(std::string_view text);
 // (smaller values would truncate to 0, which means "no cap") and at most kMaxVramBytes.
 std::size_t vram_option_bytes(double amount, double unit_bytes, std::string_view what);
 
+// When a runtime LoRA is merged, keep the base weights of the merged modules for in-place re-merges (a strength or
+// placement change then reloads the DiT when they are dropped). kAuto keeps them when the mode's host target allows
+// and drops them under pressure (min_memory starts without them); kKeep/kDrop override that.
+enum class LoraPristine { kAuto, kKeep, kDrop };
+
 struct PipelineOptions {
   planner::Mode mode = planner::Mode::kBalanced;
   // Cap on this process's device memory as NVML reports it (CUDA context included); 0 = free device memory -
@@ -308,10 +313,13 @@ struct PipelineOptions {
   std::filesystem::path time_embedding_file;
   bool lora_strict = false;  // lora::LoadOptions::strict: unknown LoRA keys and lossy merges are errors
   // A single-file DiT with runtime LoRAs can be merged once into <cache_dir>/lora/ and loaded from there: the cache
-  // streams as a normal merged DiT (no pristine or pinned host copy). `min_memory` also takes this path on sm_7x when
-  // cache_dir is set. Ignored for a bundle directory, the control adapter's LoRA part, edit adapters and formats without
-  // a merge.
+  // streams as a normal merged DiT (no pristine or pinned host copy). The planner uses an existing cache in any mode
+  // and, when the runtime merge path exceeds the host budget, builds one automatically if `lora_premerge_auto` is on.
+  // `lora_premerge` forces this path (before planning) for callers that want a permanent merged file now. Ignored for a
+  // bundle directory, the control adapter's LoRA part, edit adapters and formats without a merge.
   bool lora_premerge = false;
+  bool lora_premerge_auto = true;
+  LoraPristine lora_pristine = LoraPristine::kAuto;
   // Whether a host-resident text encoder may hold a pinned copy (planner::TeHostPin, planner.h's file comment): auto
   // (default) where the machine clearly has the room, on whenever it fits the host limit, off never. A pinned copy
   // whose allocation fails falls back to streaming (Result::te_note says so).

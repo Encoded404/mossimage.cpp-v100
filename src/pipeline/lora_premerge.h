@@ -20,6 +20,7 @@ struct LoraPremerge {
   std::filesystem::path file;
   std::vector<lora::FileReport> reports;
   bool reused = false;  // the file already existed; no merge was run
+  bool ready = true;    // false only from probe_lora_premerge when the cache is missing/corrupt
 };
 
 // Returns the cached merged file for `base_file` plus `loras`, building it when `allow_write` is true. `std::nullopt`
@@ -30,6 +31,12 @@ struct LoraPremerge {
 std::optional<LoraPremerge> premerge_lora_cache(const std::filesystem::path& base_file,
                                                 const std::filesystem::path& cache_dir,
                                                 std::span<const lora::LoraSpec> loras, bool strict, bool allow_write);
+
+// Read-only support/cache lookup for planning: no directory is created and no file is written or removed. Returns
+// nullopt when the base/stack cannot be premerged; otherwise `ready` says whether the cache file can be used now.
+std::optional<LoraPremerge> probe_lora_premerge(const std::filesystem::path& base_file,
+                                                const std::filesystem::path& cache_dir,
+                                                std::span<const lora::LoraSpec> loras, bool strict);
 
 // The cache's inner step, exposed for tests: copy the single-file `base_file` to `out_file` and merge every module of
 // `stack` into it using `model`'s linear layout. The stack must be built with Placement::kMerge and every adapter merged

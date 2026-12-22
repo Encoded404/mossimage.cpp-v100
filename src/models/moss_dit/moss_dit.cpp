@@ -1038,11 +1038,13 @@ void MossDit::commit_merge_strengths(const lora::LoraStack& stack) {
   for (int i = 0; i < stack.files(); ++i) merge_strengths_[static_cast<std::size_t>(i)] = stack.strength(i);
 }
 
-std::size_t MossDit::pristine_bytes(const lora::LoraStack& stack, const quant::QuantIndex* quant) {
+namespace {
+std::size_t pristine_bytes_impl(const lora::LoraStack& stack, const quant::QuantIndex* quant, bool eligible_only) {
   std::size_t total = 0;
   for (const std::string& module : stack.merge_modules()) {
     const lora::TargetModule* t = stack.model().find(module);
-    if (t == nullptr || !stack.keeps_pristine(module)) continue;
+    const bool keeps = eligible_only ? stack.pristine_eligible(module) : stack.keeps_pristine(module);
+    if (t == nullptr || !keeps) continue;
     const auto n = static_cast<std::size_t>(t->n), k = static_cast<std::size_t>(t->k);
     const quant::QuantSpec* spec = quant != nullptr ? quant->find_spec(module) : nullptr;
     if (spec != nullptr && spec->format == quant::QuantFormat::kInt8Block && spec->block.has_value()) {
@@ -1060,6 +1062,15 @@ std::size_t MossDit::pristine_bytes(const lora::LoraStack& stack, const quant::Q
     total += spec != nullptr && spec->quantized() ? n * k + 4 * n : 2 * n * k + (t->has_bias ? 2 * n : 0);
   }
   return total;
+}
+}  // namespace
+
+std::size_t MossDit::pristine_bytes(const lora::LoraStack& stack, const quant::QuantIndex* quant) {
+  return pristine_bytes_impl(stack, quant, false);
+}
+
+std::size_t MossDit::pristine_bytes_all(const lora::LoraStack& stack, const quant::QuantIndex* quant) {
+  return pristine_bytes_impl(stack, quant, true);
 }
 
 std::size_t MossDit::pristine_bytes() const {
