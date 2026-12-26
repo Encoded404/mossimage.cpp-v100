@@ -306,7 +306,7 @@ class CpuProtocolTest(ProtocolTestBase):
                                               "mask_encoding", "step_cache", "lora_placement", "guidance", "output",
                                               "dtype"})
         self.assertEqual(res["values"]["tier"], ["reference", "high", "turbo"])  # exactly the accepted names
-        self.assertEqual(res["values"]["mode"], ["min_memory", "balanced", "max_speed"])
+        self.assertEqual(res["values"]["mode"], ["min_memory", "balanced", "max_speed", "residency"])
         probe = res["probe"]
         self.assertGreaterEqual(probe["device_count"], probe["supported_device_count"])
         self.assertIn(probe["recommended_flavour"], ("cu12", "cu13", ""))

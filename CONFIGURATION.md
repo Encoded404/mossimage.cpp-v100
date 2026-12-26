@@ -46,16 +46,16 @@ Three runtime-LoRA paths avoid the two large host allocations a V100 merge norma
 kept for in-place re-merges, and the pinned host copy of streamed blocks that carry merged adapters.
 
 - **Pristine copies follow the host budget across modes.** `--lora-pristine auto|keep|drop` controls them. `auto` is
-  the default: `min_memory` starts without pristine copies, while `balanced` and `max_speed` keep them when the mode's
+  the default: `min_memory` starts without pristine copies, while `balanced`, `residency` and `max_speed` keep them when the mode's
   host target allows and drop them automatically under pressure. Dropping them merges the loaded base in place; a
   strength or placement change then reloads the DiT instead of re-merging it. `keep` and `drop` override the automatic
   choice. `lora_notes` says when a drop applied. `LoadOptions::keep_pristine` remains the stack-level switch.
 - **A streamed DiT can hold a budgeted partial pinned host cache.** The planner's new mixed source
   (`Capabilities.dit_host_cache` / `dit_host_bytes` / `dit_required_host_blocks`) pins as many streamed
   blocks as fit in the mode's remaining host target and the system's available-memory headroom;
-  the rest keep reading the weight files through the normal reader rings. `balanced` and
-  `max_speed` use it when the files are cold (and `max_speed` even when they are warm),
-  `min_memory` adds no optional cache, and blocks with merged adapters always use their pinned
+  the rest keep reading the weight files through the normal reader rings. `balanced`,
+  `residency` and `max_speed` use it when the files are cold (and `max_speed` even when they are
+  warm), `min_memory` adds no optional cache, and blocks with merged adapters always use their pinned
   copy. Optional pinning is disabled for a DiT source after a failed pinned allocation until
   `release_device_memory(false)` or a restart. A fully merged full-DiT LoRA still needs its pinned
   copy unless one of the other two paths applies.

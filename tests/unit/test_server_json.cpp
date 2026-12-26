@@ -178,7 +178,7 @@ TEST(ServerJson, EnumNamesAreThePipelines) {
     EXPECT_EQ(static_cast<int>(mi::planner::parse_mode(n.name)), static_cast<int>(n.value)) << n.name;
     EXPECT_EQ(mi::planner::mode_name(mi::planner::parse_mode(n.name)), n.name);
   }
-  EXPECT_EQ(i, 3);
+  EXPECT_EQ(i, 4);
   i = 0;
   for (const auto& n : mi::server::kBlockPathNames) {
     EXPECT_EQ(static_cast<int>(n.value), i++);

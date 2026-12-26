@@ -1186,7 +1186,8 @@ TEST(PipelineEndToEnd, StreamedDitMatchesResidentAndCancels) {
     double budget_gib;
   };
   for (const Variant v : {Variant{"min_memory", mi::planner::Mode::kMinMemory, 0.0},
-                          Variant{"balanced, 7 GiB budget", mi::planner::Mode::kBalanced, 7.0}}) {
+                          Variant{"balanced, 7 GiB budget", mi::planner::Mode::kBalanced, 7.0},
+                          Variant{"residency, 7 GiB budget", mi::planner::Mode::kResidency, 7.0}}) {
     mi::pipeline::PipelineOptions options;
     options.mode = v.mode;
     if (v.budget_gib > 0) options.vram_budget = static_cast<std::size_t>(v.budget_gib * (1 << 30));

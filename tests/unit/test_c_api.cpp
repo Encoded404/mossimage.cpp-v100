@@ -1058,6 +1058,10 @@ TEST(CApi, InvalidEngineParams) {
       {"empty model", with([](mi_engine_params& p) { p.model_path = ""; }), MI_ERR_INVALID_ARGUMENT, "model_path"},
       {"missing dir", with([&](mi_engine_params& p) { p.model_path = missing_s.c_str(); }), MI_ERR_INVALID_ARGUMENT,
        "not found"},
+      {"residency mode accepted", with([&](mi_engine_params& p) {
+         p.mode = MI_MODE_RESIDENCY;
+         p.model_path = missing_s.c_str();
+       }), MI_ERR_INVALID_ARGUMENT, "not found"},
       {"incomplete bundle", with([&](mi_engine_params& p) { p.model_path = partial_s.c_str(); }), MI_ERR_MODEL,
        "text_encoder"},
       {"single file", with([&](mi_engine_params& p) { p.model_path = file_s.c_str(); }), MI_ERR_NOT_SUPPORTED, "ComfyUI"},

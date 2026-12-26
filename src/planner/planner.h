@@ -65,9 +65,9 @@ enum class TeHostPin { kAuto, kOn, kOff };
 const char* te_host_pin_name(TeHostPin p);  // "auto", "on", "off"
 TeHostPin parse_te_host_pin(std::string_view name);  // std::invalid_argument for anything else
 
-enum class Mode { kMinMemory, kBalanced, kMaxSpeed };
+enum class Mode { kMinMemory, kBalanced, kMaxSpeed, kResidency };
 const char* mode_name(Mode mode);
-// "min_memory", "balanced" or "max_speed"; throws std::invalid_argument otherwise.
+// "min_memory", "balanced", "max_speed" or "residency"; throws std::invalid_argument otherwise.
 Mode parse_mode(std::string_view name);
 
 enum class DitResidency {

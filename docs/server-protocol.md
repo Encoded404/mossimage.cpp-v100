@@ -90,7 +90,7 @@ Params (all optional):
                      "control": true, "accel": true, "preload": true, "release": true, "certificate_dirs": false,
                      "te_host_pin": true, "progress_fraction": true, "inspect": true, "references": true,
                      "check": true, "components": true},
-    "values": {"mode": ["min_memory", "balanced", "max_speed"], "block_path": ["default", "op_by_op", "fused", "fused_graphs"],
+    "values": {"mode": ["min_memory", "balanced", "max_speed", "residency"], "block_path": ["default", "op_by_op", "fused", "fused_graphs"],
                "tier": ["reference", "high", "turbo"], "attention": ["default", "exact", ...], ...,
                "sampler": ["euler", "ab2", ...], ..., "step_cache": ["off", "fbcache"]},
     "probe": {"driver_cuda_version": 13040, "runtime_cuda_version": 13040, "driver_compatible": true,
@@ -153,7 +153,7 @@ Creates the engine. A loaded engine is released first, because two engines would
 |---|---|---|---|
 | `model` | string | required | bundle directory (`{text_encoder, tokenizer, transformer, vae}`) |
 | `tier` | string | required | `"reference"`, `"high"`, `"turbo"` ([c-api.md](c-api.md#tier-and-attention)). Absent or null: `invalid_params` (`"tier" is required: reference, high or turbo`), checked once every other parameter is valid. |
-| `mode` | string | `"balanced"` | `"min_memory"`, `"balanced"`, `"max_speed"` |
+| `mode` | string | `"balanced"` | `"min_memory"`, `"balanced"`, `"max_speed"`, `"residency"` (`residency` keeps balanced's host/cache policy and prefers more device-resident DiT blocks before time) |
 | `device` | integer | 0 | CUDA ordinal |
 | `vram_budget_bytes` | integer | 0 (auto) | cap on the process's device memory, CUDA context included |
 | `vram_driver_bytes` | integer | 0 (auto) | driver/library allowance outside the arena; 0 measures when possible and falls back to 512 MiB, positive overrides |

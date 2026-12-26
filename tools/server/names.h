@@ -57,6 +57,7 @@ inline constexpr Name<mi_mode> kModeNames[] = {
     {"min_memory", MI_MODE_MIN_MEMORY},
     {"balanced", MI_MODE_BALANCED},
     {"max_speed", MI_MODE_MAX_SPEED},
+    {"residency", MI_MODE_RESIDENCY},
 };
 
 // "default" is the server's spelling of an unset block path (the engine's default); the others are block_path_name()'s.

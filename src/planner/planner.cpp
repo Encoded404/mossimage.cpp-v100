@@ -15,13 +15,13 @@
 namespace mi::planner {
 namespace {
 
-// Host-private targets per mode (plan §3, AC7/AC8): min_memory <= 4 GiB, balanced <= 8 GiB, max_speed whatever the
-// machine allows.
+// Host-private targets per mode (plan §3, AC7/AC8): min_memory <= 4 GiB, balanced and residency <= 8 GiB, max_speed
+// whatever the machine allows.
 constexpr std::size_t kMinMemoryHostTarget = std::size_t{4} << 30;
 constexpr std::size_t kBalancedHostTarget = std::size_t{8} << 30;
 // Host RAM left to the OS and other applications when the limit comes from MemAvailable.
 constexpr std::size_t kHostHeadroom = std::size_t{1} << 30;
-// Embedding-cache caps per mode, and the floor (two 4096-token embeddings are 64 MiB).
+// Embedding-cache caps per mode (residency uses the balanced target), and the floor (two 4096-token embeddings are 64 MiB).
 constexpr std::size_t kCacheMinMemory = std::size_t{256} << 20;
 constexpr std::size_t kCacheBalanced = std::size_t{1} << 30;
 constexpr std::size_t kCacheMaxSpeed = std::size_t{4} << 30;
@@ -104,8 +104,8 @@ class Planner {
     } else {
       host_limit_ = system_limit_;
       const std::size_t preset = in_.mode == Mode::kMinMemory ? kMinMemoryHostTarget
-                                 : in_.mode == Mode::kBalanced ? kBalancedHostTarget
-                                                               : host_limit_;
+                                 : in_.mode == Mode::kMaxSpeed ? host_limit_
+                                                               : kBalancedHostTarget;
       host_target_ = std::min(preset, host_limit_);
     }
   }
@@ -159,7 +159,9 @@ class Planner {
   std::string auto_pin_refusal() const {
     if (in_.mode == Mode::kMinMemory) return "min_memory holds no copy";
     if (in_.caps.te_quantized) return {};
-    if (in_.mode != Mode::kMaxSpeed) return "balanced keeps the bf16 encoder streamed (te_host_pin on pins it)";
+    if (in_.mode != Mode::kMaxSpeed) {
+      return std::string(mode_name(in_.mode)) + " keeps the bf16 encoder streamed (te_host_pin on pins it)";
+    }
     if (in_.budgets.host_total == 0) return "machine RAM unknown";
     if (in_.budgets.host_total < kTeBf16PinMinRam) {
       return "the bf16 encoder is pinned only on machines with " + gib(kTeBf16PinMinRam) + " of RAM or more";
@@ -174,10 +176,11 @@ class Planner {
     if (in_.caps.te_pin == TeHostPin::kOff || !auto_pin_refusal().empty()) return false;
     return fits_pin_margin(c.host_without_cache + cache_bytes(c), system_limit_, in_.budgets.host_total);
   }
-  // The host-private target a candidate is held to: balanced keeps a pinned copy it may plan (a quantized encoder under
-  // kAuto, any under kOn) above its target; an explicit host budget is the target itself.
+  // The host-private target a candidate is held to: balanced and residency keep a pinned copy they may plan (a quantized
+  // encoder under kAuto, any under kOn) above their target; an explicit host budget is the target itself.
   std::size_t target_for(const Candidate& c) const {
-    const bool kept = in_.mode == Mode::kBalanced && in_.budgets.host_budget == 0 && pinned_te(c) &&
+    const bool balanced_like = in_.mode == Mode::kBalanced || in_.mode == Mode::kResidency;
+    const bool kept = balanced_like && in_.budgets.host_budget == 0 && pinned_te(c) &&
                       (in_.caps.te_quantized || in_.caps.te_pin == TeHostPin::kOn);
     return host_target_ + (kept ? s_.te_stream_bytes : 0);
   }
@@ -602,8 +605,8 @@ class Planner {
 
   std::size_t cache_preset() const {
     return in_.mode == Mode::kMinMemory ? kCacheMinMemory
-           : in_.mode == Mode::kBalanced ? kCacheBalanced
-                                         : kCacheMaxSpeed;
+           : in_.mode == Mode::kMaxSpeed ? kCacheMaxSpeed
+                                         : kCacheBalanced;
   }
   std::size_t cache_bytes(const Candidate& c) const {
     return std::max(kCacheFloor, std::min(cache_preset(), sat_sub(target_for(c), c.host_without_cache)));
@@ -619,7 +622,12 @@ class Planner {
     if (in_.mode == Mode::kMinMemory) {
       return {over_target, false, false, c.arena, host, c.time.total_s(), 0.0};
     }
-    return {over_target, c.parks(), c.dit.residency == DitResidency::kStreamed, 0, 0, c.time.total_s(),
+    // residency: the existing host-target, parking and whole-DiT filters stay, then more device-resident blocks win
+    // before time. Host-pinned cached blocks are not residency (they live in host_blocks, not resident_blocks).
+    const int device_resident = c.dit.residency == DitResidency::kStreamed ? c.dit.resident_blocks : s_.dit_blocks;
+    const std::size_t resident_order =
+        in_.mode == Mode::kResidency ? static_cast<std::size_t>(s_.dit_blocks - device_resident) : 0;
+    return {over_target, c.parks(), c.dit.residency == DitResidency::kStreamed, resident_order, 0, c.time.total_s(),
             static_cast<double>(c.arena)};
   }
 
@@ -829,9 +837,11 @@ class Planner {
     p.host_limit_bytes = host_limit_;
     p.time = c.time;
 
-    const char* objective = in_.mode == Mode::kMinMemory ? "least device memory"
-                            : in_.mode == Mode::kBalanced ? "least time within the budget"
-                                                          : "least time, larger host caches";
+    const char* objective =
+        in_.mode == Mode::kMinMemory   ? "least device memory"
+        : in_.mode == Mode::kMaxSpeed  ? "least time, larger host caches"
+        : in_.mode == Mode::kResidency ? "most device-resident DiT blocks, then least time within the budget"
+                                       : "least time within the budget";
     std::string e = std::string("Mode ") + mode_name(in_.mode) + " (" + objective + "), " + request_text() + ". Arena cap " +
                     gib(cap_) + " (" + budget_text() + "); host private target " + gib(host_target_) + ".";
     e += "\nDiT: " + describe_dit(c.dit) + ".";
@@ -965,6 +975,7 @@ const char* mode_name(Mode mode) {
     case Mode::kMinMemory: return "min_memory";
     case Mode::kBalanced: return "balanced";
     case Mode::kMaxSpeed: return "max_speed";
+    case Mode::kResidency: return "residency";
   }
   return "?";
 }
@@ -982,7 +993,8 @@ Mode parse_mode(std::string_view name) {
   if (name == "min_memory") return Mode::kMinMemory;
   if (name == "balanced") return Mode::kBalanced;
   if (name == "max_speed") return Mode::kMaxSpeed;
-  throw std::invalid_argument("mode must be min_memory, balanced or max_speed, got \"" + std::string(name) + "\"");
+  if (name == "residency") return Mode::kResidency;
+  throw std::invalid_argument("mode must be min_memory, balanced, max_speed or residency, got \"" + std::string(name) + "\"");
 }
 
 const char* te_host_pin_name(TeHostPin p) {
@@ -1225,6 +1237,28 @@ bool same_dit_residency(const DitPlan& a, const DitPlan& b) {
          a.host_blocks == b.host_blocks;
 }
 
+namespace {
+
+// The objective part of rank() that runs before time, reconstructed from a finished plan for prefer_held(): host
+// target, parking, whole-DiT versus streamed, then more device-resident blocks. Host-pinned cached blocks are not
+// residency. A smaller tuple is better; the residency mode only changes the last component.
+std::tuple<bool, bool, bool, int> residency_objective(const ExecutionPlan& p) {
+  const bool streamed = p.dit.residency == DitResidency::kStreamed;
+  const int resident = streamed ? p.dit.resident_blocks : 0;
+  return {p.host_private_bytes > p.host_held_target_bytes, p.dit.residency == DitResidency::kParked, streamed,
+          -resident};
+}
+
+const char* residency_difference(const std::tuple<bool, bool, bool, int>& better,
+                                 const std::tuple<bool, bool, bool, int>& worse) {
+  if (std::get<0>(better) != std::get<0>(worse)) return "stay under the host target";
+  if (std::get<1>(better) != std::get<1>(worse)) return "avoid parking the DiT";
+  if (std::get<2>(better) != std::get<2>(worse)) return "keep the whole DiT resident";
+  return "keep more device-resident DiT blocks";
+}
+
+}  // namespace
+
 ExecutionPlan prefer_held(const PlanInputs& inputs, ExecutionPlan fresh, const HeldDit& held, bool* kept) {
   if (kept != nullptr) *kept = false;
   if (same_dit_residency(fresh.dit, held.dit) && fresh.arena_bytes <= held.arena_bytes) return fresh;  // no reload
@@ -1251,6 +1285,21 @@ ExecutionPlan prefer_held(const PlanInputs& inputs, ExecutionPlan fresh, const H
     return fresh;  // the held host-cache set is no longer valid for this merge set; reload
   }
   if (!same_dit_residency(k.dit, held.dit) || k.arena_bytes > held.arena_bytes) return fresh;
+  if (inputs.mode == Mode::kResidency) {
+    const auto fresh_objective = residency_objective(fresh);
+    const auto kept_objective = residency_objective(k);
+    if (fresh_objective < kept_objective) {
+      fresh.explanation += std::string("\nReloads the DiT under the residency preference to ") +
+                           residency_difference(fresh_objective, kept_objective) + ".";
+      return fresh;
+    }
+    if (kept_objective < fresh_objective) {
+      k.explanation += std::string("\nKeeps the loaded DiT under the residency preference to ") +
+                       residency_difference(kept_objective, fresh_objective) + ".";
+      if (kept != nullptr) *kept = true;
+      return k;
+    }
+  }
   const double reload_s = Planner(inputs).load_seconds(fresh.dit);
   const double saved_s = k.time.total_s() - fresh.time.total_s();
   if (saved_s > reload_s) {

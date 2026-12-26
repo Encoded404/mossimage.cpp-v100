@@ -129,7 +129,7 @@ void expect_consistent(const ExecutionPlan& p) {
 }
 
 TEST(Planner, ModeNamesRoundTrip) {
-  for (const Mode m : {Mode::kMinMemory, Mode::kBalanced, Mode::kMaxSpeed}) EXPECT_EQ(parse_mode(mode_name(m)), m);
+  for (const Mode m : {Mode::kMinMemory, Mode::kBalanced, Mode::kMaxSpeed, Mode::kResidency}) EXPECT_EQ(parse_mode(mode_name(m)), m);
   EXPECT_THROW(parse_mode("fast"), std::invalid_argument);
   EXPECT_THROW(parse_mode(""), std::invalid_argument);
   EXPECT_STREQ(residency_name(DitResidency::kParked), "parked");
@@ -1387,6 +1387,72 @@ TEST(Planner, IntermediateResidentBlockCountBeatsEndpoints) {
   EXPECT_EQ(p.dit.resident_blocks, 2) << p.explanation;  // 0 and the maximum (4) are the old endpoints; 2 keeps the band
   EXPECT_EQ(p.vae.tile, 256) << p.explanation;
   EXPECT_NE(p.explanation.find("256 px row bands"), std::string::npos) << p.explanation;
+}
+
+// Workstream F: the default time objective keeps the faster smaller residency; the opt-in residency objective keeps
+// the larger device-resident block count even though its smaller decode band makes the estimate slower. Both plans
+// carry the pinned host cache, and the host-pinned blocks do not count as device residency.
+TEST(Planner, ResidencyPreferenceKeepsMoreResidentBlocksWithHostCache) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 2.4;
+  s.host_available_gib = 3.0;
+  s.host_now_gib = 0.8;
+  s.streaming = true;
+  s.dit_weights_cached = false;  // the host cache is offered
+  s.hardware = dev_box();
+  PlanInputs in = s.inputs();
+  in.shapes = int8_shapes();
+  in.budgets.host_total = gib(4.0);
+  in.request.steps = 4;  // keep the stream-copy saving small enough that the decode band dominates
+  in.caps.vae_decode_tflops = 0.0;
+  in.workspaces.decode_tiled = [](std::size_t budget) -> std::optional<TiledDecode> {
+    TiledDecode t;
+    if (budget >= (std::size_t{9} << 30) / 10) {  // 0.9 GiB: a large band
+      t.tile = 256;
+      t.bytes = std::size_t{7} << 27;  // 0.875 GiB
+      t.cost = 1.2;
+    } else {
+      t.tile = 64;
+      t.bytes = std::size_t{3} << 27;  // 0.375 GiB
+      t.cost = 3.8;
+    }
+    return t;
+  };
+  const ExecutionPlan time = plan(in);
+  expect_consistent(time);
+  ASSERT_EQ(time.dit.source, DitSource::kMixed) << time.explanation;
+  EXPECT_GT(time.dit.host_blocks, 0) << time.explanation;
+  in.mode = Mode::kResidency;
+  const ExecutionPlan occupancy = plan(in);
+  expect_consistent(occupancy);
+  ASSERT_EQ(occupancy.dit.source, DitSource::kMixed) << occupancy.explanation;
+  EXPECT_GT(occupancy.dit.host_blocks, 0) << occupancy.explanation;
+  EXPECT_GT(occupancy.dit.resident_blocks, time.dit.resident_blocks) << "time:\n" << time.explanation
+                                                                       << "\nresidency:\n" << occupancy.explanation;
+  EXPECT_GT(occupancy.time.total_s(), time.time.total_s()) << occupancy.explanation;
+  EXPECT_EQ(occupancy.mode, Mode::kResidency);
+  EXPECT_EQ(occupancy.host_target_bytes, time.host_target_bytes);
+  EXPECT_EQ(occupancy.host_limit_bytes, time.host_limit_bytes);
+  EXPECT_NE(occupancy.explanation.find("Mode residency (most device-resident DiT blocks"), std::string::npos)
+      << occupancy.explanation;
+  EXPECT_EQ(mi::json::parse(occupancy.to_json()).at("mode").as_string(), "residency");
+  // A loaded lower-residency plan must not win when the residency-preferred fresh plan is slower: prefer_held compares
+  // the residency objective before looking at time or the reload cost.
+  const HeldDit held{time.arena_bytes, time.dit, time.dit.graph_bytes};
+  bool kept = true;
+  const ExecutionPlan reused = prefer_held(in, occupancy, held, &kept);
+  EXPECT_FALSE(kept) << reused.explanation;
+  EXPECT_EQ(reused.dit.resident_blocks, occupancy.dit.resident_blocks);
+  EXPECT_GT(reused.dit.resident_blocks, held.dit.resident_blocks);
+  EXPECT_NE(reused.explanation.find("residency preference"), std::string::npos) << reused.explanation;
+  // Conversely a loaded higher-residency plan is kept against a lower-residency fresh plan.
+  const HeldDit held_high{occupancy.arena_bytes, occupancy.dit, occupancy.dit.graph_bytes};
+  bool kept_high = false;
+  const ExecutionPlan kept_plan = prefer_held(in, time, held_high, &kept_high);
+  EXPECT_TRUE(kept_high) << kept_plan.explanation;
+  EXPECT_EQ(kept_plan.dit.resident_blocks, occupancy.dit.resident_blocks);
 }
 
 // The VAE decode uses its own calibrated rate (Capabilities::vae_decode_tflops) instead of the dense-GEMM rate when one

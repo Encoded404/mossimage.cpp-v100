@@ -664,6 +664,7 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
     case MI_MODE_MIN_MEMORY: o.mode = planner::Mode::kMinMemory; break;
     case MI_MODE_BALANCED: o.mode = planner::Mode::kBalanced; break;
     case MI_MODE_MAX_SPEED: o.mode = planner::Mode::kMaxSpeed; break;
+    case MI_MODE_RESIDENCY: o.mode = planner::Mode::kResidency; break;
     default: unknown("mode", static_cast<int>(p.mode));
   }
   o.vram_budget = p.vram_budget_bytes != 0 ? budget_bytes(p.vram_budget_bytes, "vram_budget_bytes") : 0;

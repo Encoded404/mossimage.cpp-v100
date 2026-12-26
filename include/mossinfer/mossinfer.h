@@ -228,6 +228,7 @@ typedef enum mi_mode {
   MI_MODE_MIN_MEMORY = 0, /* smallest device peak, then host memory, then time */
   MI_MODE_BALANCED = 1,   /* least time among plans within the budgets (default) */
   MI_MODE_MAX_SPEED = 2,  /* least time, larger host target and embedding cache */
+  MI_MODE_RESIDENCY = 3,  /* balanced, but prefer more device-resident DiT blocks before time */
   MI_MODE_MAX_ENUM = 0x7fffffff
 } mi_mode;
 
