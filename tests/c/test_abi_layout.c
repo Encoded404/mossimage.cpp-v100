@@ -40,6 +40,7 @@ int main(void) {
   check("sizeof(mi_step_cache)", sizeof(mi_step_cache), 4);
   check("sizeof(mi_direct_io)", sizeof(mi_direct_io), 4);
   check("sizeof(mi_te_host_pin)", sizeof(mi_te_host_pin), 4);
+  check("sizeof(mi_dit_host_cache)", sizeof(mi_dit_host_cache), 4);
   check("sizeof(mi_dit_load_source)", sizeof(mi_dit_load_source), 4);
   check("sizeof(mi_load_io)", sizeof(mi_load_io), 4);
   check("sizeof(mi_file_kind)", sizeof(mi_file_kind), 4);
@@ -78,7 +79,7 @@ int main(void) {
   FIELD(mi_probe_info, cublaslt_path, 600);
   FIELD(mi_probe_info, cublaslt_error, 1112);
 
-  SIZE(mi_engine_params, 176);
+  SIZE(mi_engine_params, 184);
   FIELD(mi_engine_params, struct_size, 0);
   FIELD(mi_engine_params, model_path, 8);
   FIELD(mi_engine_params, model_format, 16);
@@ -109,6 +110,8 @@ int main(void) {
   FIELD(mi_engine_params, lora_pristine, 160);
   FIELD(mi_engine_params, lora_premerge, 164);
   FIELD(mi_engine_params, vram_driver_bytes, 168);
+  FIELD(mi_engine_params, dit_host_cache, 176);
+  FIELD(mi_engine_params, _reserved3, 180);
 
   SIZE(mi_progress, 56);
   FIELD(mi_progress, struct_size, 0);

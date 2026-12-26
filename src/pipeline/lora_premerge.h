@@ -1,7 +1,8 @@
 // File-backed merged DiT cache for runtime LoRAs: apply a LoRA stack to a single-file DiT once and keep the result
-// under <cache_dir>/lora/, so later loads stream it as any other merged DiT (no pristine host copy, no pinned host copy,
-// no per-step merge). The cache key covers the base file's identity, every adapter file's identity and strength, and
-// the merge-policy knobs; a missing or unreadable cache is rebuilt atomically.
+// under <cache_dir>/lora/, so later loads stream it as any other merged DiT (no pristine host copy, no mandatory pinned
+// merged copy, no per-step merge; optional streamed host caching follows the normal policy). The cache key covers the
+// base file's identity, every adapter file's identity and strength, and the merge-policy knobs; a missing or unreadable
+// cache is rebuilt atomically.
 #pragma once
 
 #include <cstddef>

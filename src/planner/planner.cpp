@@ -229,13 +229,25 @@ class Planner {
     return std::clamp(in_.caps.dit_required_host_blocks(resident_blocks), 0, s_.dit_blocks - resident_blocks);
   }
   bool optional_host_cache() const {
-    return in_.caps.dit_host_cache_optional && in_.mode != Mode::kMinMemory &&
-           (!r_.dit_weights_cached || in_.mode == Mode::kMaxSpeed);
+    if (!in_.caps.dit_host_cache_optional) return false;
+    switch (in_.caps.dit_host_cache_policy) {
+      case DitHostCache::kOff: return false;
+      case DitHostCache::kOn: return true;
+      case DitHostCache::kAuto:
+        return in_.mode != Mode::kMinMemory && (!r_.dit_weights_cached || in_.mode == Mode::kMaxSpeed);
+    }
+    return false;
   }
   bool host_pinned_offered() const {
-    return in_.caps.dit_host_pinned &&
-           ((!in_.caps.dit_file_source && !in_.caps.dit_host_cache) || !r_.dit_weights_cached ||
-            in_.mode == Mode::kMaxSpeed);
+    if (!in_.caps.dit_host_pinned) return false;
+    switch (in_.caps.dit_host_cache_policy) {
+      case DitHostCache::kOff: return false;
+      case DitHostCache::kOn: return true;
+      case DitHostCache::kAuto:
+        return (!in_.caps.dit_file_source && !in_.caps.dit_host_cache) || !r_.dit_weights_cached ||
+               in_.mode == Mode::kMaxSpeed;
+    }
+    return false;
   }
   // Choose the mixed source's hosted streamed-block count for `resident_blocks` next to `other_host` (everything in
   // host_private_bytes except the DiT's host-cache bytes). Mandatory blocks always count; optional pins stop at the
@@ -620,6 +632,11 @@ class Planner {
     const bool over_target = c.host_without_cache + cache_bytes(c) > target_for(c);
     const std::size_t host = c.host_without_cache + cache_bytes(c);
     if (in_.mode == Mode::kMinMemory) {
+      // Explicit ON trades host memory for time after the arena, like the other modes; AUTO/OFF keep min_memory's
+      // host-memory preference. The host target still comes first (over_target), so ON never leaves the budget.
+      if (in_.caps.dit_host_cache_policy == DitHostCache::kOn) {
+        return {over_target, false, false, c.arena, c.time.total_s(), host, 0.0};
+      }
       return {over_target, false, false, c.arena, host, c.time.total_s(), 0.0};
     }
     // residency: the existing host-target, parking and whole-DiT filters stay, then more device-resident blocks win
@@ -1011,6 +1028,22 @@ TeHostPin parse_te_host_pin(std::string_view name) {
   if (name == "on") return TeHostPin::kOn;
   if (name == "off") return TeHostPin::kOff;
   throw std::invalid_argument("text-encoder pinning must be auto, on or off, got \"" + std::string(name) + "\"");
+}
+
+const char* dit_host_cache_name(DitHostCache p) {
+  switch (p) {
+    case DitHostCache::kAuto: return "auto";
+    case DitHostCache::kOn: return "on";
+    case DitHostCache::kOff: return "off";
+  }
+  return "?";
+}
+
+DitHostCache parse_dit_host_cache(std::string_view name) {
+  if (name == "auto") return DitHostCache::kAuto;
+  if (name == "on") return DitHostCache::kOn;
+  if (name == "off") return DitHostCache::kOff;
+  throw std::invalid_argument("DiT host-cache pinning must be auto, on or off, got \"" + std::string(name) + "\"");
 }
 
 const char* residency_name(DitResidency r) {

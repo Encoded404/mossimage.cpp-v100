@@ -46,7 +46,7 @@ constexpr const char* kUsage =
     "                           [--eta X] [--s-noise X] [--dataspace <file>] [--no-metadata]\n"
     "                           [--mode min_memory|balanced|max_speed|residency] [--vram-budget GiB] [--vram-driver MiB] [--vram-reserve MiB]\n"
     "                           [--host-ram-budget GiB] [--cache-dir <dir>] [--then-prompt <text>]...\n"
-    "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off]\n"
+    "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off] [--dit-host-cache auto|on|off]\n"
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
     "                           --tier reference|high|turbo [--attention auto|exact|q8|q8_fp8|q8_fp16|...]\n"
     "                           [--preview <preview.png> [--preview-every N]] [--lora <file> [--lora-scale S]]...\n"
@@ -83,6 +83,9 @@ constexpr const char* kUsage =
     "--buffered-io forces buffered DiT loads, --direct-io direct I/O for every weight read (cold-cache behaviour).\n"
     "--te-host-pin (default auto) decides whether a text encoder kept in RAM may be pinned: auto where the machine has\n"
     "clearly the room, on whenever it fits, off never.\n"
+    "--dit-host-cache (default auto) decides whether streamed DiT blocks may keep an optional pinned host cache: auto uses\n"
+    "the mode/page-cache policy, on allows it in any mode and with warm files, off never adds optional host blocks\n"
+    "(merged-LoRA blocks still use their pinned copies). A premerged file follows the same policy.\n"
     "--attention overrides the tier's attention kernel (high, turbo: q8_fp8, or q8_fp16 on GPUs without FP8): exact\n"
     "(FlashAttention-2) or an 8-bit variant q8_fp8 (= q8), q8_fp16, q8_fp8_f32acc, q8_fp16_f32acc (lossy).\n"
     "--init-image (PNG or JPEG, EXIF orientation applied) runs img2img: the image is brought to the output size with\n"
@@ -118,7 +121,7 @@ constexpr const char* kUsage =
     "row then attends to the reference tokens (at most 16384 in all). Not with --slg-scale > 0; --skip-layers (the\n"
     "edit workflow's 22) skips only the rows, not the references.\n"
     "--lora-premerge merges a single-file DiT with the runtime LoRA(s) once into <cache_dir>/lora/ and loads that file:\n"
-    "the cache has no pristine or pinned host copy. Under host pressure the planner uses an existing cache in any mode\n"
+    "the cache has no pristine host copy. Under host pressure the planner uses an existing cache in any mode\n"
     "and builds one when the runtime merge path still exceeds the budget; --no-lora-premerge disables that automatic\n"
     "fallback. --mode min_memory starts without pristine LoRA bases; --mode residency keeps the balanced host policy but\n"
     "prefers more device-resident DiT blocks before time. --lora-pristine auto|keep|drop overrides whether\n"
@@ -487,6 +490,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--direct-io") options.direct_io = true;
       else if (f == "--buffered-io") options.dit_load_direct_io = false;
       else if (f == "--te-host-pin") options.te_host_pin = planner::parse_te_host_pin(v);
+      else if (f == "--dit-host-cache") options.dit_host_cache = planner::parse_dit_host_cache(v);
       else if (f == "--dit-blocks") options.block_path = moss_dit::parse_block_path(v);
       else if (f == "--dit") options.dit_file = path_arg(v, f);
       else if (f == "--te") options.text_encoder_file = path_arg(v, f);

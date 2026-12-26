@@ -77,7 +77,7 @@ static_assert(sizeof(mi_status) == 4 && sizeof(mi_mode) == 4 && sizeof(mi_model_
               sizeof(mi_noise_layout) == 4 && sizeof(mi_noise_source) == 4 && sizeof(mi_result_text_kind) == 4 &&
               sizeof(mi_message_kind) == 4 && sizeof(mi_mask_encoding) == 4 && sizeof(mi_resize_mode) == 4 &&
               sizeof(mi_image_mode) == 4 && sizeof(mi_step_cache) == 4 && sizeof(mi_direct_io) == 4 &&
-              sizeof(mi_te_host_pin) == 4 && sizeof(mi_dit_load_source) == 4 && sizeof(mi_load_io) == 4 &&
+              sizeof(mi_te_host_pin) == 4 && sizeof(mi_dit_host_cache) == 4 && sizeof(mi_dit_load_source) == 4 && sizeof(mi_load_io) == 4 &&
               sizeof(mi_file_kind) == 4 && sizeof(mi_file_text_kind) == 4,
               "C API enums are 32-bit");
 #define MI_LAYOUT(type, field, offset) static_assert(offsetof(type, field) == (offset), #type "." #field)
@@ -110,7 +110,7 @@ MI_LAYOUT(mi_probe_info, cublaslt_version, 592);
 MI_LAYOUT(mi_probe_info, _reserved1, 596);
 MI_LAYOUT(mi_probe_info, cublaslt_path, 600);
 MI_LAYOUT(mi_probe_info, cublaslt_error, 1112);
-static_assert(sizeof(mi_engine_params) == 176);
+static_assert(sizeof(mi_engine_params) == 184);
 MI_LAYOUT(mi_engine_params, struct_size, 0);
 MI_LAYOUT(mi_engine_params, model_path, 8);
 MI_LAYOUT(mi_engine_params, model_format, 16);
@@ -141,6 +141,8 @@ MI_LAYOUT(mi_engine_params, te_host_pin, 156);
 MI_LAYOUT(mi_engine_params, lora_pristine, 160);
 MI_LAYOUT(mi_engine_params, lora_premerge, 164);
 MI_LAYOUT(mi_engine_params, vram_driver_bytes, 168);
+MI_LAYOUT(mi_engine_params, dit_host_cache, 176);
+MI_LAYOUT(mi_engine_params, _reserved3, 180);
 static_assert(sizeof(mi_progress) == 56);
 MI_LAYOUT(mi_progress, struct_size, 0);
 MI_LAYOUT(mi_progress, phase, 8);
@@ -514,7 +516,8 @@ constexpr std::size_t kEngineParamsSizes[] = {offsetof(mi_engine_params, dit_fil
                                                offsetof(mi_engine_params, time_embedding_file),
                                                offsetof(mi_engine_params, certificate_dirs),
                                                offsetof(mi_engine_params, lora_pristine),
-                                               offsetof(mi_engine_params, vram_driver_bytes), sizeof(mi_engine_params)};
+                                               offsetof(mi_engine_params, vram_driver_bytes),
+                                               offsetof(mi_engine_params, dit_host_cache), sizeof(mi_engine_params)};
 constexpr std::size_t kGenParamsSizes[] = {offsetof(mi_gen_params, scheduler), offsetof(mi_gen_params, init_image),
                                             offsetof(mi_gen_params, control_adapter), offsetof(mi_gen_params, reference_images),
                                             offsetof(mi_gen_params, vision_images), offsetof(mi_gen_params, vision_start),
@@ -530,7 +533,7 @@ static_assert(kTierInfoSizes[0] == 32, "the 1.0.0 mi_tier_info");
 constexpr std::size_t kMemoryStatsSizes[] = {offsetof(mi_memory_stats, host_copy_bytes), sizeof(mi_memory_stats)};
 constexpr std::size_t kAccelInfoSizes[] = {offsetof(mi_accel_info, step_cache_threshold), sizeof(mi_accel_info)};
 static_assert(kEngineParamsSizes[2] == 136 && kEngineParamsSizes[3] == 160 && kEngineParamsSizes[4] == 168 &&
-                  kTimingsSizes[1] == 128 &&
+                  kEngineParamsSizes[5] == 176 && kTimingsSizes[1] == 128 &&
                   kMemoryStatsSizes[0] == 56 && kAccelInfoSizes[0] == 24,
               "the earlier layouts");
 static_assert(kEngineParamsSizes[0] == 80 && kGenParamsSizes[0] == 168 && kTimingsSizes[0] == 104, "the 0.1.0 layouts");
@@ -636,6 +639,7 @@ void check_reserved(const mi_engine_params& p) {
   check_reserved(p._reserved0, "mi_engine_params._reserved0");
   check_reserved(p._reserved1, "mi_engine_params._reserved1");
   check_reserved(p._reserved2, "mi_engine_params._reserved2");
+  check_reserved(p._reserved3, "mi_engine_params._reserved3");
 }
 
 void check_reserved(const mi_gen_params& p) {
@@ -674,6 +678,7 @@ mi_engine_params engine_params_defaults(std::size_t /*size*/ = sizeof(mi_engine_
   p.attention = MI_ATTENTION_DEFAULT;
   p.lora_pristine = MI_LORA_PRISTINE_AUTO;
   p.lora_premerge = MI_LORA_PREMERGE_AUTO;
+  p.dit_host_cache = MI_DIT_HOST_CACHE_AUTO;
   return p;
 }
 

@@ -74,7 +74,7 @@ extern "C" {
 /* ------------------------------------------------------------------------------------------------ version */
 
 #define MI_VERSION_MAJOR 2
-#define MI_VERSION_MINOR 4
+#define MI_VERSION_MINOR 5
 #define MI_VERSION_PATCH 0
 /* Incremented on every incompatible change of the binary interface (see the conventions above). */
 #define MI_ABI_VERSION 1
@@ -335,6 +335,17 @@ typedef enum mi_lora_premerge {
   MI_LORA_PREMERGE_MAX_ENUM = 0x7fffffff
 } mi_lora_premerge;
 
+/* Whether streamed DiT blocks may keep an optional pinned host cache (mi_engine_params.dit_host_cache). AUTOMATIC uses
+ * the mode and page-cache policy; ON allows it in every mode and with warm files; OFF never adds optional host blocks.
+ * Mandatory runtime-LoRA host blocks still use their pinned copies; a premerged file follows the same policy. A failed
+ * optional pin disables optional caching for that DiT source until a full unload or restart. */
+typedef enum mi_dit_host_cache {
+  MI_DIT_HOST_CACHE_AUTO = 0, /* default: the mode/page-cache policy */
+  MI_DIT_HOST_CACHE_ON = 1,   /* allow optional host blocks in any mode, warm or cold */
+  MI_DIT_HOST_CACHE_OFF = 2,  /* no optional host blocks or all-host pinned source */
+  MI_DIT_HOST_CACHE_MAX_ENUM = 0x7fffffff
+} mi_dit_host_cache;
+
 typedef struct mi_engine_params {
   size_t struct_size;
   const char* model_path;          /* required: bundle directory */
@@ -385,10 +396,13 @@ typedef struct mi_engine_params {
    * = automatic: use this process's measured device memory where available, else 512 MiB. Positive = explicit override.
    * This is separate from vram_reserve_bytes, which is additional unallocated headroom. */
   uint64_t vram_driver_bytes;
+  /* Fields after the 176-byte layout (2.5.0). */
+  mi_dit_host_cache dit_host_cache; /* default MI_DIT_HOST_CACHE_AUTO */
+  int32_t _reserved3;               /* must be 0 */
 } mi_engine_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_engine_params) of the
- * caller's header: 176, 168, 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
+ * caller's header: 184, 176, 168, 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
 MOSSINFER_API mi_status mi_engine_params_init(mi_engine_params* params, size_t struct_size);
 
 /* Creates an engine on `params->device_index`. Checks the parameters, the model path and that the component files exist

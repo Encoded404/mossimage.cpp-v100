@@ -317,10 +317,11 @@ struct PipelineOptions {
   std::filesystem::path time_embedding_file;
   bool lora_strict = false;  // lora::LoadOptions::strict: unknown LoRA keys and lossy merges are errors
   // A single-file DiT with runtime LoRAs can be merged once into <cache_dir>/lora/ and loaded from there: the cache
-  // streams as a normal merged DiT (no pristine or pinned host copy). The planner uses an existing cache in any mode
-  // and, when the runtime merge path exceeds the host budget, builds one automatically if `lora_premerge_auto` is on.
-  // `lora_premerge` forces this path (before planning) for callers that want a permanent merged file now. Ignored for a
-  // bundle directory, the control adapter's LoRA part, edit adapters and formats without a merge.
+  // streams as a normal merged DiT (no pristine host copy; optional streamed host caching follows the normal option).
+  // The planner uses an existing cache in any mode and, when the runtime merge path exceeds the host budget, builds one
+  // automatically if `lora_premerge_auto` is on. `lora_premerge` forces this path (before planning) for callers that
+  // want a permanent merged file now. Ignored for a bundle directory, the control adapter's LoRA part, edit adapters
+  // and formats without a merge.
   bool lora_premerge = false;
   bool lora_premerge_auto = true;
   LoraPristine lora_pristine = LoraPristine::kAuto;
@@ -328,6 +329,10 @@ struct PipelineOptions {
   // (default) where the machine clearly has the room, on whenever it fits the host limit, off never. A pinned copy
   // whose allocation fails falls back to streaming (Result::te_note says so).
   planner::TeHostPin te_host_pin = planner::TeHostPin::kAuto;
+  // Whether a streamed DiT may keep optional streamed blocks in a pinned host cache: auto (default: the mode/page-cache
+  // policy), on (any mode, warm or cold), off (no optional host blocks; mandatory merged-LoRA host blocks still stream
+  // from their pinned copies). A failed optional pin disables it for that source until a full unload/restart.
+  planner::DitHostCache dit_host_cache = planner::DitHostCache::kAuto;
   // Quality tier and attention kernel (planner::resolve_tier: what each tier runs and refuses; unset attention: the
   // tier's default). The public interfaces (C API, CLI, moss-server) make the caller choose the tier.
   planner::Tier tier = planner::Tier::kReference;

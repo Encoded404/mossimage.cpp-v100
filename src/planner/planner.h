@@ -65,6 +65,13 @@ enum class TeHostPin { kAuto, kOn, kOff };
 const char* te_host_pin_name(TeHostPin p);  // "auto", "on", "off"
 TeHostPin parse_te_host_pin(std::string_view name);  // std::invalid_argument for anything else
 
+// Whether a streamed DiT may keep optional streamed blocks in a pinned host cache (partial kMixed or all-host kHostPinned).
+// kAuto: the mode/page-cache policy below; kOn: allow in every mode and with warm files; kOff: no optional host blocks
+// (mandatory runtime-LoRA host blocks still stream from their pinned copies, and file sources keep their reader rings).
+enum class DitHostCache { kAuto, kOn, kOff };
+const char* dit_host_cache_name(DitHostCache p);  // "auto", "on", "off"
+DitHostCache parse_dit_host_cache(std::string_view name);  // std::invalid_argument for anything else
+
 enum class Mode { kMinMemory, kBalanced, kMaxSpeed, kResidency };
 const char* mode_name(Mode mode);
 // "min_memory", "balanced", "max_speed" or "residency"; throws std::invalid_argument otherwise.
@@ -328,6 +335,8 @@ struct Capabilities {
   // Whether the non-mandatory part of that host cache may be planned; false after a failed optional pin until a full
   // unload/restart. Mandatory (LoRA) blocks still use dit_host_cache/dit_required_host_blocks.
   bool dit_host_cache_optional = true;
+  // The caller's auto/on/off policy for optional host blocks. kOff also removes the all-host kHostPinned source.
+  DitHostCache dit_host_cache_policy = DitHostCache::kAuto;
   // How many streamed blocks must be hosted for `resident_blocks` (runtime-LoRA merged blocks that stay streamed).
   std::function<int(int resident_blocks)> dit_required_host_blocks;
   // kMixed: total private host bytes for `host_blocks` hosted streamed blocks of `resident_blocks` (pinned copies plus

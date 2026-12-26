@@ -55,18 +55,23 @@ kept for in-place re-merges, and the pinned host copy of streamed blocks that ca
   blocks as fit in the mode's remaining host target and the system's available-memory headroom;
   the rest keep reading the weight files through the normal reader rings. `balanced`,
   `residency` and `max_speed` use it when the files are cold (and `max_speed` even when they are
-  warm), `min_memory` adds no optional cache, and blocks with merged adapters always use their pinned
-  copy. Optional pinning is disabled for a DiT source after a failed pinned allocation until
-  `release_device_memory(false)` or a restart. A fully merged full-DiT LoRA still needs its pinned
-  copy unless one of the other two paths applies.
+  warm), `min_memory` adds no optional cache under `auto`, and blocks with merged adapters always use their pinned
+  copy. `--dit-host-cache auto|on|off` (server `dit_host_cache`, C ABI `dit_host_cache`, environment
+  `MI_DIT_HOST_CACHE`) controls this explicitly: `auto` keeps the mode/page-cache policy, `on` allows
+  optional host blocks in every mode and with warm files, and `off` never adds optional host blocks
+  (or the all-host pinned source); merged-LoRA blocks still use their pinned copies. Optional pinning
+  is disabled for a DiT source after a failed pinned allocation until `release_device_memory(false)` or
+  a restart. A fully merged full-DiT LoRA still needs its pinned copy unless one of the other two
+  paths applies.
 - **A premerged single-file DiT is used under pressure in any mode, or on request.** `--lora-premerge` forces the
   merge into `<cache-dir>/lora/` before planning. Otherwise the planner evaluates an existing cache in every mode and,
   when the runtime-merge plans still exceed the host budget, builds one automatically on a real run if
   `lora_premerge_auto` is on (the default); `--no-lora-premerge` disables that automatic path. Automatic premerge is
   limited to single-file DiTs whose runtime LoRA stack is all merged (no side branches), with no control or edit
   adapter. The cache key covers the base file, every adapter file and strength, and the merge-policy knobs; the file is
-  written atomically and then loaded as a normal file-streamed DiT, so the runtime run keeps neither pristine weights
-  nor a pinned merged copy. A cache hit skips the merge entirely. The option is ignored for bundle directories, INT4 /
+  written atomically and then loaded as a normal file-streamed DiT, so the runtime run keeps
+  neither pristine weights nor a mandatory pinned merged copy; its streamed blocks follow the same
+  optional host-cache policy (`--dit-host-cache`). A cache hit skips the merge entirely. The option is ignored for bundle directories, INT4 /
   NVFP4 bases, edit adapters (whose metadata marks them edit-capable), the control adapter's LoRA part, and a cache
   directory that cannot be used; those keep the normal runtime path. The first run copies the base file once (about the
   5.04 GB INT8 DiT on the V100 workflow), so leave disk space for one cached file per LoRA set and strength. A plan-only
@@ -76,10 +81,10 @@ The premerge cache is also the practical form of the usual fix for a fixed LoRA 
 (either with this cache or with `moss-infer quantize ... --lora` from a bf16 source), then run without `--lora`.
 Changing strengths needs a different cache entry or a fresh bake.
 
-Callers that cannot set the C ABI fields or CLI flags can use environment defaults: `MI_LORA_PRISTINE=auto|keep|drop`
-and `MI_LORA_PREMERGE=auto|force|off`. They apply only while the corresponding option is still the automatic default;
-an explicit `--lora-pristine keep|drop`, `--lora-premerge`, `--no-lora-premerge`, or C ABI `KEEP`/`DROP`/`FORCE`/`OFF`
-wins.
+Callers that cannot set the C ABI fields or CLI flags can use environment defaults: `MI_LORA_PRISTINE=auto|keep|drop`,
+`MI_LORA_PREMERGE=auto|force|off`, and `MI_DIT_HOST_CACHE=auto|on|off`. They apply only while the corresponding option
+is still the automatic default; an explicit non-AUTO `--lora-pristine keep|drop`, `--lora-premerge`,
+`--no-lora-premerge`, `--dit-host-cache on|off`, or C ABI `KEEP`/`DROP`/`FORCE`/`OFF`/`ON`/`OFF` wins.
 
 ### Block base (`int8_block`)
 

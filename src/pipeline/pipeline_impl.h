@@ -538,8 +538,8 @@ struct Pipeline::Impl {
   MemoryStats* mem = nullptr;
 
   // Environment fallbacks for callers that cannot set the newer C ABI fields: only when the corresponding option is
-  // still its automatic default. Explicit KEEP/DROP/FORCE/OFF settings always win.
-  static void apply_lora_policy_env(PipelineOptions& o) {
+  // still its automatic default. Explicit non-AUTO settings always win.
+  static void apply_policy_env(PipelineOptions& o) {
     if (o.lora_pristine == LoraPristine::kAuto) {
       const char* v = std::getenv("MI_LORA_PRISTINE");
       if (v != nullptr && *v != '\0') {
@@ -562,10 +562,20 @@ struct Pipeline::Impl {
         }
       }
     }
+    if (o.dit_host_cache == planner::DitHostCache::kAuto) {
+      const char* v = std::getenv("MI_DIT_HOST_CACHE");
+      if (v != nullptr && *v != '\0') {
+        try {
+          o.dit_host_cache = planner::parse_dit_host_cache(v);
+        } catch (const std::invalid_argument&) {
+          throw std::invalid_argument("MI_DIT_HOST_CACHE: expected auto, on or off");
+        }
+      }
+    }
   }
 
   explicit Impl(PipelineOptions o) : options(std::move(o)) {
-    apply_lora_policy_env(options);
+    apply_policy_env(options);
     check_option_paths(options);  // before the cache folder or a time embedding is touched
     free_at_start = runtime::DeviceArena::free_device_bytes();
     if (options.embedding_cache) {

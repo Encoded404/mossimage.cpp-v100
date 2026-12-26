@@ -65,6 +65,7 @@ struct Scenario {
   bool te_cached = false;
   bool host_pinned = false;     // the DiT streamer can hold a pinned host copy
   bool host_cache = true;       // the DiT streamer can pin a planned subset of its streamed blocks
+  DitHostCache host_cache_policy = DitHostCache::kAuto;
   bool dit_weights_cached = true;  // the page cache holds the DiT's weight files
   HardwareProfile hardware;
 
@@ -99,6 +100,7 @@ struct Scenario {
     in.caps.dit_host_pinned = host_pinned;
     in.caps.dit_host_cache = host_cache;
     in.caps.dit_host_cache_optional = true;
+    in.caps.dit_host_cache_policy = host_cache_policy;
     if (host_cache) {
       const std::size_t ring = in.caps.dit_ring_bytes;
       const std::size_t block = s.dit_block_bytes;
@@ -1030,6 +1032,73 @@ TEST(Planner, HostCacheWithPinnedTextEncoderStaysWithinSystemLimit) {
   ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
   EXPECT_GT(p.dit.host_blocks, 0) << p.explanation;
   EXPECT_LE(p.host_private_bytes, p.host_limit_bytes) << p.explanation;
+}
+
+// The explicit auto/on/off policy: off removes both the partial and all-host optional sources (mandatory LoRA host
+// blocks remain), on allows the partial cache in min_memory and with warm files.
+TEST(Planner, HostCachePolicyAutoOnOff) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 7.3;
+  s.streaming = true;
+  s.hardware = dev_box();
+  s.host_available_gib = 4.0;
+  s.host_now_gib = 1.0;
+  s.dit_weights_cached = false;
+  s.host_cache_policy = DitHostCache::kOff;
+  ExecutionPlan p = plan(s.inputs());
+  expect_consistent(p);
+  ASSERT_EQ(p.dit.source, DitSource::kFile) << p.explanation;
+  EXPECT_EQ(p.dit.host_blocks, 0);
+  s.host_pinned = true;  // the all-host source is optional host caching too
+  p = plan(s.inputs());
+  EXPECT_EQ(p.dit.source, DitSource::kFile) << p.explanation;
+  s.host_pinned = false;
+  s.dit_weights_cached = true;
+  s.host_cache_policy = DitHostCache::kOn;  // balanced normally leaves warm files alone
+  p = plan(s.inputs());
+  expect_consistent(p);
+  ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_GT(p.dit.host_blocks, 0) << p.explanation;
+  s.mode = Mode::kMinMemory;
+  s.dit_weights_cached = false;
+  p = plan(s.inputs());
+  expect_consistent(p);
+  ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_GT(p.dit.host_blocks, 0) << p.explanation;
+  // Off still keeps mandatory merged-LoRA blocks pinned and streamed.
+  s.mode = Mode::kBalanced;
+  s.host_cache_policy = DitHostCache::kOff;
+  PlanInputs in = s.inputs();
+  in.caps.dit_file_source = false;
+  in.caps.dit_required_host_blocks = [](int) { return 2; };
+  p = plan(in);
+  expect_consistent(p);
+  ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_GE(p.dit.host_blocks, 2) << p.explanation;
+}
+
+// A premerged LoRA file is an ordinary file source with no mandatory host blocks; its optional cache can be planned.
+TEST(Planner, PremergeFileCanUseHostCache) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 7.3;
+  s.streaming = true;
+  s.hardware = dev_box();
+  s.dit_weights_cached = false;
+  s.host_available_gib = 4.0;
+  s.host_now_gib = 1.0;
+  s.host_pinned = true;  // the ordinary all-host source is available too
+  PlanInputs in = s.inputs();
+  in.caps.dit_file_source = true;
+  in.caps.dit_required_host_blocks = [](int) { return 0; };
+  const ExecutionPlan p = plan(in);
+  expect_consistent(p);
+  ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_GT(p.dit.host_blocks, 0) << p.explanation;
+  EXPECT_LT(p.dit.host_blocks, moss_shapes().dit_blocks - p.dit.resident_blocks) << p.explanation;
 }
 
 // A merged runtime-LoRA block streams from a pinned host copy while the unmerged blocks keep reading the files. The

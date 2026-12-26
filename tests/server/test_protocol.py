@@ -302,7 +302,7 @@ class CpuProtocolTest(ProtocolTestBase):
                                                "references": True, "check": True, "components": True,
                                                "vision_references": True, "vision_guidance": True})
         self.assertEqual(set(res["values"]), {"mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin",
-                                              "sampler", "scheduler", "noise_layout", "noise_source", "resize",
+                                              "dit_host_cache", "sampler", "scheduler", "noise_layout", "noise_source", "resize",
                                               "mask_encoding", "step_cache", "lora_placement", "guidance", "output",
                                               "dtype"})
         self.assertEqual(res["values"]["tier"], ["reference", "high", "turbo"])  # exactly the accepted names
@@ -706,7 +706,9 @@ class CpuProtocolTest(ProtocolTestBase):
         bad = [({"dit_direct_io": "on"}, '"dit_direct_io" must be "auto", "buffered" or "direct"'),
                ({"dit_direct_io": True}, '"dit_direct_io" must be a string'),
                ({"te_host_pin": "pinned"}, '"te_host_pin" must be "auto", "on" or "off"'),
-               ({"te_host_pin": 1}, '"te_host_pin" must be a string')]
+               ({"te_host_pin": 1}, '"te_host_pin" must be a string'),
+               ({"dit_host_cache": "pinned"}, '"dit_host_cache" must be "auto", "on" or "off"'),
+               ({"dit_host_cache": 1}, '"dit_host_cache" must be a string')]
         for i, (params, message) in enumerate(bad):
             r = self.server.call("load", dict(params, model=missing, tier="reference"), id=i)
             self.assertError(r, "invalid_params", i)
@@ -717,6 +719,7 @@ class CpuProtocolTest(ProtocolTestBase):
                                    {"certificate_dirs": "x"}, {"certificate_dirs": None}, {"dit_direct_io": "auto"},
                                    {"dit_direct_io": "buffered"}, {"dit_direct_io": "direct", "direct_io": True},
                                    {"te_host_pin": "auto"}, {"te_host_pin": "on"}, {"te_host_pin": "off"},
+                                   {"dit_host_cache": "auto"}, {"dit_host_cache": "on"}, {"dit_host_cache": "off"},
                                    {"dit_direct_io": None})):
             r = self.server.call("load", dict(extra, model=missing, tier="reference"), id="ok%d" % i)
             self.assertError(r, "invalid_argument", "ok%d" % i)
@@ -840,7 +843,7 @@ class CpuProtocolTest(ProtocolTestBase):
         """Every value hello lists passes the server's validation; a value it does not list is refused, and the
         refusal names exactly the listed values."""
         values = self.server.call("hello")["result"]["values"]
-        load_params = ("mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin")
+        load_params = ("mode", "block_path", "tier", "attention", "dit_direct_io", "te_host_pin", "dit_host_cache")
         missing = os.path.join(self.tmp, "missing")
         base = {"prompt": "a cat", "output": os.path.join(self.tmp, "x.png")}
         ds = os.path.join(self.tmp, "dataspace.safetensors")

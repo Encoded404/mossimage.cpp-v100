@@ -225,6 +225,9 @@ TEST(CApi, DefaultsMirrorThePipeline) {
   EXPECT_EQ(e.lora_premerge, MI_LORA_PREMERGE_AUTO);
   EXPECT_FALSE(o.lora_premerge);
   EXPECT_TRUE(o.lora_premerge_auto);
+  EXPECT_EQ(e.dit_host_cache, MI_DIT_HOST_CACHE_AUTO);
+  EXPECT_EQ(o.dit_host_cache, mi::planner::DitHostCache::kAuto);
+  EXPECT_EQ(e._reserved3, 0);
   EXPECT_EQ(e._reserved2, 0);
   EXPECT_EQ(e.time_embedding_file, nullptr);
   EXPECT_TRUE(o.time_embedding_file.empty());
@@ -377,6 +380,11 @@ TEST(CApi, EnumsMapToThePipeline) {
   e.lora_premerge = MI_LORA_PREMERGE_OFF;
   EXPECT_FALSE(mi::api::to_options(e).lora_premerge);
   EXPECT_FALSE(mi::api::to_options(e).lora_premerge_auto);
+  e = engine_defaults();
+  e.dit_host_cache = MI_DIT_HOST_CACHE_ON;
+  EXPECT_EQ(mi::api::to_options(e).dit_host_cache, mi::planner::DitHostCache::kOn);
+  e.dit_host_cache = MI_DIT_HOST_CACHE_OFF;
+  EXPECT_EQ(mi::api::to_options(e).dit_host_cache, mi::planner::DitHostCache::kOff);
 }
 
 // The 0.1 sizes (mi_engine_params 80, mi_gen_params 168) are accepted: init fills only that prefix, and the library
@@ -435,7 +443,7 @@ TEST(CApi, OldStructSizes) {
   EXPECT_NE(last_error().find("_reserved2"), std::string::npos) << last_error();
   for (const std::size_t bad : {kEngine01 - 8, kEngine01 + 8, sizeof e + 8}) {
     EXPECT_EQ(mi_engine_params_init(&e, bad), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("80, 120, 136, 160, 168 or 176"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("80, 120, 136, 160, 168, 176 or 184"), std::string::npos) << last_error();
   }
   // The 160-byte 2.0 layout has no LoRA policy fields: init writes only its prefix and create reads only that prefix
   // (the garbage tail's unknown enum values are not seen; the new fields take their automatic defaults).
@@ -453,6 +461,16 @@ TEST(CApi, OldStructSizes) {
   ASSERT_EQ(mi_engine_params_init(&e, 168), MI_OK) << last_error();
   bytes = reinterpret_cast<const unsigned char*>(&e);
   for (std::size_t i = 168; i < sizeof e; ++i) ASSERT_EQ(bytes[i], 0x5a) << "byte " << i << " written";
+  e.model_path = missing.c_str();
+  engine = nullptr;
+  EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_NE(last_error().find("not found"), std::string::npos) << last_error();
+  EXPECT_EQ(engine, nullptr);
+  // The 176-byte 2.4 layout has no DiT host-cache policy: its tail is ignored and the new field takes the automatic default.
+  std::memset(&e, 0x5a, sizeof e);
+  ASSERT_EQ(mi_engine_params_init(&e, 176), MI_OK) << last_error();
+  bytes = reinterpret_cast<const unsigned char*>(&e);
+  for (std::size_t i = 176; i < sizeof e; ++i) ASSERT_EQ(bytes[i], 0x5a) << "byte " << i << " written";
   e.model_path = missing.c_str();
   engine = nullptr;
   EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
@@ -1074,6 +1092,8 @@ TEST(CApi, InvalidEngineParams) {
        MI_ERR_INVALID_ARGUMENT, "lora_pristine"},
       {"unknown lora premerge", with([](mi_engine_params& p) { p.lora_premerge = static_cast<mi_lora_premerge>(5); }),
        MI_ERR_INVALID_ARGUMENT, "lora_premerge"},
+      {"unknown dit host cache", with([](mi_engine_params& p) { p.dit_host_cache = static_cast<mi_dit_host_cache>(5); }),
+       MI_ERR_INVALID_ARGUMENT, "dit_host_cache"},
       {"unknown block path", with([](mi_engine_params& p) { p.block_path = static_cast<mi_block_path>(4); }),
        MI_ERR_INVALID_ARGUMENT, "block_path: unknown value 4"},
       {"block path max enum", with([](mi_engine_params& p) { p.block_path = MI_BLOCK_PATH_MAX_ENUM; }),
@@ -1145,6 +1165,12 @@ TEST(CApi, ReservedFieldsMustBeZero) {
   EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
   EXPECT_EQ(engine, nullptr);
   EXPECT_NE(last_error().find("mi_engine_params._reserved2"), std::string::npos) << last_error();
+  e._reserved2 = 0;
+  EXPECT_EQ(e._reserved3, 0);
+  e._reserved3 = 7;
+  EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_EQ(engine, nullptr);
+  EXPECT_NE(last_error().find("mi_engine_params._reserved3"), std::string::npos) << last_error();
 
   // Output structs come back with their padding zeroed, whatever the caller left in it.
   mi_probe_info info;
@@ -2350,6 +2376,10 @@ TEST(CApi, EngineParams110Fields) {
        "te_host_pin: unknown value 3"},
       {"te_host_pin MAX_ENUM", [](mi_engine_params& p) { p.te_host_pin = MI_TE_HOST_PIN_MAX_ENUM; },
        "te_host_pin: unknown value 2147483647"},
+      {"dit_host_cache 3", [](mi_engine_params& p) { p.dit_host_cache = static_cast<mi_dit_host_cache>(3); },
+       "dit_host_cache: unknown value 3"},
+      {"dit_host_cache MAX_ENUM", [](mi_engine_params& p) { p.dit_host_cache = MI_DIT_HOST_CACHE_MAX_ENUM; },
+       "dit_host_cache: unknown value 2147483647"},
   };
   for (const Case& c : cases) {
     mi_engine_params p = engine_defaults();
@@ -2381,7 +2411,7 @@ TEST(CApi, EngineParams110Fields) {
   EXPECT_EQ(engine, nullptr);
   old.struct_size = kEngine100 + 8;
   EXPECT_EQ(mi_engine_create(&old, &engine), MI_ERR_ABI_MISMATCH);
-  EXPECT_NE(last_error().find("80, 120, 136, 160, 168 or 176"), std::string::npos) << last_error();
+  EXPECT_NE(last_error().find("80, 120, 136, 160, 168, 176 or 184"), std::string::npos) << last_error();
 }
 
 // mi_timings, mi_memory_stats and mi_accel_info grew in 1.1: the current sizes get every field, the earlier sizes (128,

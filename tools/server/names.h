@@ -111,6 +111,13 @@ inline constexpr Name<mi_te_host_pin> kTeHostPinNames[] = {
     {"off", MI_TE_HOST_PIN_OFF},
 };
 
+// planner::dit_host_cache_name()'s spellings.
+inline constexpr Name<mi_dit_host_cache> kDitHostCacheNames[] = {
+    {"auto", MI_DIT_HOST_CACHE_AUTO},
+    {"on", MI_DIT_HOST_CACHE_ON},
+    {"off", MI_DIT_HOST_CACHE_OFF},
+};
+
 // accel::step_cache_name()'s spellings.
 inline constexpr Name<mi_step_cache> kStepCacheNames[] = {
     {"off", MI_STEP_CACHE_OFF},
@@ -158,6 +165,7 @@ inline constexpr auto kTiers = names_of(kTierNames);
 inline constexpr auto kAttentions = names_of(kAttentionNames);
 inline constexpr auto kDitDirectIos = names_of(kDitDirectIoNames);
 inline constexpr auto kTeHostPins = names_of(kTeHostPinNames);
+inline constexpr auto kDitHostCaches = names_of(kDitHostCacheNames);
 inline constexpr auto kSamplers = names_of(kSamplerNames);
 inline constexpr auto kSchedulers = names_of(kSchedulerNames);
 inline constexpr auto kNoiseLayouts = names_of(kNoiseLayoutNames);
@@ -171,7 +179,7 @@ inline constexpr auto kStepOutputs = names_of(kStepOutputNames);
 inline constexpr auto kDtypes = names_of(kDtypeNames);
 }  // namespace detail
 
-// The parameter each table validates, for hello's "values": load's (mode .. te_host_pin), then generate's and
+// The parameter each table validates, for hello's "values": load's (mode .. dit_host_cache), then generate's and
 // preload's (sampler .. lora_placement), then the component methods' (run_begin's guidance and output,
 // conditioning_import's dtype).
 struct ValueTable {
@@ -185,6 +193,7 @@ inline constexpr ValueTable kValueTables[] = {
     {"attention", detail::kAttentions},
     {"dit_direct_io", detail::kDitDirectIos},
     {"te_host_pin", detail::kTeHostPins},
+    {"dit_host_cache", detail::kDitHostCaches},
     {"sampler", detail::kSamplers},
     {"scheduler", detail::kSchedulers},
     {"noise_layout", detail::kNoiseLayouts},

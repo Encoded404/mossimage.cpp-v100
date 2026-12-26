@@ -169,6 +169,15 @@ TEST(ServerJson, EnumNamesAreThePipelines) {
     EXPECT_EQ(mi::planner::te_host_pin_name(pins[i++]), n.name);
   }
   EXPECT_EQ(i, 3);
+  const mi::planner::DitHostCache caches[] = {mi::planner::DitHostCache::kAuto, mi::planner::DitHostCache::kOn,
+                                              mi::planner::DitHostCache::kOff};
+  i = 0;
+  for (const auto& n : mi::server::kDitHostCacheNames) {
+    EXPECT_EQ(static_cast<int>(n.value), i);
+    EXPECT_EQ(mi::planner::parse_dit_host_cache(n.name), caches[i]) << n.name;
+    EXPECT_EQ(mi::planner::dit_host_cache_name(caches[i++]), n.name);
+  }
+  EXPECT_EQ(i, 3);
   i = 0;
   for (const auto& n : mi::server::kDitDirectIoNames) EXPECT_EQ(static_cast<int>(n.value), i++);  // the server's own names
   EXPECT_EQ(i, 3);
@@ -210,7 +219,7 @@ TEST(ServerJson, HelloValuesAreTheTables) {
     ASSERT_EQ(listed.size(), std::size(table));
     for (std::size_t i = 0; i < listed.size(); ++i) EXPECT_EQ(listed[i], table[i].name);
   };
-  ASSERT_EQ(std::size(s::kValueTables), 17u);
+  ASSERT_EQ(std::size(s::kValueTables), 18u);
   for (const s::ValueTable& t : s::kValueTables) {
     SCOPED_TRACE(t.param);
     if (t.param == "mode") same(t.names, s::kModeNames);
@@ -219,6 +228,7 @@ TEST(ServerJson, HelloValuesAreTheTables) {
     else if (t.param == "attention") same(t.names, s::kAttentionNames);
     else if (t.param == "dit_direct_io") same(t.names, s::kDitDirectIoNames);
     else if (t.param == "te_host_pin") same(t.names, s::kTeHostPinNames);
+    else if (t.param == "dit_host_cache") same(t.names, s::kDitHostCacheNames);
     else if (t.param == "sampler") same(t.names, s::kSamplerNames);
     else if (t.param == "scheduler") same(t.names, s::kSchedulerNames);
     else if (t.param == "noise_layout") same(t.names, s::kNoiseLayoutNames);

@@ -1237,7 +1237,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     }
     r.lora_notes.push_back("runtime LoRA(s) premerged into " + util::path_utf8(premerge->file) + " (" +
                            (premerge->reused ? "cache hit" : "cache miss, merged now") +
-                           "); the DiT streams from that file with no pristine or pinned host copy");
+                           "); the DiT streams from that file with no pristine host copy; streamed blocks follow the host-cache policy");
   }
   return {&b, &src, &tes, &vs, ctl, merge_key, req.loras, req.control.enabled()};
 }
@@ -1413,6 +1413,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
   }
   in.caps.dit_host_cache = true;
   in.caps.dit_host_cache_optional = !src.host_cache_failed;
+  in.caps.dit_host_cache_policy = m.options.dit_host_cache;
   if (src.host_cache_failed) {
     r.dit_note = "optional DiT host-cache pinning disabled after a failed pinned allocation (until "
                  "release_device_memory(false) or a restart)";
@@ -1595,12 +1596,23 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
       cand.in.workspaces.host_buffers = host_buffers_base;
     }
     if (policy == Policy::kPremerge) {
-      // A premerged file is an ordinary merged DiT: all blocks come from that file, and the host pins nothing.
+      // A premerged file is an ordinary merged DiT: it has the same block shapes as the base, uses the normal optional
+      // host-cache policy, and has no mandatory runtime-LoRA host blocks. The host-cache failure state belongs to the
+      // cache file's own source (looked up without opening a missing probe).
+      const auto cached = m.dit_sources.find(file_key(premerge_probe->file));
+      const bool premerge_cache_failed = cached != m.dit_sources.end() && cached->second->host_cache_failed;
       cand.in.caps.dit_file_source = true;
-      cand.in.caps.dit_host_cache = false;
-      cand.in.caps.dit_host_pinned = false;
-      cand.in.caps.dit_required_host_blocks = {};
-      cand.in.caps.dit_host_bytes = {};
+      cand.in.caps.dit_host_cache = true;
+      cand.in.caps.dit_host_pinned = !premerge_cache_failed;
+      cand.in.caps.dit_host_cache_optional = !premerge_cache_failed;
+      cand.in.caps.dit_required_host_blocks = [](int) { return 0; };
+      cand.in.caps.dit_host_bytes = [index = src.index](int resident_blocks, int host_blocks) {
+        moss_dit::Residency res;
+        res.resident_blocks = resident_blocks;
+        res.source = moss_dit::StreamSource::kMixed;
+        res.host_blocks = moss_dit::host_block_mask(resident_blocks, host_blocks);
+        return moss_dit::BlockWeights::host_bytes(*index, res);
+      };
       cand.premerge = premerge_probe;
     }
     try {
@@ -1695,6 +1707,12 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
         r.dit_format = merged.format;
         r.dit_baked_edit = merged.baked_edit;
         r.loras = built->reports;
+        if (merged.host_cache_failed) {
+          r.dit_note = "optional DiT host-cache pinning disabled after a failed pinned allocation (until "
+                       "release_device_memory(false) or a restart)";
+        } else if (r.dit_note.rfind("optional DiT host-cache pinning disabled", 0) == 0) {
+          r.dit_note.clear();  // the base source's failure does not belong to the selected premerged file
+        }
         if (m.lora_stack) m.lora_stack.reset();
         if (m.lora_sb) m.lora_sb.reset();
         if (m.dit_host) {
@@ -1703,7 +1721,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
         }
         r.lora_notes.push_back("LoRA premerge: merged into " + util::path_utf8(built->file) + " (" +
                                (built->reused ? "cache hit" : "cache miss, merged now") +
-                               "); the DiT streams from that file with no pristine or pinned host copy");
+                               "); the DiT streams from that file with no pristine host copy; streamed blocks follow the host-cache policy");
         lora_explanation += "\nLoRA: premerged into " + util::path_utf8(built->file) + ".";
       }
     }

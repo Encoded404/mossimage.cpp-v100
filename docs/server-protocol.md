@@ -143,7 +143,7 @@ The server's environment steers the search: `MOSSINFER_CUDA_LIBS` (`auto`: the b
 | `check` | `MI_CAP_CHECK` | true | the `check` method |
 | `components` | `MI_CAP_COMPONENTS` | true | the [component session](#component-session) methods and their shared-memory regions |
 
-`values` lists the accepted names of every enum-like string parameter, in the C enum's order, from the same tables the server validates against (`tools/server/names.h`), so a launcher can fill its menus from them: `load`'s `mode`, `block_path`, `tier`, `attention`, `dit_direct_io` and `te_host_pin`, `generate`'s (and `preload`'s) `sampler`, `scheduler`, `noise_layout`, `noise_source`, `resize`, `mask_encoding`, `step_cache` and `lora_placement`, and the component methods' `guidance`, `output` (`run_begin`'s) and `dtype` (`conditioning_import`'s). A name outside the list is `invalid_params`, and the message lists the names. Gate a feature's values on its capability as before (e.g. `turbo` needs an INT4 DiT, `inspect` says which files are).
+`values` lists the accepted names of every enum-like string parameter, in the C enum's order, from the same tables the server validates against (`tools/server/names.h`), so a launcher can fill its menus from them: `load`'s `mode`, `block_path`, `tier`, `attention`, `dit_direct_io`, `te_host_pin` and `dit_host_cache`, `generate`'s (and `preload`'s) `sampler`, `scheduler`, `noise_layout`, `noise_source`, `resize`, `mask_encoding`, `step_cache` and `lora_placement`, and the component methods' `guidance`, `output` (`run_begin`'s) and `dtype` (`conditioning_import`'s). A name outside the list is `invalid_params`, and the message lists the names. Gate a feature's values on its capability as before (e.g. `turbo` needs an INT4 DiT, `inspect` says which files are).
 
 ### `load`
 
@@ -164,6 +164,7 @@ Creates the engine. A loaded engine is released first, because two engines would
 | `direct_io` | bool | false | direct I/O (`O_DIRECT`) for every weight read, whatever `dit_direct_io` says |
 | `dit_direct_io` | string | `"auto"` | how the DiT's load and streamed file blocks read their files when `direct_io` is false: `"auto"` (adaptive: direct I/O unless the file system gains nothing from it or the files are already in the page cache; streamed blocks use the page-cache rule below), `"buffered"`, `"direct"`. The report's `dit_load` says what a load used and why, and `dit_stream.io` says what streamed file blocks used. |
 | `te_host_pin` | string | `"auto"` | whether a host-resident text encoder may hold a pinned copy: `"auto"` (where the machine clearly has the room), `"on"` (whenever it fits the host limit), `"off"`. A pinned copy that cannot be allocated streams instead, with a `done.warnings` line. |
+| `dit_host_cache` | string | `"auto"` | whether streamed DiT blocks may keep an optional pinned host cache: `"auto"` (mode/page-cache policy), `"on"` (any mode, warm or cold), `"off"` (no optional host blocks; merged-LoRA blocks still use their pinned copies). Premerged LoRA files follow the same policy. |
 | `certificate_dirs` | any | none | reserved since 2.0: accepted and ignored |
 | `block_path` | string | `"default"` (fused) | DiT block implementation: `"default"`, `"op_by_op"`, `"fused"`, `"fused_graphs"`. All give the same image; the path that ran is the report's `dit_blocks.path`. |
 | `dit_file` | string | `""` (the bundle's `transformer/`) | single-file DiT: INT8 ConvRot, INT4 ConvRot (`turbo`), mixed INT8/bf16 or bf16, ComfyUI layout; or a GGUF DiT, converted once into INT8 ConvRot or bf16 under `cache_dir` ([GGUF DiT files](integration.md#gguf-dit-files)) |
@@ -184,7 +185,7 @@ Creates the engine. A loaded engine is released first, because two engines would
 
 `load` checks the path and initializes CUDA. The weights load during the first `generate` (the `dit_load` phase), or during a `preload`, and then stay resident as the plan allows.
 
-`te_host_pin` takes the pipeline's spellings (`te_host_pin_name()`); `dit_direct_io` has the server's own.
+`te_host_pin` and `dit_host_cache` take the pipeline's spellings (`te_host_pin_name()`, `dit_host_cache_name()`); `dit_direct_io` has the server's own.
 
 Since 2.1.0, `load` checks its parameters before it looks at the server's state: a malformed `load` is `invalid_params` even while a job runs (it was `busy` before).
 

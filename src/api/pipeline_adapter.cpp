@@ -715,6 +715,12 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
     case MI_TE_HOST_PIN_OFF: o.te_host_pin = planner::TeHostPin::kOff; break;
     default: unknown("te_host_pin", static_cast<int>(p.te_host_pin));
   }
+  switch (p.dit_host_cache) {
+    case MI_DIT_HOST_CACHE_AUTO: o.dit_host_cache = planner::DitHostCache::kAuto; break;
+    case MI_DIT_HOST_CACHE_ON: o.dit_host_cache = planner::DitHostCache::kOn; break;
+    case MI_DIT_HOST_CACHE_OFF: o.dit_host_cache = planner::DitHostCache::kOff; break;
+    default: unknown("dit_host_cache", static_cast<int>(p.dit_host_cache));
+  }
   // The step-embedder replacement is per engine: given directly, or a distill bundle's.
   o.time_embedding_file = component(p.time_embedding_file, "time_embedding_file");
   if (given(p.distill_dir)) {
