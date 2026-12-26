@@ -53,6 +53,9 @@ inline constexpr std::size_t kGiB = std::size_t{1} << 30;
 
 // Arena bytes on top of the largest phase peak: alignment of the many small allocations not covered by a query.
 inline constexpr std::size_t kArenaSlack = std::size_t{64} << 20;
+// Conservative driver/other allowance used when no process measure is available: CUDA context, loaded modules, library
+// handles and their static device memory (the old fixed 512 MiB allowance).
+inline constexpr std::size_t kDriverFallbackBytes = std::size_t{512} << 20;
 // The RAM below which kAuto never pins the bf16 text encoder (13.8 GiB): with the margin of host_pin_margin(), a 48 GiB
 // machine keeps 12 GiB and more for everything else.
 inline constexpr std::size_t kTeBf16PinMinRam = std::size_t{48} << 30;
@@ -334,16 +337,38 @@ struct Capabilities {
   double vae_decode_tflops = 0.0;
 };
 
+// Where the opaque driver/other allowance came from (reported alongside the number).
+enum class DriverSource { kFallback, kMeasured, kOverride };
+const char* driver_source_name(DriverSource s);  // "fallback", "measured", "override"
+
+// Engine-owned device memory outside the arena and outside CUDA graphs, itemised for the report. The driver/other
+// allowance is separate: it covers what the CUDA driver and libraries hold outside this ledger.
+struct KnownOutsideMemory {
+  std::size_t lora_side_branches = 0;
+  std::size_t control_embedder = 0;
+  std::size_t control_plan = 0;       // plan-only: the embedder this request would upload
+  std::size_t time_embedding = 0;     // MossDit's replacement step-embedding device buffer
+  std::size_t static_kernels = 0;     // static kernel device tables (SiTU factors, LoRA merge signs)
+  std::size_t other = 0;              // reserved for future engine-owned buffers
+  std::size_t total() const {
+    return lora_side_branches + control_embedder + control_plan + time_embedding + static_kernels + other;
+  }
+};
+
 struct Budgets {
   std::size_t vram_free = 0;  // live free device memory, plus what this process's arena holds (it can be recreated)
   // Device memory kept free outside the arena: CUDA context growth, lazily loaded kernel modules, library handles.
   std::size_t vram_reserve = std::size_t{384} << 20;
-  // Explicit cap on this process's device memory as NVML reports it (CUDA context included); 0 = auto
-  // (vram_free - vram_reserve).
+  // Explicit cap on this process's device memory; 0 = auto (vram_free - vram_reserve).
   std::size_t vram_budget = 0;
-  // Device memory held outside the arena: the context and the loaded modules, their static device memory included
-  // (kernels/quant's SiTU factor tables, 256 KiB; counted here, not added, so plans stay as they were).
-  std::size_t context_bytes = std::size_t{512} << 20;
+  // Device memory held outside the arena by the CUDA driver and libraries, measured where possible (context, loaded
+  // modules, cuBLASLt handles, their static device memory) or the fallback. This is NOT the old all-in-one context:
+  // known_outside holds the engine-owned pieces that can be counted from code.
+  std::size_t driver_bytes = kDriverFallbackBytes;
+  DriverSource driver_source = DriverSource::kFallback;
+  KnownOutsideMemory known_outside;
+  // Current process device use that derived driver_bytes when driver_source is kMeasured.
+  std::optional<std::size_t> process_used_bytes;
   std::size_t host_available = 0;     // host RAM the process can still get (Linux MemAvailable)
   std::size_t host_private_now = 0;   // the process's private memory before the generation (baseline)
   std::size_t host_budget = 0;        // explicit cap on host private memory; 0 = the mode's target
@@ -428,8 +453,16 @@ struct ExecutionPlan {
   CachePolicy cache;
   PhasePeaks peaks;
   std::size_t arena_bytes = 0;         // arena capacity to reserve: the largest phase peak + kArenaSlack
-  std::size_t device_peak_bytes = 0;   // estimated process device peak: arena + context + CUDA graphs
+  std::size_t device_peak_bytes = 0;   // estimated process peak: arena + CUDA graphs + known outside + driver
   std::size_t arena_cap_bytes = 0;     // the arena cap the plan was made against
+  // The device-memory ledger the plan was made against (copied from Budgets for the explanation and report).
+  std::size_t driver_bytes = 0;
+  DriverSource driver_source = DriverSource::kFallback;
+  KnownOutsideMemory known_outside;
+  std::size_t reserve_bytes = 0;
+  std::size_t vram_free_bytes = 0;
+  std::size_t vram_budget_bytes = 0;
+  std::optional<std::size_t> process_used_bytes;
   std::size_t host_private_bytes = 0;  // estimated process private memory at its peak
   std::size_t host_target_bytes = 0;   // the mode's host-private target (or the explicit budget)
   // The target the chosen configuration was held to: host_target_bytes, plus a pinned text-encoder copy balanced keeps
@@ -469,8 +502,8 @@ struct PlanInputs {
   std::optional<DitPlan> keep_dit;
 };
 
-// Arena cap the budgets allow: min(vram_free - vram_reserve, vram_budget - context_bytes - vram_reserve) when an
-// explicit budget is set, else the first term (0 if negative).
+// Arena cap the budgets allow: min(vram_free - vram_reserve, vram_budget - driver_bytes - known_outside - vram_reserve)
+// when an explicit budget is set, else the first term (0 if negative).
 std::size_t arena_cap(const Budgets& budgets);
 
 // Throws BudgetError (no configuration fits) or std::invalid_argument (incomplete inputs).
@@ -481,8 +514,8 @@ ExecutionPlan plan(const PlanInputs& inputs);
 struct HeldDit {
   std::size_t arena_bytes = 0;
   DitPlan dit;
-  // Device memory the loaded DiT's CUDA graphs hold now, outside the arena. Budgets::vram_free (live free memory plus
-  // the arena) does not count it, yet a kept plan reuses it: prefer_held adds it to the free memory and the cap.
+  // Device memory the loaded DiT's CUDA graphs hold now, outside the arena. The caller adds it, like the held arena,
+  // to Budgets::vram_free before planning: a kept plan reuses it and a reload frees it.
   std::size_t graph_bytes = 0;
 };
 

@@ -8,6 +8,7 @@
 #include <string>
 
 #include "kernels/quant/int8_gemm_impl.cuh"
+#include "kernels/static_memory.h"
 
 namespace mi::kernels::sm75 {
 namespace qd = quant::detail;
@@ -20,6 +21,8 @@ namespace {
 constexpr int kBf16Values = 1 << 16;
 __device__ std::uint16_t g_situ_gate[kBf16Values];
 __device__ std::uint16_t g_situ_hidden[kBf16Values];
+static_assert(sizeof(g_situ_gate) + sizeof(g_situ_hidden) == mi::kernels::kSituFactorTableBytes,
+              "the planner ledger counts one SiTU table pair");
 
 __global__ void situ_tables_sm75_kernel() {
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);

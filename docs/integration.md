@@ -8,7 +8,7 @@ The reference documents are:
 
 This page does not repeat them. It explains how the pieces fit together, and which choices the launcher has to make.
 
-Version 2.3.0 (ABI 1, server protocol 2). See [Versioning](#versioning) for what stays compatible, and [Migrating from 1.x](#migrating-from-1x) for what changed.
+Version 2.4.0 (ABI 1, server protocol 2). See [Versioning](#versioning) for what stays compatible, and [Migrating from 1.x](#migrating-from-1x) for what changed.
 
 MossInfer is a low-level engine: it runs what the caller asks for, refuses what the hardware or the files cannot run with the reason, and reports what ran. It does not choose for the caller. The launcher picks the tier, the memory mode and the budgets; [Performance](#performance) says what each costs and gives.
 
@@ -205,7 +205,7 @@ cmake --build --preset linux-cuda13 -j8
 CUDA_VISIBLE_DEVICES="" ctest --preset linux-cuda13 -L '^cpu$'
 cmake --install build/linux-cuda13                # -> build/linux-cuda13/install
 cmake --install build/linux-cuda13 --component Unspecified --prefix build/linux-cuda13/install-system-cuda
-(cd build/linux-cuda13 && cpack --config CPackConfig.cmake)   # -> mossinfer-2.3.0-linux-cu13-x86_64.{tar.gz,zip}
+(cd build/linux-cuda13 && cpack --config CPackConfig.cmake)   # -> mossinfer-2.4.0-linux-cu13-x86_64.{tar.gz,zip}
 ```
 
 - **glibc:** the archive needs the glibc of the machine that built it, or a newer one. Build on the oldest distribution you want to support. CI uses Ubuntu 22.04, which gives glibc 2.35. A build from a rolling distribution such as Arch will not start on Ubuntu LTS.
@@ -340,7 +340,7 @@ in [sm75.md](sm75.md#performance).
 
 **Memory modes** trade host RAM for speed. `balanced` (the default) keeps the process near 8 GiB of private RAM, `min_memory` near 4 GiB (more streaming and parking, the lowest peaks), and `max_speed` uses what the machine has free (the text encoder held in RAM, pinned where there is room, and a larger embedding cache, so a new prompt starts sooner). With runtime LoRAs, `min_memory` starts without the preserved pristine base, while `balanced` and `max_speed` keep it when the host target allows and drop it automatically under pressure (a strength change then reloads the DiT; `--lora-pristine` overrides). Under pressure the planner also uses an existing premerged single-file DiT cache in any mode and may build one when the runtime-merge path still does not fit; `--lora-premerge` forces that path and `--no-lora-premerge` disables the automatic fallback (`CONFIGURATION.md`).
 
-**VRAM budgets.** A DiT that does not fit stays exact: its blocks stream to the GPU every step, from the page cache or a pinned copy in RAM, and each step pays the part of the copy not hidden behind compute. Streaming from disk instead of RAM costs several seconds per step, so leave RAM free for the page cache. On a host too small to hold the weight files, the streamed file blocks read with direct I/O automatically only when nearly none of the file is cached; a warm or partially cached file (`dit_direct_io` `auto`) stays buffered. An INT8 DiT moves half the bytes of the bf16 one: on 8 to 12 GiB cards it is also the fast choice. Leave `vram_budget_bytes` at 0 unless the GPU is shared; the engine plans against the memory that is actually free.
+**VRAM budgets.** A DiT that does not fit stays exact: its blocks stream to the GPU every step, from the page cache or a pinned copy in RAM, and each step pays the part of the copy not hidden behind compute. Streaming from disk instead of RAM costs several seconds per step, so leave RAM free for the page cache. On a host too small to hold the weight files, the streamed file blocks read with direct I/O automatically only when nearly none of the file is cached; a warm or partially cached file (`dit_direct_io` `auto`) stays buffered. An INT8 DiT moves half the bytes of the bf16 one: on 8 to 12 GiB cards it is also the fast choice. Leave `vram_budget_bytes` at 0 unless the GPU is shared; the engine plans against the memory that is actually free. The opaque driver/library allowance is separate: it is measured from this process where NVML can report it (otherwise 512 MiB), and `vram_driver_bytes` overrides it when set. `vram_reserve_bytes` remains extra unallocated headroom; do not lower it to fit more weights.
 
 **How to go faster:**
 - Keep one engine alive: the DiT stays resident between generations, and repeated prompts reuse their embeddings (a `cache_dir` keeps them, and the measured transfer rates, across runs).
@@ -470,6 +470,7 @@ Bindings in other languages can follow the frozen struct layouts in [c-api.md](c
 |---|---|---|
 | Memory mode | `mode`: `min_memory` / `balanced` / `max_speed` | Default `balanced`; it already adapts to free VRAM. Offer `min_memory` for "share the GPU with other apps / games", and `max_speed` for machines with plenty of RAM. |
 | VRAM limit | `vram_budget_bytes` (0 = automatic) | Leave it automatic. Expose it as an advanced option, e.g. to keep room for another app. |
+| Driver allowance | `vram_driver_bytes` (0 = automatic) | Leave it automatic unless diagnosing a driver context whose measured footprint is wrong; positive values are advanced overrides and can cause OOM if too low. |
 | Cache folder | `cache_dir` | **Always set it** to a folder the launcher owns. It holds the prompt-embedding cache and a small hardware profile, which spare later runs a short measurement and a self-check. Several processes may use one folder at once, engines of other versions included: every file is written under a unique temporary name and renamed into place, so none reads a partial file. An embedding entry in another format version is a miss and stays until the size cap ages it out; a hardware profile of another version or GPU is ignored and rewritten, which costs a measurement. Sharing the folder shares embedding-cache hits between engines that compute the same embeddings (the same text encoder, numerics and kind of GPU). It does not share the GPU: each engine plans against the VRAM free when it plans, so two engines on one GPU still compete for memory. |
 | GPU | `device_index` / `device` | From `hello`'s device list. Supported devices only. |
 | Model | `model_path` / `model` | The Base or SFT folder. |
@@ -555,7 +556,7 @@ Attach it to bug reports, together with the server's stderr log and `hello`'s `p
 ## Versioning
 
 - **Version numbers.**
-  - `mi_version()` returns the release version (`2.3.0`).
+  - `mi_version()` returns the release version (`2.4.0`).
   - `mi_abi_version()` and `MI_ABI_VERSION` give the binary interface version (1).
   - The server's `hello` reports its `protocol_version` (2).
 - **Additive changes keep ABI 1:** new functions, new fields at the end of structs, new enum values, new optional server parameters and events.

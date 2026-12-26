@@ -667,6 +667,7 @@ pipeline::PipelineOptions to_options(const mi_engine_params& p) {
     default: unknown("mode", static_cast<int>(p.mode));
   }
   o.vram_budget = p.vram_budget_bytes != 0 ? budget_bytes(p.vram_budget_bytes, "vram_budget_bytes") : 0;
+  o.vram_driver = p.vram_driver_bytes != 0 ? budget_bytes(p.vram_driver_bytes, "vram_driver_bytes") : 0;
   o.vram_reserve = p.vram_reserve_bytes != 0 ? budget_bytes(p.vram_reserve_bytes, "vram_reserve_bytes") : 0;
   o.host_ram_budget = p.host_ram_budget_bytes != 0 ? budget_bytes(p.host_ram_budget_bytes, "host_ram_budget_bytes") : 0;
   o.embedding_cache = p.embedding_cache != 0;

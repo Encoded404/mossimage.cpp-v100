@@ -1,6 +1,7 @@
 // merge_requantize_int8_convrot256 (see lora_merge_int8.h). One CTA per row of the chunk: the row's dequantized
 // values and its rotated values live in shared memory, so a row is read and written once and the rank sum is fp64.
 #include "kernels/lora/lora_merge_int8.h"
+#include "kernels/static_memory.h"
 
 #include <cuda_fp16.h>
 
@@ -26,6 +27,7 @@ constexpr float kMinScale = 1e-30f;
 // hadamard_sign(g, i, j) for g = 256: the product over the four base-4 digits of H4[i_d][j_d], negative exactly when
 // i_d + j_d == 3. Bit-packed per output column j (the layout the merge kernel reads).
 __device__ std::uint32_t g_sign[kGroup * kGroupWords];
+static_assert(sizeof(g_sign) == mi::kernels::kLoraMergeSignTableBytes, "the planner ledger counts the merge sign table");
 
 __device__ __forceinline__ int hadamard_sign256(int i, int j) {
   int neg = 0;

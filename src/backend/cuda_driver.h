@@ -39,6 +39,11 @@ std::optional<std::vector<DriverDevice>> driver_devices();
 // (libnvidia-ml.so.1 / nvml.dll) is absent or fails.
 std::optional<MemoryInfo> nvml_memory_info(const char* pci_bus_id);
 
+// This process's device memory on that device, from NVML's per-process list (compute plus graphics), or empty when
+// NVML, the process list or a usable usedGpuMemory value is unavailable (e.g. WDDM). Creates no CUDA context.
+std::optional<std::uint64_t> nvml_process_memory(const char* pci_bus_id, std::uint64_t pid);
+std::uint64_t current_process_id();
+
 // cuMemGetInfo inside the device's primary context, retained for the call and released after it: the context exists
 // only for the duration of the call unless something else (an engine) already holds it. The calling thread's current
 // context is unchanged. Empty when libcuda is absent or a call fails.

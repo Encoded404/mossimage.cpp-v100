@@ -202,6 +202,7 @@ TEST(CApi, DefaultsMirrorThePipeline) {
   EXPECT_EQ(e.mode, MI_MODE_BALANCED);
   EXPECT_EQ(e.device_index, 0);
   EXPECT_EQ(e.vram_budget_bytes, o.vram_budget);
+  EXPECT_EQ(e.vram_driver_bytes, o.vram_driver);
   EXPECT_EQ(e.vram_reserve_bytes, o.vram_reserve);
   EXPECT_EQ(e.host_ram_budget_bytes, o.host_ram_budget);
   EXPECT_EQ(e.cache_dir, nullptr);
@@ -434,7 +435,7 @@ TEST(CApi, OldStructSizes) {
   EXPECT_NE(last_error().find("_reserved2"), std::string::npos) << last_error();
   for (const std::size_t bad : {kEngine01 - 8, kEngine01 + 8, sizeof e + 8}) {
     EXPECT_EQ(mi_engine_params_init(&e, bad), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("80, 120, 136, 160, 168 or 176"), std::string::npos) << last_error();
   }
   // The 160-byte 2.0 layout has no LoRA policy fields: init writes only its prefix and create reads only that prefix
   // (the garbage tail's unknown enum values are not seen; the new fields take their automatic defaults).
@@ -442,6 +443,16 @@ TEST(CApi, OldStructSizes) {
   ASSERT_EQ(mi_engine_params_init(&e, 160), MI_OK) << last_error();
   bytes = reinterpret_cast<const unsigned char*>(&e);
   for (std::size_t i = 160; i < sizeof e; ++i) ASSERT_EQ(bytes[i], 0x5a) << "byte " << i << " written";
+  e.model_path = missing.c_str();
+  engine = nullptr;
+  EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
+  EXPECT_NE(last_error().find("not found"), std::string::npos) << last_error();
+  EXPECT_EQ(engine, nullptr);
+  // The 168-byte 2.3 layout has no driver override: its tail is ignored and vram_driver_bytes takes the automatic default.
+  std::memset(&e, 0x5a, sizeof e);
+  ASSERT_EQ(mi_engine_params_init(&e, 168), MI_OK) << last_error();
+  bytes = reinterpret_cast<const unsigned char*>(&e);
+  for (std::size_t i = 168; i < sizeof e; ++i) ASSERT_EQ(bytes[i], 0x5a) << "byte " << i << " written";
   e.model_path = missing.c_str();
   engine = nullptr;
   EXPECT_EQ(mi_engine_create(&e, &engine), MI_ERR_INVALID_ARGUMENT);
@@ -1067,9 +1078,13 @@ TEST(CApi, InvalidEngineParams) {
        "vram_budget_bytes"},
       {"huge host budget", with([](mi_engine_params& p) { p.host_ram_budget_bytes = std::uint64_t{1} << 50; }),
        MI_ERR_INVALID_ARGUMENT, "host_ram_budget_bytes"},
-      // The three sizes share one rule: 0 or [1 MiB, 1 TiB].
+      // The four sizes share one rule: 0 or [1 MiB, 1 TiB].
       {"huge vram budget", with([](mi_engine_params& p) { p.vram_budget_bytes = (std::uint64_t{1} << 40) + 1; }),
        MI_ERR_INVALID_ARGUMENT, "vram_budget_bytes must be at most 1024 GiB"},
+      {"tiny vram driver", with([](mi_engine_params& p) { p.vram_driver_bytes = (std::uint64_t{1} << 20) - 1; }),
+       MI_ERR_INVALID_ARGUMENT, "vram_driver_bytes must be at least 1 MiB"},
+      {"huge vram driver", with([](mi_engine_params& p) { p.vram_driver_bytes = (std::uint64_t{1} << 40) + 1; }),
+       MI_ERR_INVALID_ARGUMENT, "vram_driver_bytes must be at most 1024 GiB"},
       {"tiny vram reserve", with([](mi_engine_params& p) { p.vram_reserve_bytes = (std::uint64_t{1} << 20) - 1; }),
        MI_ERR_INVALID_ARGUMENT, "vram_reserve_bytes must be at least 1 MiB"},
       {"huge vram reserve", with([](mi_engine_params& p) { p.vram_reserve_bytes = (std::uint64_t{1} << 40) + 1; }),
@@ -2362,7 +2377,7 @@ TEST(CApi, EngineParams110Fields) {
   EXPECT_EQ(engine, nullptr);
   old.struct_size = kEngine100 + 8;
   EXPECT_EQ(mi_engine_create(&old, &engine), MI_ERR_ABI_MISMATCH);
-  EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
+  EXPECT_NE(last_error().find("80, 120, 136, 160, 168 or 176"), std::string::npos) << last_error();
 }
 
 // mi_timings, mi_memory_stats and mi_accel_info grew in 1.1: the current sizes get every field, the earlier sizes (128,

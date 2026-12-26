@@ -5,6 +5,7 @@
 #include <string>
 
 #include "kernels/quant/int8_gemm_impl.cuh"
+#include "kernels/static_memory.h"
 #include "kernels/sm75/int8_sm75.h"
 #include "kernels/sm75/sm75.h"
 #include "kernels/sm70/sm70.h"
@@ -13,11 +14,13 @@ namespace mi::kernels::quant {
 namespace detail {
 namespace {
 
-// SituFactorTables' storage (256 KiB per device, inside the planner's context_bytes), filled once per device by
+// SituFactorTables' storage (256 KiB per device, in the planner's static-kernel ledger), filled once per device by
 // situ_tables_kernel (see situ_factor_tables).
 constexpr int kBf16Values = 1 << 16;
 __device__ std::uint16_t g_gate_factor[kBf16Values];
 __device__ std::uint16_t g_hidden_factor[kBf16Values];
+static_assert(sizeof(g_gate_factor) + sizeof(g_hidden_factor) == mi::kernels::kSituFactorTableBytes,
+              "the planner ledger counts the SiTU tables");
 
 __global__ void situ_tables_kernel() {
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);

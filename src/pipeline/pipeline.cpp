@@ -22,8 +22,10 @@
 #include <type_traits>
 #include <utility>
 
+#include "backend/cuda_driver.h"
 #include "core/cuda_check.h"
 #include "kernels/nvfp4/nvfp4.h"
+#include "kernels/static_memory.h"
 #include "kernels/sm70/sm70.h"
 #include "mossinfer/mossinfer.h"
 #include "models/flux2_vae/flux2_vae.h"
@@ -35,6 +37,7 @@
 #include "models/moss_dit/moss_dit.h"
 #include "models/moss_dit/nvfp4_support.h"
 #include "models/qwen35_text/text_encoder.h"
+#include "pipeline/device_ledger.h"
 #include "pipeline/embedding_cache.h"
 #include "pipeline/hardware_profile.h"
 #include "pipeline/lora_premerge.h"
@@ -63,6 +66,18 @@ namespace mi::pipeline {
 namespace {
 
 using runtime::align_up;
+
+// This process's device memory on the current device, from NVML's per-process list. Empty when NVML, the process list
+// or a usable per-process value is unavailable; the planner then keeps the fixed driver fallback.
+std::optional<std::size_t> measured_process_device_bytes() {
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) return std::nullopt;
+  char pci[32] = {};
+  if (cudaDeviceGetPCIBusId(pci, static_cast<int>(sizeof pci), device) != cudaSuccess) return std::nullopt;
+  const auto used = backend::nvml_process_memory(pci, backend::current_process_id());
+  if (!used) return std::nullopt;
+  return static_cast<std::size_t>(*used);
+}
 
 std::string_view trim_ascii(std::string_view s) {
   const auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
@@ -1416,13 +1431,38 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
   }
   in.caps.dit_graph_bytes = block_path == moss_dit::BlockPath::kFusedGraphs ? moss_dit::graph_cache_bytes() : 0;
   in.hardware = r.hardware;
-  in.budgets.vram_free = runtime::DeviceArena::free_device_bytes() + (m.arena ? m.arena->capacity() : 0);
+  // The held arena and the held CUDA graphs can be released (or reused) by this request: count both as reclaimable.
+  in.budgets.vram_free = runtime::DeviceArena::free_device_bytes() + (m.arena ? m.arena->capacity() : 0) +
+                         (m.dit ? m.dit->graph_bytes() : 0);
   in.budgets.vram_reserve = m.options.vram_reserve;
   in.budgets.vram_budget = m.options.vram_budget;
-  // The LoRA side branches hold device memory outside the arena, as the context does: it counts against the budget.
-  if (m.lora_sb) in.budgets.context_bytes += m.lora_sb->device_bytes();
-  if (m.control_emb) in.budgets.context_bytes += m.control_emb->device_bytes();
-  in.budgets.context_bytes += m.control_plan_bytes;  // plan-only: the embedder it would upload (else 0)
+  // The device ledger: engine-owned bytes outside the arena (and outside graphs), separately from the opaque driver /
+  // library allowance. The known pieces come from the actual objects; the driver allowance is measured, overridden or
+  // falls back. Plan-only uploads are budgeted but not live, so a process measurement must not subtract them.
+  DeviceMemoryLedger ledger;
+  ledger.arena_bytes = m.arena ? m.arena->capacity() : 0;
+  ledger.graph_bytes = m.dit ? m.dit->graph_bytes() : 0;
+  const std::size_t time_embedding_live = m.dit ? m.dit->time_embedding_bytes() : 0;
+  const std::size_t time_embedding_planned =
+      m.dit ? m.dit->time_embedding_bytes()
+            : (need_dit && m.time_embedding ? moss_dit::kTimeEmbeddingDeviceBytes : 0);
+  const std::size_t lora_planned = m.lora_sb ? m.lora_sb->device_bytes() : 0;
+  const std::size_t control_live = m.control_emb ? m.control_emb->device_bytes() : 0;
+  ledger.outside.lora_side_branches = lora_planned;
+  ledger.outside.control_embedder = control_live;
+  ledger.outside.control_plan = m.control_plan_bytes;  // plan-only: the embedder this request would upload
+  ledger.outside.time_embedding = time_embedding_planned;
+  ledger.outside.static_kernels = kernels::static_device_bytes();
+  ledger.outside_live_bytes = (m.options.plan_only ? 0 : lora_planned) + control_live + time_embedding_live +
+                              ledger.outside.static_kernels;
+  std::optional<std::size_t> process_used_bytes;
+  if (m.options.vram_driver == 0) process_used_bytes = measured_process_device_bytes();
+  const MeasuredDriverMemory driver =
+      resolve_driver_memory(process_used_bytes, ledger.known_live_bytes(), m.options.vram_driver);
+  in.budgets.driver_bytes = driver.bytes;
+  in.budgets.driver_source = driver.source;
+  in.budgets.known_outside = ledger.outside;
+  in.budgets.process_used_bytes = driver.process_used_bytes;
   const std::size_t held_host = m.held_host_bytes(!te_lengths.empty());
   // Of it, what the plan counts again (and so would replace): not a soft unload's DiT copy, nor a held DiT's host
   // memory when this request plans no DiT.

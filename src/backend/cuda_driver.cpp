@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -17,6 +18,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace mi::backend {
@@ -119,12 +121,24 @@ struct nvmlMemory_t {
   unsigned long long used;
 };
 constexpr nvmlReturn_t kNvmlSuccess = 0;
+constexpr nvmlReturn_t kNvmlErrorInsufficientSize = 7;
+constexpr unsigned long long kNvmlValueNotAvailable = ~0ULL;
+
+struct NvmlProcessInfo {
+  unsigned int pid;
+  unsigned long long usedGpuMemory;
+  unsigned int gpuInstanceId;
+  unsigned int computeInstanceId;
+};
+using NvmlGetProcesses = nvmlReturn_t (*)(nvmlDevice_t, unsigned int*, NvmlProcessInfo*);
 
 struct Nvml {
   nvmlReturn_t (*init)() = nullptr;
   nvmlReturn_t (*shutdown)() = nullptr;
   nvmlReturn_t (*by_pci_bus_id)(const char*, nvmlDevice_t*) = nullptr;
   nvmlReturn_t (*memory_info)(nvmlDevice_t, nvmlMemory_t*) = nullptr;
+  NvmlGetProcesses compute_processes = nullptr;
+  NvmlGetProcesses graphics_processes = nullptr;
   bool ok = false;
 };
 
@@ -141,6 +155,14 @@ const Nvml& nvml() {
     r.shutdown = lib.symbol<decltype(r.shutdown)>("nvmlShutdown");
     r.by_pci_bus_id = lib.symbol<decltype(r.by_pci_bus_id)>("nvmlDeviceGetHandleByPciBusId_v2");
     r.memory_info = lib.symbol<decltype(r.memory_info)>("nvmlDeviceGetMemoryInfo");
+    r.compute_processes = lib.symbol<decltype(r.compute_processes)>("nvmlDeviceGetComputeRunningProcesses_v3");
+    if (r.compute_processes == nullptr) {
+      r.compute_processes = lib.symbol<decltype(r.compute_processes)>("nvmlDeviceGetComputeRunningProcesses_v2");
+    }
+    r.graphics_processes = lib.symbol<decltype(r.graphics_processes)>("nvmlDeviceGetGraphicsRunningProcesses_v3");
+    if (r.graphics_processes == nullptr) {
+      r.graphics_processes = lib.symbol<decltype(r.graphics_processes)>("nvmlDeviceGetGraphicsRunningProcesses_v2");
+    }
     r.ok = r.init != nullptr && r.shutdown != nullptr && r.by_pci_bus_id != nullptr && r.memory_info != nullptr;
     return r;
   }();
@@ -160,6 +182,61 @@ std::optional<MemoryInfo> nvml_memory_info(const char* pci_bus_id) {
   }
   n.shutdown();
   return out;
+}
+
+namespace {
+
+// One NVML running-process list: the largest total reported for `pid`, or empty when the list is unavailable, the
+// process is not in it, or any matching entry reports NVML_VALUE_NOT_AVAILABLE (an incomplete result is worse than the
+// fallback). `usedGpuMemory` is already the whole application's memory, so duplicate entries for one PID are the same
+// total, not separate allocations.
+std::optional<std::uint64_t> running_process_memory(nvmlDevice_t dev, NvmlGetProcesses fn, std::uint64_t pid) {
+  if (fn == nullptr) return std::nullopt;
+  unsigned int count = 0;
+  // Counting call: NVML returns NVML_ERROR_INSUFFICIENT_SIZE when any process is running (NVML_SUCCESS only for an
+  // empty list), and writes the required count either way.
+  const nvmlReturn_t counted = fn(dev, &count, nullptr);
+  if ((counted != kNvmlSuccess && counted != kNvmlErrorInsufficientSize) || count == 0) return std::nullopt;
+  std::vector<NvmlProcessInfo> infos(count);
+  if (fn(dev, &count, infos.data()) != kNvmlSuccess) return std::nullopt;
+  bool found = false;
+  std::uint64_t used = 0;
+  for (unsigned int i = 0; i < count; ++i) {
+    if (infos[i].pid != pid) continue;
+    found = true;
+    if (infos[i].usedGpuMemory == kNvmlValueNotAvailable) return std::nullopt;
+    used = std::max(used, static_cast<std::uint64_t>(infos[i].usedGpuMemory));
+  }
+  if (!found) return std::nullopt;
+  return used;
+}
+
+}  // namespace
+
+std::optional<std::uint64_t> nvml_process_memory(const char* pci_bus_id, std::uint64_t pid) {
+  const Nvml& n = nvml();
+  if (!n.ok || pci_bus_id == nullptr || *pci_bus_id == '\0' || n.init() != kNvmlSuccess) return std::nullopt;
+  std::optional<std::uint64_t> out;
+  nvmlDevice_t dev = nullptr;
+  if (n.by_pci_bus_id(pci_bus_id, &dev) == kNvmlSuccess) {
+    const auto compute = running_process_memory(dev, n.compute_processes, pid);
+    const auto graphics = running_process_memory(dev, n.graphics_processes, pid);
+    // A process with both a compute and a graphics context appears in both lists; each entry is the whole application's
+    // memory, so take the larger, never their sum.
+    if (compute && graphics) out = std::max(*compute, *graphics);
+    else if (compute) out = *compute;
+    else if (graphics) out = *graphics;
+  }
+  n.shutdown();
+  return out;
+}
+
+std::uint64_t current_process_id() {
+#ifdef _WIN32
+  return GetCurrentProcessId();
+#else
+  return static_cast<std::uint64_t>(getpid());
+#endif
 }
 
 std::optional<MemoryInfo> driver_memory_info(int device_ordinal) {

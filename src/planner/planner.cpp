@@ -609,7 +609,12 @@ class Planner {
   std::string budget_text() const {
     const Budgets& b = in_.budgets;
     std::string s = "free " + gib(b.vram_free) + " - reserve " + gib(b.vram_reserve);
-    if (b.vram_budget != 0) s += "; budget " + gib(b.vram_budget) + " - context " + gib(b.context_bytes) + " - reserve";
+    s += "; driver " + gib(b.driver_bytes) + " (" + driver_source_name(b.driver_source) + ") - known " +
+         gib(b.known_outside.total());
+    if (b.vram_budget != 0) {
+      s += "; budget " + gib(b.vram_budget) + " - driver " + gib(b.driver_bytes) + " - known " +
+           gib(b.known_outside.total()) + " - reserve " + gib(b.vram_reserve);
+    }
     return s;
   }
 
@@ -691,8 +696,15 @@ class Planner {
     p.cache.disk_spill = in_.cache_disk_spill;
     p.peaks = c.peaks;
     p.arena_bytes = c.arena;
-    p.device_peak_bytes = c.device() + in_.budgets.context_bytes;
+    p.device_peak_bytes = c.device() + in_.budgets.driver_bytes + in_.budgets.known_outside.total();
     p.arena_cap_bytes = cap_;
+    p.driver_bytes = in_.budgets.driver_bytes;
+    p.driver_source = in_.budgets.driver_source;
+    p.known_outside = in_.budgets.known_outside;
+    p.reserve_bytes = in_.budgets.vram_reserve;
+    p.vram_free_bytes = in_.budgets.vram_free;
+    p.vram_budget_bytes = in_.budgets.vram_budget;
+    p.process_used_bytes = in_.budgets.process_used_bytes;
     p.host_private_bytes = c.host_without_cache + p.cache.host_bytes;
     p.host_target_bytes = host_target_;
     p.host_held_target_bytes = target_for(c);
@@ -709,7 +721,9 @@ class Planner {
     e += "\nVAE: " + describe_vae(c.vae) + ".";
     e += reasons(c, all);
     e += "\nArena " + gib(c.arena) + " (" + describe_peaks(c) + "); est. device peak " + gib(p.device_peak_bytes) +
-         ", host private " + gib(p.host_private_bytes) + " (embedding cache " + gib(p.cache.host_bytes) +
+         " (arena " + gib(c.arena) + " + graphs " + gib(c.dit.graph_bytes) + " + known " +
+         gib(p.known_outside.total()) + " + driver " + gib(p.driver_bytes) + " [" + driver_source_name(p.driver_source) +
+         "]), host private " + gib(p.host_private_bytes) + " (embedding cache " + gib(p.cache.host_bytes) +
          (p.cache.disk_spill ? ", disk spill" : "") + ").";
     e += "\nEst. time " + secs(c.time.total_s()) + " (text " + secs(c.time.text_encoder_s) + ", DiT reload " +
          secs(c.time.dit_load_s) + ", denoise " + secs(c.time.denoise_s) + ", decode " + secs(c.time.decode_s) + ")" +
@@ -833,6 +847,15 @@ const char* mode_name(Mode mode) {
     case Mode::kMinMemory: return "min_memory";
     case Mode::kBalanced: return "balanced";
     case Mode::kMaxSpeed: return "max_speed";
+  }
+  return "?";
+}
+
+const char* driver_source_name(DriverSource s) {
+  switch (s) {
+    case DriverSource::kFallback: return "fallback";
+    case DriverSource::kMeasured: return "measured";
+    case DriverSource::kOverride: return "override";
   }
   return "?";
 }
@@ -1064,7 +1087,9 @@ bool warm_dit_load_direct(double direct_gbps, double buffered_warm_gbps, bool di
 
 std::size_t arena_cap(const Budgets& b) {
   std::size_t cap = sat_sub(b.vram_free, b.vram_reserve);
-  if (b.vram_budget != 0) cap = std::min(cap, sat_sub(b.vram_budget, b.context_bytes + b.vram_reserve));
+  if (b.vram_budget != 0) {
+    cap = std::min(cap, sat_sub(b.vram_budget, b.driver_bytes + b.known_outside.total() + b.vram_reserve));
+  }
   return cap;
 }
 
@@ -1085,9 +1110,9 @@ ExecutionPlan prefer_held(const PlanInputs& inputs, ExecutionPlan fresh, const H
   if (kept != nullptr) *kept = false;
   if (same_residency(fresh.dit, held.dit) && fresh.arena_bytes <= held.arena_bytes) return fresh;  // no reload
   PlanInputs in = inputs;
-  // Arena + graph cap = the held arena (vram_free already counts it as free) and the held graphs (it does not).
-  in.budgets.vram_free += held.graph_bytes;
-  in.budgets.vram_budget = held.arena_bytes + held.graph_bytes + in.budgets.context_bytes + in.budgets.vram_reserve;
+  // The held arena and graphs are already in vram_free. A kept plan also has to fit them under an explicit process cap.
+  in.budgets.vram_budget = held.arena_bytes + held.graph_bytes + in.budgets.driver_bytes +
+                           in.budgets.known_outside.total() + in.budgets.vram_reserve;
   if (inputs.budgets.vram_budget != 0) in.budgets.vram_budget = std::min(in.budgets.vram_budget, inputs.budgets.vram_budget);
   DitPlan keep;
   if (held.dit.residency == DitResidency::kStreamed) {
@@ -1151,7 +1176,17 @@ std::string ExecutionPlan::to_json() const {
   o += ", \"peaks\": {\"text_encoder\": " + std::to_string(peaks.text_encoder) + ", \"denoise\": " +
        std::to_string(peaks.denoise) + ", \"decode\": " + std::to_string(peaks.decode) + "}";
   o += ", \"arena_bytes\": " + std::to_string(arena_bytes) + ", \"device_peak_bytes\": " + std::to_string(device_peak_bytes) +
-       ", \"arena_cap_bytes\": " + std::to_string(arena_cap_bytes) + ", \"host_private_bytes\": " +
+       ", \"arena_cap_bytes\": " + std::to_string(arena_cap_bytes) + ", \"driver_bytes\": " + std::to_string(driver_bytes) +
+       ", \"driver_source\": \"" + driver_source_name(driver_source) + "\", \"known_outside_bytes\": " +
+       std::to_string(known_outside.total()) + ", \"known_outside\": {\"lora_side_branches\": " +
+       std::to_string(known_outside.lora_side_branches) + ", \"control_embedder\": " +
+       std::to_string(known_outside.control_embedder) + ", \"control_plan\": " + std::to_string(known_outside.control_plan) +
+       ", \"time_embedding\": " + std::to_string(known_outside.time_embedding) + ", \"static_kernels\": " +
+       std::to_string(known_outside.static_kernels) + ", \"other\": " + std::to_string(known_outside.other) +
+       "}, \"vram_reserve_bytes\": " + std::to_string(reserve_bytes) + ", \"vram_free_bytes\": " +
+       std::to_string(vram_free_bytes) + ", \"vram_budget_bytes\": " + std::to_string(vram_budget_bytes) +
+       ", \"process_used_bytes\": " + (process_used_bytes ? std::to_string(*process_used_bytes) : std::string("null")) +
+       ", \"host_private_bytes\": " +
        std::to_string(host_private_bytes) + ", \"host_target_bytes\": " + std::to_string(host_target_bytes) +
        ", \"host_held_target_bytes\": " + std::to_string(host_held_target_bytes) +
        ", \"host_limit_bytes\": " + std::to_string(host_limit_bytes);

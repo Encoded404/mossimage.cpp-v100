@@ -74,7 +74,7 @@ extern "C" {
 /* ------------------------------------------------------------------------------------------------ version */
 
 #define MI_VERSION_MAJOR 2
-#define MI_VERSION_MINOR 3
+#define MI_VERSION_MINOR 4
 #define MI_VERSION_PATCH 0
 /* Incremented on every incompatible change of the binary interface (see the conventions above). */
 #define MI_ABI_VERSION 1
@@ -341,7 +341,7 @@ typedef struct mi_engine_params {
   mi_mode mode;                    /* default MI_MODE_BALANCED */
   int32_t device_index;            /* CUDA device ordinal, default 0 */
   int32_t _reserved0;              /* must be 0 */
-  /* The three sizes share one range rule: 0, or a value in [1 MiB, 1 TiB]; anything else fails mi_engine_create()
+  /* The four sizes share one range rule: 0, or a value in [1 MiB, 1 TiB]; anything else fails mi_engine_create()
    * with MI_ERR_INVALID_ARGUMENT. vram_budget_bytes caps this process's device memory, CUDA context included;
    * 0 (default) = free memory - vram_reserve_bytes. */
   uint64_t vram_budget_bytes;
@@ -379,10 +379,15 @@ typedef struct mi_engine_params {
   /* Fields after the 160-byte layout (this revision). */
   mi_lora_pristine lora_pristine;  /* default MI_LORA_PRISTINE_AUTO */
   mi_lora_premerge lora_premerge;  /* default MI_LORA_PREMERGE_AUTO */
+  /* Fields after the 168-byte layout (2.4.0). Device memory outside the arena held by the CUDA driver and libraries
+   * (CUDA context, loaded modules, cuBLASLt handles), separate from the engine's own counted allocations. 0 (default)
+   * = automatic: use this process's measured device memory where available, else 512 MiB. Positive = explicit override.
+   * This is separate from vram_reserve_bytes, which is additional unallocated headroom. */
+  uint64_t vram_driver_bytes;
 } mi_engine_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_engine_params) of the
- * caller's header: 168, 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
+ * caller's header: 176, 168, 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
 MOSSINFER_API mi_status mi_engine_params_init(mi_engine_params* params, size_t struct_size);
 
 /* Creates an engine on `params->device_index`. Checks the parameters, the model path and that the component files exist

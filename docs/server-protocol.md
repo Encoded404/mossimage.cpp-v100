@@ -8,7 +8,7 @@
 ```
 moss-server                     # speak the protocol on stdin/stdout
 moss-server --parent-pid <pid>  # the same, and exit when process <pid> (the launcher) exits
-moss-server --version           # "moss-server 2.3.0 (protocol 2, ABI 1)"
+moss-server --version           # "moss-server 2.4.0 (protocol 2, ABI 1)"
 ```
 
 ### `--parent-pid`
@@ -156,7 +156,8 @@ Creates the engine. A loaded engine is released first, because two engines would
 | `mode` | string | `"balanced"` | `"min_memory"`, `"balanced"`, `"max_speed"` |
 | `device` | integer | 0 | CUDA ordinal |
 | `vram_budget_bytes` | integer | 0 (auto) | cap on the process's device memory, CUDA context included |
-| `vram_reserve_bytes` | integer | 384 MiB | |
+| `vram_driver_bytes` | integer | 0 (auto) | driver/library allowance outside the arena; 0 measures when possible and falls back to 512 MiB, positive overrides |
+| `vram_reserve_bytes` | integer | 384 MiB | additional unallocated headroom outside the arena |
 | `host_ram_budget_bytes` | integer | 0 (mode target) | |
 | `cache_dir` | string | none | embedding-cache disk spill; a GGUF `dit_file`'s converted file (required for one) |
 | `embedding_cache` | bool | true | |

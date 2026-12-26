@@ -44,7 +44,7 @@ constexpr const char* kUsage =
     "                           [--scheduler moss|simple|normal|karras|exponential|beta|sgm_uniform] [--flow-multiplier X]\n"
     "                           [--noise-layout <layout>] [--noise-source philox|philox_device|brownian_tree]\n"
     "                           [--eta X] [--s-noise X] [--dataspace <file>] [--no-metadata]\n"
-    "                           [--mode min_memory|balanced|max_speed] [--vram-budget GiB] [--vram-reserve MiB]\n"
+    "                           [--mode min_memory|balanced|max_speed] [--vram-budget GiB] [--vram-driver MiB] [--vram-reserve MiB]\n"
     "                           [--host-ram-budget GiB] [--cache-dir <dir>] [--then-prompt <text>]...\n"
     "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off]\n"
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
@@ -62,7 +62,8 @@ constexpr const char* kUsage =
     "`moss-infer check` takes the same options (-o optional): it checks them and plans the request as generate would,\n"
     "without loading weights or writing anything, and prints the verdict as JSON (exit 0 accepted, 1 refused).\n"
     "Flags override values read from --params. At least one of -o / --latent-out is required;\n"
-    "without -o the VAE decode is skipped. --vram-budget caps the process's GPU memory (CUDA context included).\n"
+    "without -o the VAE decode is skipped. --vram-budget caps the process's GPU memory (CUDA context included);\n"
+    "--vram-driver overrides the opaque driver/library allowance (omitted = automatically measured, else 512 MiB).\n"
     "Each --then-prompt generates one more image in the same engine session (same settings, warm models and\n"
     "embedding cache), written to <out>.<n>.png and reported under \"followups\".\n"
     "--dit-blocks (default fused, or the MOSSINFER_DIT_BLOCKS environment variable) picks the DiT block implementation;\n"
@@ -475,6 +476,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       }
       else if (f == "--mode") options.mode = planner::parse_mode(v);
       else if (f == "--vram-budget") options.vram_budget = pipeline::vram_option_bytes(to_double(f, v), kGiB, f);
+      else if (f == "--vram-driver") options.vram_driver = pipeline::vram_option_bytes(to_double(f, v), 1024.0 * 1024.0, f);
       else if (f == "--vram-reserve") options.vram_reserve = pipeline::vram_option_bytes(to_double(f, v), 1024.0 * 1024.0, f);
       else if (f == "--host-ram-budget") options.host_ram_budget = pipeline::vram_option_bytes(to_double(f, v), kGiB, f);
       else if (f == "--cache-dir") options.cache_dir = path_arg(v, f);

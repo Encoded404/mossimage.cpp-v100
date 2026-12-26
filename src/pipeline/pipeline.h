@@ -249,9 +249,9 @@ Request request_from_parameters(const json::Value& doc);
 // on anything but comma-separated integers (range and uniqueness are checked by validate()).
 std::vector<int> parse_layer_list(std::string_view text);
 
-// A user-supplied memory size (`amount` units of `unit_bytes`, e.g. GiB) for PipelineOptions::vram_budget or
-// vram_reserve, in bytes. Throws std::invalid_argument naming `what` unless it is finite, positive, at least 1 MiB
-// (smaller values would truncate to 0, which means "no cap") and at most kMaxVramBytes.
+// A user-supplied memory size (`amount` units of `unit_bytes`, e.g. GiB) for PipelineOptions::vram_budget, vram_driver
+// or vram_reserve, in bytes. Throws std::invalid_argument naming `what` unless it is finite, positive, at least 1 MiB
+// (smaller values would truncate to 0, each field's automatic/none setting) and at most kMaxVramBytes.
 std::size_t vram_option_bytes(double amount, double unit_bytes, std::string_view what);
 
 // When a runtime LoRA is merged, keep the base weights of the merged modules for in-place re-merges (a strength or
@@ -261,9 +261,12 @@ enum class LoraPristine { kAuto, kKeep, kDrop };
 
 struct PipelineOptions {
   planner::Mode mode = planner::Mode::kBalanced;
-  // Cap on this process's device memory as NVML reports it (CUDA context included); 0 = free device memory -
-  // vram_reserve. The arena gets the budget minus planner::Budgets::context_bytes and vram_reserve.
+  // Cap on this process's device memory (CUDA context included); 0 = free device memory - vram_reserve. The arena gets
+  // the budget minus planner::Budgets::driver_bytes, known_outside and vram_reserve.
   std::size_t vram_budget = 0;
+  // Opaque device memory outside the arena: CUDA context, loaded modules, cuBLASLt handles and libraries. 0 = automatic
+  // (measure this process when possible, else the 512 MiB fallback); positive = an explicit override.
+  std::size_t vram_driver = 0;
   // Device memory left outside the arena for what is not allocated from it: CUDA context growth, lazily loaded
   // kernel modules, cuBLASLt handles.
   std::size_t vram_reserve = std::size_t{384} << 20;

@@ -802,7 +802,7 @@ class Server {
     std::optional<std::string> model, cache_dir, dit_file, te_file, vae_file, te, distill;
   };
   static void engine_request(const Params& p, EngineRequest& r) {
-    p.only({"model", "mode", "device", "vram_budget_bytes", "vram_reserve_bytes", "host_ram_budget_bytes", "cache_dir",
+    p.only({"model", "mode", "device", "vram_budget_bytes", "vram_driver_bytes", "vram_reserve_bytes", "host_ram_budget_bytes", "cache_dir",
             "embedding_cache", "direct_io", "block_path", "dit_file", "text_encoder_file", "vae_file", "tier", "attention",
             "lora_strict", "time_embedding_file", "distill", "certificate_dirs", "dit_direct_io", "te_host_pin"});
     mi_engine_params& e = r.e;
@@ -814,6 +814,7 @@ class Server {
     constexpr std::int64_t kMaxBytes = std::numeric_limits<std::int64_t>::max();
     if (const auto v = p.integer("device", 0, 1024)) e.device_index = static_cast<std::int32_t>(*v);
     if (const auto v = p.integer("vram_budget_bytes", 0, kMaxBytes)) e.vram_budget_bytes = static_cast<std::uint64_t>(*v);
+    if (const auto v = p.integer("vram_driver_bytes", 0, kMaxBytes)) e.vram_driver_bytes = static_cast<std::uint64_t>(*v);
     if (const auto v = p.integer("vram_reserve_bytes", 0, kMaxBytes)) e.vram_reserve_bytes = static_cast<std::uint64_t>(*v);
     if (const auto v = p.integer("host_ram_budget_bytes", 0, kMaxBytes)) e.host_ram_budget_bytes = static_cast<std::uint64_t>(*v);
     r.cache_dir = p.string("cache_dir");

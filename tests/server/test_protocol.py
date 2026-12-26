@@ -421,6 +421,9 @@ class CpuProtocolTest(ProtocolTestBase):
                              id="empty")
         self.assertError(r, "invalid_argument", "empty")
         self.assertIn("vram_budget_bytes", r["error"]["message"])
+        r = self.server.call("load", {"model": bundle, "tier": "reference", "vram_driver_bytes": 1000}, id="driver")
+        self.assertError(r, "invalid_argument", "driver")
+        self.assertIn("vram_driver_bytes", r["error"]["message"])
         self.assertEqual(self.server.call("status")["result"], {"state": "unloaded"})
 
     def test_p6_generate_params(self):

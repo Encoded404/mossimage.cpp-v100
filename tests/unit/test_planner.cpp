@@ -127,12 +127,48 @@ TEST(Planner, ArenaCapFromBudgets) {
   Budgets b;
   b.vram_free = gib(12);
   EXPECT_EQ(arena_cap(b), gib(12) - b.vram_reserve);
-  b.vram_budget = gib(7.5);  // NVML-visible: context and reserve come off
-  EXPECT_EQ(arena_cap(b), gib(7.5) - b.context_bytes - b.vram_reserve);
+  b.vram_budget = gib(7.5);  // process cap: driver, known outside and reserve come off
+  EXPECT_EQ(arena_cap(b), gib(7.5) - b.driver_bytes - b.known_outside.total() - b.vram_reserve);
   b.vram_budget = gib(40);  // never above what is free
   EXPECT_EQ(arena_cap(b), gib(12) - b.vram_reserve);
+  b.known_outside.other = std::size_t{3} << 30;
+  b.vram_budget = gib(7.5);
+  EXPECT_EQ(arena_cap(b), gib(7.5) - b.driver_bytes - b.known_outside.total() - b.vram_reserve);
   b.vram_free = 0;
   EXPECT_EQ(arena_cap(b), 0u);
+}
+
+// The device ledger is part of the plan, its cap arithmetic, the explanation and the JSON report.
+TEST(Planner, DeviceLedgerInPlan) {
+  Scenario s;
+  s.size = 512;
+  s.lengths = {32, 8};
+  s.vram_free_gib = 20.0;
+  PlanInputs in = s.inputs();
+  in.budgets.vram_budget = gib(18.0);
+  in.budgets.driver_bytes = std::size_t{480} << 20;
+  in.budgets.driver_source = DriverSource::kMeasured;
+  in.budgets.process_used_bytes = std::size_t{2} << 30;
+  in.budgets.known_outside.lora_side_branches = std::size_t{128} << 20;
+  in.budgets.known_outside.static_kernels = std::size_t{264} << 10;
+  const ExecutionPlan p = plan(in);
+  EXPECT_EQ(p.arena_cap_bytes, gib(18.0) - in.budgets.driver_bytes - in.budgets.known_outside.total() -
+                                   in.budgets.vram_reserve);
+  EXPECT_EQ(p.device_peak_bytes, p.arena_bytes + p.dit.graph_bytes + in.budgets.driver_bytes +
+                                     in.budgets.known_outside.total());
+  EXPECT_EQ(p.driver_bytes, in.budgets.driver_bytes);
+  EXPECT_EQ(p.driver_source, DriverSource::kMeasured);
+  EXPECT_EQ(p.known_outside.total(), in.budgets.known_outside.total());
+  EXPECT_EQ(p.process_used_bytes, in.budgets.process_used_bytes);
+  const mi::json::Value v = mi::json::parse(p.to_json());
+  EXPECT_EQ(v.at("driver_bytes").as_int(), static_cast<std::int64_t>(in.budgets.driver_bytes));
+  EXPECT_EQ(v.at("driver_source").as_string(), "measured");
+  EXPECT_EQ(v.at("known_outside_bytes").as_int(), static_cast<std::int64_t>(in.budgets.known_outside.total()));
+  EXPECT_EQ(v.at("known_outside").at("lora_side_branches").as_int(),
+            static_cast<std::int64_t>(in.budgets.known_outside.lora_side_branches));
+  EXPECT_EQ(v.at("process_used_bytes").as_int(), static_cast<std::int64_t>(*in.budgets.process_used_bytes));
+  EXPECT_NE(p.explanation.find("driver 0.47 GiB (measured)"), std::string::npos) << p.explanation;
+  EXPECT_NE(p.explanation.find("known 0.13 GiB"), std::string::npos) << p.explanation;
 }
 
 // The dev box (about 12 GiB free) on the AC7 scenario: the DiT stays resident and the decode is tiled instead of
@@ -985,7 +1021,8 @@ TEST(Planner, GraphMemoryCountsForResidentDit) {
   in.caps.dit_graph_bytes = std::size_t{42} << 20;
   const ExecutionPlan with = plan(in);
   EXPECT_EQ(with.dit.graph_bytes, std::size_t{42} << 20);
-  EXPECT_EQ(with.device_peak_bytes, with.arena_bytes + in.budgets.context_bytes + with.dit.graph_bytes);
+  EXPECT_EQ(with.device_peak_bytes, with.arena_bytes + in.budgets.driver_bytes + in.budgets.known_outside.total() +
+                                                with.dit.graph_bytes);
   EXPECT_LE(with.arena_bytes + with.dit.graph_bytes, with.arena_cap_bytes);
   EXPECT_EQ(mi::json::parse(with.to_json()).at("dit").at("graph_bytes").as_int(), 42 << 20);
   // A cap the chosen plan only fits without the graphs: with them it takes another configuration (a smaller decode
@@ -1000,9 +1037,9 @@ TEST(Planner, GraphMemoryCountsForResidentDit) {
   EXPECT_EQ(tight.dit.graph_bytes, tight.dit.residency == DitResidency::kStreamed ? 0u : in.caps.dit_graph_bytes);
 }
 
-// N4: a held resident DiT's live CUDA graphs are reused by the kept plan. vram_free (live free memory plus the arena)
-// does not count them, and the kept plan's own graph reservation must not be charged to the held arena again: a
-// request that fits the held arena with the held graphs keeps the loaded DiT.
+// N4: a held resident DiT's live CUDA graphs are reused by the kept plan. The caller counts the held arena and held
+// graphs as reclaimable from the start; the kept plan's own graph reservation must not be charged to the held arena
+// again: a request that fits the held arena with the held graphs keeps the loaded DiT.
 TEST(Planner, HeldDitGraphsAreNotCountedTwice) {
   Scenario s;
   s.size = 1024;
@@ -1016,9 +1053,10 @@ TEST(Planner, HeldDitGraphsAreNotCountedTwice) {
   const ExecutionPlan first = plan(in);
   ASSERT_EQ(first.dit.residency, DitResidency::kResident);
   ASSERT_EQ(first.dit.graph_bytes, in.caps.dit_graph_bytes);
-  // Loaded in exactly the arena it needs, its graphs captured; nothing else is free on the device.
+  // Loaded in exactly the arena it needs, its graphs captured; nothing else is free on the device. The caller adds
+  // both the held arena and the held graphs as reclaimable memory from the start of planning.
   const HeldDit held{first.arena_bytes, first.dit, first.dit.graph_bytes};
-  in.budgets.vram_free = first.arena_bytes + in.budgets.vram_reserve;
+  in.budgets.vram_free = first.arena_bytes + first.dit.graph_bytes + in.budgets.vram_reserve;
   // The request's own plan wants a larger arena (it would reload): the kept plan fits the held arena and graphs.
   ExecutionPlan larger = first;
   larger.arena_bytes = first.arena_bytes + gib(1.0);
@@ -1031,7 +1069,9 @@ TEST(Planner, HeldDitGraphsAreNotCountedTwice) {
   // Without the held graphs counted (none captured yet), the same budget leaves no room for them: the kept plan must
   // shrink (or the request's own plan stands).
   const HeldDit no_graphs{first.arena_bytes, first.dit, 0};
-  const ExecutionPlan q = prefer_held(in, larger, no_graphs, &kept);
+  PlanInputs without_graph_reclaim = in;
+  without_graph_reclaim.budgets.vram_free = first.arena_bytes + without_graph_reclaim.budgets.vram_reserve;
+  const ExecutionPlan q = prefer_held(without_graph_reclaim, larger, no_graphs, &kept);
   EXPECT_FALSE(kept && q.arena_bytes == first.arena_bytes) << q.explanation;
 }
 

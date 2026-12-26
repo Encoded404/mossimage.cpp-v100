@@ -111,6 +111,7 @@ TEST(CApiCheck, EngineRefusalsAgreeWithEngineCreate) {
       with([](mi_engine_params& p) { p.tier = MI_TIER_AUTO; }),
       with([](mi_engine_params& p) { p.mode = static_cast<mi_mode>(5); }),
       with([](mi_engine_params& p) { p.vram_budget_bytes = 1000; }),
+      with([](mi_engine_params& p) { p.vram_driver_bytes = 1000; }),
       with([](mi_engine_params& p) { p._reserved1 = 1; }),
       with([&](mi_engine_params& p) { p.dit_file = missing_s.c_str(); }),
   };

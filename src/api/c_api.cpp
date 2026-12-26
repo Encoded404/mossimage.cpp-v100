@@ -110,7 +110,7 @@ MI_LAYOUT(mi_probe_info, cublaslt_version, 592);
 MI_LAYOUT(mi_probe_info, _reserved1, 596);
 MI_LAYOUT(mi_probe_info, cublaslt_path, 600);
 MI_LAYOUT(mi_probe_info, cublaslt_error, 1112);
-static_assert(sizeof(mi_engine_params) == 168);
+static_assert(sizeof(mi_engine_params) == 176);
 MI_LAYOUT(mi_engine_params, struct_size, 0);
 MI_LAYOUT(mi_engine_params, model_path, 8);
 MI_LAYOUT(mi_engine_params, model_format, 16);
@@ -140,6 +140,7 @@ MI_LAYOUT(mi_engine_params, dit_direct_io, 152);
 MI_LAYOUT(mi_engine_params, te_host_pin, 156);
 MI_LAYOUT(mi_engine_params, lora_pristine, 160);
 MI_LAYOUT(mi_engine_params, lora_premerge, 164);
+MI_LAYOUT(mi_engine_params, vram_driver_bytes, 168);
 static_assert(sizeof(mi_progress) == 56);
 MI_LAYOUT(mi_progress, struct_size, 0);
 MI_LAYOUT(mi_progress, phase, 8);
@@ -512,7 +513,8 @@ static_assert(MI_LATENT_CHANNELS == mi::moss_dit::kLatentChannels && MI_TEXT_DIM
 constexpr std::size_t kEngineParamsSizes[] = {offsetof(mi_engine_params, dit_file),
                                                offsetof(mi_engine_params, time_embedding_file),
                                                offsetof(mi_engine_params, certificate_dirs),
-                                               offsetof(mi_engine_params, lora_pristine), sizeof(mi_engine_params)};
+                                               offsetof(mi_engine_params, lora_pristine),
+                                               offsetof(mi_engine_params, vram_driver_bytes), sizeof(mi_engine_params)};
 constexpr std::size_t kGenParamsSizes[] = {offsetof(mi_gen_params, scheduler), offsetof(mi_gen_params, init_image),
                                             offsetof(mi_gen_params, control_adapter), offsetof(mi_gen_params, reference_images),
                                             offsetof(mi_gen_params, vision_images), offsetof(mi_gen_params, vision_start),
@@ -527,7 +529,8 @@ static_assert(kTierInfoSizes[0] == 32, "the 1.0.0 mi_tier_info");
 // mi_memory_stats (1.0.0: 56 bytes), mi_accel_info (an earlier 1.1.0 header: 24 bytes).
 constexpr std::size_t kMemoryStatsSizes[] = {offsetof(mi_memory_stats, host_copy_bytes), sizeof(mi_memory_stats)};
 constexpr std::size_t kAccelInfoSizes[] = {offsetof(mi_accel_info, step_cache_threshold), sizeof(mi_accel_info)};
-static_assert(kEngineParamsSizes[2] == 136 && kEngineParamsSizes[3] == 160 && kTimingsSizes[1] == 128 &&
+static_assert(kEngineParamsSizes[2] == 136 && kEngineParamsSizes[3] == 160 && kEngineParamsSizes[4] == 168 &&
+                  kTimingsSizes[1] == 128 &&
                   kMemoryStatsSizes[0] == 56 && kAccelInfoSizes[0] == 24,
               "the earlier layouts");
 static_assert(kEngineParamsSizes[0] == 80 && kGenParamsSizes[0] == 168 && kTimingsSizes[0] == 104, "the 0.1.0 layouts");

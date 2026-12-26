@@ -34,6 +34,7 @@
 #endif
 
 #include "core/cuda_check.h"
+#include "kernels/static_memory.h"
 #include "models/flux2_vae/flux2_vae.h"
 #include "models/moss_dit/moss_dit.h"
 #include "pipeline/hardware_profile.h"
@@ -334,11 +335,13 @@ TEST(PipelineRequest, VramOptionBytes) {
   EXPECT_EQ(mi::pipeline::vram_option_bytes(12, kGiB, "--vram-budget"), std::size_t{12} << 30);
   EXPECT_EQ(mi::pipeline::vram_option_bytes(1.5, kGiB, "--vram-budget"), std::size_t{3} << 29);
   EXPECT_EQ(mi::pipeline::vram_option_bytes(384, kMiB, "--vram-reserve"), std::size_t{384} << 20);
+  EXPECT_EQ(mi::pipeline::vram_option_bytes(96, kMiB, "--vram-driver"), std::size_t{96} << 20);
   EXPECT_EQ(mi::pipeline::vram_option_bytes(1024, kGiB, "--vram-budget"), mi::pipeline::kMaxVramBytes);
   for (const double bad : {0.0, -1.0, std::nan(""), double{INFINITY}, -double{INFINITY}, 1024.001, 1e300, 1e-9}) {
     EXPECT_THROW(mi::pipeline::vram_option_bytes(bad, kGiB, "--vram-budget"), std::invalid_argument) << bad;
   }
   EXPECT_THROW(mi::pipeline::vram_option_bytes(0.5, kMiB, "--vram-reserve"), std::invalid_argument);  // below 1 MiB
+  EXPECT_THROW(mi::pipeline::vram_option_bytes(0.5, kMiB, "--vram-driver"), std::invalid_argument);
   EXPECT_THROW(mi::pipeline::vram_option_bytes(2e6, kMiB, "--vram-reserve"), std::invalid_argument);  // above 1024 GiB
 }
 
@@ -958,7 +961,8 @@ TEST(PipelineEndToEnd, CancelsWithinPhases) {
   const std::size_t cap = mi::moss_dit::MossDit::persistent_bytes(index) + mi::flux2_vae::Flux2VaeDecoder::persistent_bytes(index) +
                           (std::size_t{1280} << 20);
   const mi::planner::Budgets defaults;
-  options.vram_budget = cap + defaults.context_bytes + options.vram_reserve;
+  options.vram_driver = defaults.driver_bytes;  // pin the cap: this test sizes the arena exactly
+  options.vram_budget = cap + defaults.driver_bytes + mi::kernels::static_device_bytes() + options.vram_reserve;
   mi::pipeline::Pipeline pipe(options);
   std::atomic<bool> cancel{false};
 
@@ -1064,13 +1068,14 @@ TEST(PipelineEndToEnd, TiledAndUntiledDecodeGiveTheSameImage) {
   mi::pipeline::PipelineOptions options;
   options.embedding_cache = false;
   const mi::planner::Budgets defaults;
+  options.vram_driver = defaults.driver_bytes;  // pin the cap: this test sizes the arena exactly
   // The default budget is the free device memory, and a larger vram_budget cannot add memory, only cap it. So the
   // untiled run may tile only on a GPU without room for the resident DiT plus the untiled decode (1 GiB of slack for
   // the planner's other terms); with room, tiling would be a planner regression.
   const std::size_t untiled_need =
       mi::moss_dit::MossDit::persistent_bytes(index) + mi::flux2_vae::Flux2VaeDecoder::persistent_bytes(index) +
       mi::flux2_vae::Flux2VaeDecoder::workspace_bytes(mi::flux2_vae::decoder_config(index), 1024, 1024) +
-      defaults.context_bytes + options.vram_reserve +
+      defaults.driver_bytes + mi::kernels::static_device_bytes() + options.vram_reserve +
       (std::size_t{1} << 30);
   const bool room_for_untiled = mi::runtime::DeviceArena::free_device_bytes() >= untiled_need;
   mi::pipeline::Result untiled;
@@ -1086,7 +1091,7 @@ TEST(PipelineEndToEnd, TiledAndUntiledDecodeGiveTheSameImage) {
   }
   const std::size_t cap = mi::moss_dit::MossDit::persistent_bytes(index) + mi::flux2_vae::Flux2VaeDecoder::persistent_bytes(index) +
                           (std::size_t{1280} << 20);
-  options.vram_budget = cap + defaults.context_bytes + options.vram_reserve;
+  options.vram_budget = cap + defaults.driver_bytes + mi::kernels::static_device_bytes() + options.vram_reserve;
   mi::pipeline::Pipeline pipe(options);
   const mi::pipeline::Result tiled = pipe.generate(req);
   std::printf("[pipeline decode] untiled %.2f s (%s); tiled %.2f s (%s)\n", untiled.timings.decode_s,

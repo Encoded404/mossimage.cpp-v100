@@ -78,6 +78,8 @@
 namespace mi::moss_dit {
 
 inline constexpr int kDim = 3072;
+// Replacement step-embedding device buffer held outside the arena (9 * kDim fp32 values).
+inline constexpr std::size_t kTimeEmbeddingDeviceBytes = std::size_t{9} * static_cast<std::size_t>(kDim) * sizeof(float);
 inline constexpr int kHeads = 24;
 inline constexpr int kHeadDim = 128;
 inline constexpr int kLayers = 42;
@@ -447,6 +449,8 @@ class MossDit {
   // forwards; `te` is copied.
   void set_time_embedding(const TimeEmbeddingFp32* te);
   bool has_time_embedding() const { return te_ != nullptr; }
+  // Device bytes the replacement step embedder currently holds outside the arena (0 without one).
+  std::size_t time_embedding_bytes() const { return te_buf_.size(); }
 
   // Stack bytes forward() needs for a latent grid of height x width (= image size / 16) and the rows'
   // text lengths, in row order, with block path `path`; also enough for any subset of these rows. The fused paths
