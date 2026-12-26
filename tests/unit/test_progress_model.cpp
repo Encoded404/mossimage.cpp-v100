@@ -273,6 +273,33 @@ TEST(ProgressModel, ColdLoadEstimate) {
   EXPECT_NEAR(mi::api::generate_segments(plan, hw, cold, bytes, shape)[1].seconds, 0.1, 1e-12);
 }
 
+TEST(ProgressModel, HostCacheFillIsPartOfTheLoad) {
+  mi::planner::ExecutionPlan plan = resident_plan();
+  plan.dit.residency = mi::planner::DitResidency::kStreamed;
+  plan.dit.source = mi::planner::DitSource::kMixed;
+  plan.dit.host_blocks = 4;
+  plan.dit.device_bytes = 10'000'000'000;
+  plan.dit.host_stream_bytes = 2'000'000'000;
+  plan.dit.stream_bytes = 4'000'000'000;
+  mi::planner::HardwareProfile hw = slow_disk();
+  const ModelBytes bytes{14'000'000'000, 200'000'000};
+  JobShape shape;
+  shape.total_steps = shape.first_steps = 20;
+  HeldModels cold;
+  // The streamed device bytes plus the files read into the pinned host cache, both at the cold file rate.
+  EXPECT_NEAR(mi::api::load_estimates(plan, hw, cold, bytes, shape).dit, 10e9 / 2e9 + 2e9 / 2e9, 1e-9);
+  hw.direct_gbps = 20;  // capped by the H2D rate
+  EXPECT_NEAR(mi::api::load_estimates(plan, hw, cold, bytes, shape).dit, (10e9 + 2e9) / 12e9, 1e-9);
+  // A changed host-cache set is a different residency and loads.
+  HeldModels warm;
+  warm.warm = true;
+  warm.dit = true;
+  warm.last_dit = plan.dit;
+  EXPECT_TRUE(mi::api::load_estimates(plan, hw, warm, bytes, shape).dit_held);
+  plan.dit.host_blocks = 3;
+  EXPECT_FALSE(mi::api::load_estimates(plan, hw, warm, bytes, shape).dit_held);
+}
+
 // The warm / cold record across jobs, as the adapter feeds it.
 TEST(ProgressModel, HeldModelsRecord) {
   const mi::planner::ExecutionPlan plan = resident_plan();

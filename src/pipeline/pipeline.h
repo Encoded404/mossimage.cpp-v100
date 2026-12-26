@@ -398,9 +398,11 @@ struct MemoryStats {
 struct DitStreamStats {
   bool streamed = false;   // some blocks were streamed
   int resident_blocks = 0;
+  int host_blocks = 0;      // streamed blocks served from the pinned host cache
   int buffers = 0;
-  std::string source;      // "file" (page cache or disk) or "host_pinned"
-  std::string io;          // file/mixed streamed blocks: "direct" or "buffered"; empty for the other sources
+  std::string source;      // "file", "host_pinned" or "mixed"
+  std::string io;          // file/mixed streamed blocks: "direct" or "buffered"; empty when no file block remains
+  std::uint64_t host_pinned_bytes = 0;  // pinned host memory held for the streamed blocks (not the reader rings)
   std::uint64_t bytes = 0;  // copied to the device over every step
   double copy_s = 0;        // copy streams busy
   double stall_s = 0;       // compute stream waiting for streamed weights
@@ -422,8 +424,9 @@ struct DitStreamStats {
 struct DitLoadReport {
   std::string source;   // "" (no load in the call), "files", or "host_copy" (the weights a soft unload kept in RAM)
   std::string io;       // "files": "direct" or "buffered"
-  std::string note;     // why buffered (PipelineOptions::dit_load_direct_io, or what the file system allows)
+  std::string note;     // why buffered, or why an optional host-cache pin fell back to the file
   std::uint64_t bytes = 0;
+  std::uint64_t host_copy_bytes = 0;  // of bytes: read into the DiT's pinned host block cache at load
   double seconds = 0;
   double gbps() const { return seconds > 0 ? static_cast<double>(bytes) / seconds / 1e9 : 0.0; }
 };
@@ -498,6 +501,7 @@ struct Result {
   std::string te_source;     // the bundle's text_encoder directory or PipelineOptions::text_encoder_file
   std::string te_precision;  // qwen35_text::precision_name: "bf16", "int8_convrot", "w4a8"
   std::string te_note;       // e.g. a pinned host copy that could not be allocated (the encoder streamed instead)
+  std::string dit_note;      // e.g. optional DiT host-cache pinning disabled after a failed pinned allocation
   std::string preload_note;  // preload(): what it did not load and why (e.g. a DiT the plan parks for the encoder)
   std::string vae_source;    // the bundle's vae directory or PipelineOptions::vae_file
   // Runtime LoRAs: how each file was read and applied (lora::FileReport), and the losses to show the user (merged

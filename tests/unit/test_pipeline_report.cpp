@@ -43,9 +43,17 @@ mi::pipeline::Result sample_result() {
   r.hardware.h2d_gbps = 24.0;
   r.dit_stream.streamed = true;
   r.dit_stream.resident_blocks = 20;
+  r.dit_stream.host_blocks = 0;
   r.dit_stream.buffers = 3;
   r.dit_stream.source = "host_pinned";
   r.dit_stream.bytes = 12345678901ull;
+  r.dit_stream.host_pinned_bytes = 4096;
+  r.dit_note = "optional host cache pin failed";
+  r.dit_load.source = "files";
+  r.dit_load.io = "direct";
+  r.dit_load.bytes = 1000;
+  r.dit_load.host_copy_bytes = 400;
+  r.dit_load.seconds = 0.5;
   r.dit_stream.copy_s = 0.5;
   r.dit_stream.stall_s = 0.125;
   r.dit_stream.stalls = 4;
@@ -120,6 +128,7 @@ TEST(PipelineReport, FieldsAreValidJsonWithEveryKey) {
   EXPECT_EQ(doc.at("models").at("dit").at("source").as_string(), "/m/dit.safetensors");
   EXPECT_EQ(doc.at("models").at("dit").at("linears").as_string(), "int8_convrot256");
   EXPECT_EQ(doc.at("models").at("dit").at("tier").as_string(), "high");
+  EXPECT_EQ(doc.at("models").at("dit").at("note").as_string(), "optional host cache pin failed");
   EXPECT_EQ(doc.at("models").at("dit").find("certified"), nullptr);
   EXPECT_TRUE(doc.at("tokens").at("prompt").at("truncated").as_bool());
   EXPECT_EQ(doc.at("tokens").at("prompt").at("dropped").as_int(), 5);
@@ -131,8 +140,10 @@ TEST(PipelineReport, FieldsAreValidJsonWithEveryKey) {
   const mi::json::Value& ds = doc.at("dit_stream");
   EXPECT_TRUE(ds.at("streamed").as_bool());
   EXPECT_EQ(ds.at("resident_blocks").as_int(), 20);
+  EXPECT_EQ(ds.at("host_blocks").as_int(), 0);
   EXPECT_EQ(ds.at("buffers").as_int(), 3);
   EXPECT_EQ(ds.at("source").as_string(), "host_pinned");
+  EXPECT_EQ(ds.at("host_pinned_bytes").as_int(), 4096);
   EXPECT_TRUE(ds.find("io") != nullptr);
   EXPECT_TRUE(ds.at("io").is_null());  // host_pinned streamed blocks do not read the files
   EXPECT_EQ(ds.at("bytes").as_int(), 12345678901);
@@ -141,6 +152,10 @@ TEST(PipelineReport, FieldsAreValidJsonWithEveryKey) {
   ASSERT_EQ(ds.at("steps").as_array().size(), 2u);
   EXPECT_EQ(ds.at("steps").as_array()[0].at("stall_s").as_double(), 0.0625);
   EXPECT_EQ(ds.at("steps").as_array()[1].at("h2d_gbps").as_double(), 24.0);
+  EXPECT_EQ(doc.at("dit_load").at("source").as_string(), "files");
+  EXPECT_EQ(doc.at("dit_load").at("io").as_string(), "direct");
+  EXPECT_EQ(doc.at("dit_load").at("bytes").as_int(), 1000);
+  EXPECT_EQ(doc.at("dit_load").at("host_copy_bytes").as_int(), 400);
   EXPECT_EQ(doc.at("timings_s").at("steps").as_array().size(), 2u);
 }
 

@@ -1219,10 +1219,12 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     merge(m);
     return m;
   };
+  std::bitset<kNumBlocks> required_host;
   if (merges != nullptr && residency.streamed()) {
     const auto mask = resident_mask(residency.resident_blocks);
     for (int b = 0; b < kLayers; ++b) {
       if (mask.test(static_cast<std::size_t>(b)) || !block_has_merges(*merges, b)) continue;
+      required_host.set(static_cast<std::size_t>(b));
       const bool hosted = residency.source == StreamSource::kHostPinned ||
                           (residency.source == StreamSource::kMixed &&
                            residency.host_blocks.test(static_cast<std::size_t>(b)));
@@ -1272,13 +1274,24 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     }
   }
 
-  // Resident blocks are uploaded like the other groups; streamed ones are validated (and, for a pinned host source,
-  // read into pinned memory).
+  // Resident blocks are uploaded like the other groups; streamed ones are validated (and, for a pinned host source or a
+  // planned host cache, read into pinned memory). Required (LoRA-merged) blocks stay fatal if their pin fails.
   blocks_ = std::make_unique<BlockWeights>(index, arena, residency, upload, [&](const WeightGroup& g) {
+    (void)g;
     check_cancel();
-    if (residency.source == StreamSource::kHostPinned) load_stats_.bytes += g.total_bytes;
-  }, quant, [&](const TensorMap& host) { merge(host); });
-  host_bytes_ = BlockWeights::host_bytes(index, residency);
+  }, quant, [&](const TensorMap& host) { merge(host); }, required_host, direct_io);
+  const Residency& actual = blocks_->residency();
+  for (int b = 0; b < kLayers; ++b) {
+    if (!required_host.test(static_cast<std::size_t>(b))) continue;
+    const bool hosted = actual.source == StreamSource::kHostPinned ||
+                        (actual.source == StreamSource::kMixed &&
+                         actual.host_blocks.test(static_cast<std::size_t>(b)));
+    if (!hosted) {
+      throw std::invalid_argument("mi::moss_dit: a required pinned host block fell back to the file");
+    }
+  }
+  load_stats_.bytes += blocks_->host_copy_read_bytes();
+  host_bytes_ = BlockWeights::host_bytes(index, actual);
   ring.synchronize();
   // The merges below run on the legacy stream, which does not order after the engine's non-blocking streams: nothing
   // queued on the compute stream during the load may still touch the weights they rewrite.
@@ -1322,7 +1335,8 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     blocks_->convert_weights_to_f16(nullptr);
     MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
   }
-  load_stats_.direct = readers.all_direct();
+  load_stats_.direct = readers.all_direct() && blocks_->readers_direct();
+  load_stats_.direct_refused = (direct_io && !readers.all_direct()) || blocks_->direct_refused();
   for (cudaEvent_t& e : block_done_) MI_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   load_stats_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }

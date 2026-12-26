@@ -24,15 +24,8 @@ using planner::DitResidency;
 
 double bytes_per_s(double gbps) { return std::max(1e-3, gbps) * 1e9; }
 
-// The planner's keep_dit test: the residency, and what parks or streams.
-bool same_residency(const DitPlan& a, const DitPlan& b) {
-  if (a.residency != b.residency) return false;
-  if (a.residency == DitResidency::kParked) {
-    return a.park_for_text_encoder == b.park_for_text_encoder && a.park_for_decode == b.park_for_decode;
-  }
-  if (a.residency != DitResidency::kStreamed) return true;
-  return a.resident_blocks == b.resident_blocks && a.buffers == b.buffers && a.source == b.source;
-}
+// The planner's keep_dit test (including the host-cache block set).
+bool same_residency(const DitPlan& a, const DitPlan& b) { return planner::same_dit_residency(a, b); }
 
 // Weight files into host memory, GB/s. Cold: the measured direct-I/O load rate (a cold DiT load reads direct), else
 // the cold-disk rate. Warm (files this engine read before): the learned warm load mode's rate, else the page cache's.
@@ -222,15 +215,16 @@ LoadEstimates load_estimates(const planner::ExecutionPlan& plan, const planner::
   e.dit_held = held.dit && same_residency(held.last_dit, plan.dit) && held.last_merge_key == shape.merge_key;
   if (shape.total_steps > 0 && !e.dit_held) {
     const double device = static_cast<double>(plan.dit.device_bytes);
+    const double files = bytes_per_s(file_gbps(hw, held.dit_files_read));
     if (held.dit_host_copy) {
       e.dit = device / h2d;
     } else {
-      const double files = bytes_per_s(file_gbps(hw, held.dit_files_read));
       e.dit = device / std::min(files, h2d);
-      // Streamed blocks from a pinned host copy: the copy is read from the files first.
-      if (plan.dit.residency == DitResidency::kStreamed && plan.dit.source == planner::DitSource::kHostPinned) {
-        e.dit += static_cast<double>(plan.dit.stream_bytes) / files;
-      }
+    }
+    // Streamed blocks in a pinned host copy (all of them or the planned host cache): the copy is filled from the files
+    // during the load.
+    if (plan.dit.residency == DitResidency::kStreamed) {
+      e.dit += static_cast<double>(plan.dit.host_stream_bytes) / std::min(files, h2d);
     }
   }
   if (!held.warm) {

@@ -25,13 +25,14 @@
 // generation, a disk read when the page cache cannot hold it) is chosen only when nothing else fits; min_memory parks
 // only when that lowers the device peak.
 // DiT block streaming (P4) is exact too. Streamed candidates keep either no block resident (least memory) or as many
-// as fit the cap, with 2..dit_max_buffers device block buffers, from the weight files or (when the page cache is not
-// expected to hold the weights, or in max_speed) a pinned host copy. Their time is the step's compute plus the part of
-// the copy not hidden behind it. balanced and max_speed stream only when no plan keeps the whole DiT resident (then
-// before parking it), keeping as many blocks resident as fit; min_memory streams whenever that lowers the device peak.
-// In every mode, candidates over the mode's host-private target are chosen only when nothing within it fits. When no
-// candidate fits at all, plan() throws BudgetError carrying the smallest requirement over every configuration (the
-// request cannot fit in any mode).
+// as fit the cap, with 2..dit_max_buffers device block buffers, from the weight files, a pinned host copy (when the
+// page cache is not expected to hold the weights, or in max_speed), or a budgeted mix: as many streamed blocks as the
+// remaining host budget lets the engine pin in RAM, the rest from the files. Their time is the step's compute plus
+// the part of the copy not hidden behind it. balanced and max_speed stream only when no plan keeps the whole DiT
+// resident (then before parking it), keeping as many blocks resident as fit; min_memory streams whenever that lowers
+// the device peak and adds no optional host cache. In every mode, candidates over the mode's host-private target are
+// chosen only when nothing within it fits. When no candidate fits at all, plan() throws BudgetError carrying the
+// smallest requirement over every configuration (the request cannot fit in any mode).
 #pragma once
 
 #include <cstddef>
@@ -78,7 +79,7 @@ enum class DitResidency {
 enum class DitSource {
   kFile,        // the weight files through small pinned rings: page cache (file-backed, not private) or disk
   kHostPinned,  // a pinned host copy of the streamed blocks (host private memory: their full size)
-  kMixed,       // the files for unmerged blocks and a pinned host copy for the merged ones
+  kMixed,       // pinned host copies for a planned subset of the streamed blocks (LoRA-merged blocks always), files for the rest
 };
 // Precision of the DiT's block linears, from the loaded file (P6): bf16 (the bundle, or a bf16 single file), INT8
 // ConvRot (a file with any INT8 linear; mixed files that keep some linears bf16 count as int8), INT4 ConvRot (a file
@@ -222,8 +223,9 @@ struct RequestShape {
   // Weight files expected in the page cache (cost model only). The pipeline learns it from the last file-streamed
   // text-encoder pass (weights_cached_from_stream); false makes a host-resident text encoder pay off.
   bool weights_cached = true;
-  // The DiT's weight files in the page cache (streamed blocks and reloads read them): learned from the last
-  // file-streamed denoise; false makes a pinned host copy of the streamed blocks pay off.
+  // The DiT's weight files in the page cache (streamed blocks and reloads read them): the planner's input is the
+  // actual file page-cache fraction when the platform can report it, else the learner's verdict. False makes a pinned
+  // host copy (all or part of the streamed blocks) pay off.
   bool dit_weights_cached = true;
   // The VAE decoder already sits in the arena's persistent region from an earlier request: its bytes count in every
   // phase even when this request does not decode (only recreating the arena drops it).
@@ -317,13 +319,20 @@ struct Capabilities {
   std::size_t dit_graph_bytes = 0;
   std::size_t dit_ring_bytes = 0;  // P4 pinned host staging of the file source (its readers' rings)
   bool dit_host_pinned = false;    // P4 a pinned host copy of the streamed blocks as the source
-  // Streamed blocks may come from the weight files (false: only from a pinned host copy, e.g. blocks that carry merged
-  // runtime-LoRA weights, which the files do not hold).
+  // Streamed blocks may come from the weight files as the pure kFile source (false: a block with merged runtime-LoRA
+  // weights has no file bytes, so only the mixed source applies; its unmerged blocks still read the files).
   bool dit_file_source = true;
-  // Merged runtime-LoRA blocks may stream from a pinned host copy while the unmerged ones keep reading the files.
-  bool dit_mixed_source = false;
-  // kMixed: total host bytes the streamed blocks hold for `resident_blocks` (pinned copies plus the file readers' rings).
-  std::function<std::size_t(int resident_blocks)> dit_mixed_host_bytes;
+  // A streamed DiT may pin a planned subset of its streamed blocks in host RAM (moss_dit::StreamSource::kMixed). The
+  // host bytes of that selection come from dit_host_bytes; the mandatory subset from dit_required_host_blocks.
+  bool dit_host_cache = false;
+  // Whether the non-mandatory part of that host cache may be planned; false after a failed optional pin until a full
+  // unload/restart. Mandatory (LoRA) blocks still use dit_host_cache/dit_required_host_blocks.
+  bool dit_host_cache_optional = true;
+  // How many streamed blocks must be hosted for `resident_blocks` (runtime-LoRA merged blocks that stay streamed).
+  std::function<int(int resident_blocks)> dit_required_host_blocks;
+  // kMixed: total private host bytes for `host_blocks` hosted streamed blocks of `resident_blocks` (pinned copies plus
+  // the file readers' rings when any streamed block remains file-backed), matching BlockWeights::host_bytes.
+  std::function<std::size_t(int resident_blocks, int host_blocks)> dit_host_bytes;
   // The GPU runs INT4 tensor-core MMA natively (moss_dit::int4_mma_native: compute capability 8.x). Without it the INT4
   // linears run the INT8 GEMMs on unpacked operands, and are costed at that speed.
   bool int4_mma_native = true;
@@ -382,10 +391,15 @@ struct DitPlan {
   int resident_blocks = 0;  // kStreamed: blocks kept resident (the others stream); otherwise every block
   int buffers = 0;          // kStreamed: device block buffers (>= 2; min(buffers, streamed blocks) are allocated)
   int prefetch_blocks = 0;  // kStreamed: lookahead on the copy streams (buffers - 1)
+  // kStreamed: streamed blocks served from a pinned host copy (including runtime-LoRA mandatory blocks); 0 for kFile,
+  // all streamed blocks for kHostPinned.
+  int host_blocks = 0;
   DitSource source = DitSource::kFile;  // kStreamed
   // kStreamed, per step (cost model): bytes copied, copy time at the expected rate, compute time, and the fraction
-  // of the copy expected to run hidden behind compute.
+  // of the copy expected to run hidden behind compute. host_stream_bytes is the portion of stream_bytes served from
+  // the pinned host copy (the rest is file-backed).
   std::size_t stream_bytes = 0;
+  std::size_t host_stream_bytes = 0;
   double transfer_s = 0;
   double compute_s = 0;
   double hidden = 1.0;
@@ -439,9 +453,11 @@ struct PhasePeaks {
 struct TimeEstimate {
   double text_encoder_s = 0;
   double dit_load_s = 0;  // per-generation reloads (parking)
+  double dit_host_cache_fill_s = 0;  // of the first load: bytes read into the pinned host block cache
   double denoise_s = 0;
   double reference_prefill_s = 0;  // of denoise_s: the reference prefills (RequestShape; not in the plan JSON)
   double decode_s = 0;
+  // The host-cache fill is part of the DiT load, not of a steady-state generation (models already loaded).
   double total_s() const { return text_encoder_s + dit_load_s + denoise_s + decode_s; }
 };
 
@@ -497,8 +513,8 @@ struct PlanInputs {
   Mode mode = Mode::kBalanced;
   AttentionMode attention = AttentionMode::kExact;  // the DiT's attention kernel (cost model)
   bool cache_disk_spill = false;
-  // Only plans with this DiT residency (residency, and when streamed: resident blocks, buffers, source): the pipeline
-  // asks whether its loaded DiT can serve the request before dropping it.
+  // Only plans with this DiT residency (residency, and when streamed: resident blocks, buffers, source, host blocks):
+  // the pipeline asks whether its loaded DiT can serve the request before dropping it.
   std::optional<DitPlan> keep_dit;
 };
 
@@ -510,7 +526,7 @@ std::size_t arena_cap(const Budgets& budgets);
 ExecutionPlan plan(const PlanInputs& inputs);
 
 // A pipeline's loaded DiT: the arena it lives in and its residency (residency; when streamed: resident_blocks,
-// buffers, source). Every non-streamed residency is "all blocks resident".
+// buffers, source, host_blocks). Every non-streamed residency is "all blocks resident".
 struct HeldDit {
   std::size_t arena_bytes = 0;
   DitPlan dit;
@@ -518,6 +534,10 @@ struct HeldDit {
   // to Budgets::vram_free before planning: a kept plan reuses it and a reload frees it.
   std::size_t graph_bytes = 0;
 };
+
+// Same streamed residency, including the host-cache block count: a different source, resident-block count, buffer
+// count or pinned-host set reloads the loaded DiT. Non-streamed residencies compare only residency/parking.
+bool same_dit_residency(const DitPlan& a, const DitPlan& b);
 
 // Chooses between `fresh` (= plan(inputs)) and the plan that keeps the loaded DiT: the request planned inside the held
 // arena with the loaded residency. Whenever running `fresh` would drop the loaded DiT (another residency, or an arena

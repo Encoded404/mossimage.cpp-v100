@@ -50,10 +50,14 @@ kept for in-place re-merges, and the pinned host copy of streamed blocks that ca
   host target allows and drop them automatically under pressure. Dropping them merges the loaded base in place; a
   strength or placement change then reloads the DiT instead of re-merging it. `keep` and `drop` override the automatic
   choice. `lora_notes` says when a drop applied. `LoadOptions::keep_pristine` remains the stack-level switch.
-- **Unmerged blocks no longer become host-pinned because another block was merged.** The streamed DiT can mix
-  sources: blocks with merged adapters use their pinned host copy, and the other blocks keep reading the weight files
-  through the normal reader rings. The planner prices only the hosted blocks
-  (`Capabilities.dit_mixed_source` / `dit_mixed_host_bytes`). A fully merged full-DiT LoRA still needs its pinned
+- **A streamed DiT can hold a budgeted partial pinned host cache.** The planner's new mixed source
+  (`Capabilities.dit_host_cache` / `dit_host_bytes` / `dit_required_host_blocks`) pins as many streamed
+  blocks as fit in the mode's remaining host target and the system's available-memory headroom;
+  the rest keep reading the weight files through the normal reader rings. `balanced` and
+  `max_speed` use it when the files are cold (and `max_speed` even when they are warm),
+  `min_memory` adds no optional cache, and blocks with merged adapters always use their pinned
+  copy. Optional pinning is disabled for a DiT source after a failed pinned allocation until
+  `release_device_memory(false)` or a restart. A fully merged full-DiT LoRA still needs its pinned
   copy unless one of the other two paths applies.
 - **A premerged single-file DiT is used under pressure in any mode, or on request.** `--lora-premerge` forces the
   merge into `<cache-dir>/lora/` before planning. Otherwise the planner evaluates an existing cache in every mode and,

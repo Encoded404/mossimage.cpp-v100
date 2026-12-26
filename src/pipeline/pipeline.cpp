@@ -835,6 +835,7 @@ ReleaseReport Pipeline::release_device_memory(bool keep_host_copy, const std::at
     m.dit_host_src = nullptr;
     m.drop_te_host();
     for (auto& [key, t] : m.te_sources) t->pin_failed = false;  // a full unload: pinning may be tried again
+    for (auto& [key, d] : m.dit_sources) d->host_cache_failed = false;  // likewise for the DiT host cache
   } else if (copy_src != nullptr && !(m.dit_host && m.dit_host_src == copy_src)) {
     // The DiT's weight files into pinned RAM (the next load reads the same bytes from there) when the host has the room
     // (Impl::host_copy_room). A failure or a cancel only means no copy: the release itself is done.
@@ -1336,7 +1337,10 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
   in.request.decode = need_decoder;
   in.request.te_cached = te_lengths.empty();
   in.request.weights_cached = m.weights_cached();
-  in.request.dit_weights_cached = m.dit_weights_cached();
+  {
+    const double fraction = m.dit_cached_fraction(src);
+    in.request.dit_weights_cached = fraction >= 0 ? fraction >= kDitCachedFraction : m.dit_weights_cached();
+  }
   in.request.vae_resident = needed_vae + held_vae > 0;
   in.workspaces.text_encoder = [&](planner::TeResidency residency, int buffers) {
     return m.te_workspace(tes, te_lengths, m.te_options(tes, residency, buffers, false)) + c.vision_bytes;
@@ -1400,7 +1404,34 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
     file.resident_blocks = 0;
     in.caps.dit_ring_bytes = moss_dit::BlockWeights::host_bytes(*src.index, file);
   }
-  in.caps.dit_host_pinned = true;
+  in.caps.dit_host_pinned = !src.host_cache_failed;  // a failed optional pin disables the all-host source too
+  std::bitset<moss_dit::kNumBlocks> merged_blocks;
+  if (m.lora_stack) {
+    for (int bi = 0; bi < moss_dit::kLayers; ++bi) {
+      if (moss_dit::MossDit::block_has_merges(*m.lora_stack, bi)) merged_blocks.set(static_cast<std::size_t>(bi));
+    }
+  }
+  in.caps.dit_host_cache = true;
+  in.caps.dit_host_cache_optional = !src.host_cache_failed;
+  if (src.host_cache_failed) {
+    r.dit_note = "optional DiT host-cache pinning disabled after a failed pinned allocation (until "
+                 "release_device_memory(false) or a restart)";
+  }
+  in.caps.dit_required_host_blocks = [merged_blocks](int resident_blocks) {
+    return static_cast<int>((merged_blocks & ~moss_dit::resident_mask(resident_blocks)).count());
+  };
+  in.caps.dit_host_bytes = [index = src.index, merged_blocks](int resident_blocks, int host_blocks) {
+    moss_dit::Residency res;
+    res.resident_blocks = resident_blocks;
+    res.source = moss_dit::StreamSource::kMixed;
+    res.host_blocks = moss_dit::host_block_mask(resident_blocks, host_blocks, merged_blocks);
+    return moss_dit::BlockWeights::host_bytes(*index, res);
+  };
+  if (merged_blocks.any()) {
+    // A merged block is not in the file: it streams from its pinned host copy. The other blocks can stay file-backed,
+    // so the planner gets the mixed source for the mandatory merged blocks plus any optional host cache.
+    in.caps.dit_file_source = false;
+  }
   in.caps.int4_mma_native = moss_dit::int4_mma_native();
   in.caps.nvfp4_native = src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available();
   // P6 cost model: compute capability 7.x runs the INT8 ConvRot GEMMs on fp16 tensor cores, the same units as the bf16
@@ -1409,26 +1440,6 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
   // Volta's reference VAE decode runs the FP32 SIMT path (docs/sm70.md), not the tensor-core path the dense-GEMM rate
   // describes; use the V100-calibrated whole-decode rate rather than the learned bf16 GEMM rate.
   if (kernels::sm70::volta()) in.caps.vae_decode_tflops = planner::kVoltaVaeDecodeTflops;
-  if (m.lora_stack) {
-    std::bitset<moss_dit::kNumBlocks> merged_blocks;
-    for (int bi = 0; bi < moss_dit::kLayers; ++bi) {
-      if (moss_dit::MossDit::block_has_merges(*m.lora_stack, bi)) merged_blocks.set(static_cast<std::size_t>(bi));
-    }
-    if (merged_blocks.any()) {
-      // A merged block is not in the file: it streams from its pinned host copy. The other blocks can stay file-backed,
-      // so the planner gets both the pure host source and the mixed one (the latter costs only the merged blocks' host
-      // bytes).
-      in.caps.dit_file_source = false;
-      in.caps.dit_mixed_source = true;
-      in.caps.dit_mixed_host_bytes = [index = src.index, merged_blocks](int resident_blocks) {
-        moss_dit::Residency res;
-        res.resident_blocks = resident_blocks;
-        res.source = moss_dit::StreamSource::kMixed;
-        res.host_blocks = merged_blocks;
-        return moss_dit::BlockWeights::host_bytes(*index, res);
-      };
-    }
-  }
   in.caps.dit_graph_bytes = block_path == moss_dit::BlockPath::kFusedGraphs ? moss_dit::graph_cache_bytes() : 0;
   in.hardware = r.hardware;
   // The held arena and the held CUDA graphs can be released (or reused) by this request: count both as reclaimable.
@@ -1586,8 +1597,10 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
     if (policy == Policy::kPremerge) {
       // A premerged file is an ordinary merged DiT: all blocks come from that file, and the host pins nothing.
       cand.in.caps.dit_file_source = true;
-      cand.in.caps.dit_mixed_source = false;
+      cand.in.caps.dit_host_cache = false;
       cand.in.caps.dit_host_pinned = false;
+      cand.in.caps.dit_required_host_blocks = {};
+      cand.in.caps.dit_host_bytes = {};
       cand.premerge = premerge_probe;
     }
     try {
@@ -1609,6 +1622,12 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(CallModels& models, const Plan
           held.dit.source = loaded.source == moss_dit::StreamSource::kHostPinned ? planner::DitSource::kHostPinned
                             : loaded.source == moss_dit::StreamSource::kMixed    ? planner::DitSource::kMixed
                                                                                 : planner::DitSource::kFile;
+          held.dit.host_blocks =
+              loaded.source == moss_dit::StreamSource::kHostPinned
+                  ? loaded.resident_blocks < moss_dit::kNumBlocks ? moss_dit::kNumBlocks - loaded.resident_blocks : 0
+              : loaded.source == moss_dit::StreamSource::kMixed
+                  ? static_cast<int>((loaded.host_blocks & ~moss_dit::resident_mask(loaded.resident_blocks)).count())
+                  : 0;
         }
         cand.plan = planner::prefer_held(cand.in, std::move(cand.plan), held, &cand.kept);
       }
@@ -1738,6 +1757,35 @@ bool Pipeline::Impl::prepare_dit(DitSource& src, const moss_dit::Residency& resi
   }
   m.dit->set_cancel(cancel);
   if (linear_inputs) m.dit->set_linear_input_hook(linear_inputs);
+  // The loaded residency is authoritative: an optional pinned host block that failed allocation fell back to the file.
+  // Keep the report and the next keep/prefer_held comparison on the actual residency.
+  {
+    const moss_dit::Residency& actual = m.dit->residency();
+    if (actual.streamed()) {
+      r.plan.dit.source = actual.source == moss_dit::StreamSource::kHostPinned ? planner::DitSource::kHostPinned
+                          : actual.source == moss_dit::StreamSource::kMixed    ? planner::DitSource::kMixed
+                                                                              : planner::DitSource::kFile;
+      r.plan.dit.host_blocks =
+          actual.source == moss_dit::StreamSource::kHostPinned
+              ? moss_dit::kNumBlocks - actual.resident_blocks
+          : actual.source == moss_dit::StreamSource::kMixed
+              ? static_cast<int>((actual.host_blocks & ~moss_dit::resident_mask(actual.resident_blocks)).count())
+              : 0;
+      const int streamed_blocks = moss_dit::kNumBlocks - actual.resident_blocks;
+      if (streamed_blocks > 0) {
+        const std::size_t block_bytes = r.plan.dit.stream_bytes / static_cast<std::size_t>(streamed_blocks);
+        r.plan.dit.host_stream_bytes = static_cast<std::size_t>(r.plan.dit.host_blocks) * block_bytes;
+      }
+    } else {
+      r.plan.dit.host_blocks = 0;
+      r.plan.dit.host_stream_bytes = 0;
+    }
+    if (m.dit->host_pin_degraded() && r.dit_note.empty()) {
+      r.dit_note = "an optional DiT host-cache pin failed: the affected block reads the weight file; optional host-cache "
+                   "pinning is disabled until release_device_memory(false) or a restart";
+      r.plan.explanation += "\nDiT host cache: " + r.dit_note + ".";
+    }
+  }
   // A DiT read buffered from the weight files: page-cached or cold (the loader's one reader). Direct reads and a soft
   // unload's host copy bypass the page cache, so they say nothing about it.
   // Each mode's load rate is kept, buffered ones from a warm cache apart (they price loads and decide the warm mode;
@@ -2306,8 +2354,11 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
 
   const moss_dit::Residency residency = m.dit_residency(*srcp, plan.dit);
   // Loads the DiT when it is not resident (first use, or parked / dropped since) and sets this request's options.
+  // Re-derive the residency from the current plan on every call: a failed optional host pin rewrites r.plan.dit above,
+  // and a later prepare_dit in the same run (the hires pass) must compare against that actual residency.
   const auto prepare_dit = [&]() {
-    return m.prepare_dit(*srcp, residency, denoise_need, dit_call, merge_key, control.cancel, control.dit_linear_inputs, r);
+    return m.prepare_dit(*srcp, m.dit_residency(*srcp, r.plan.dit), denoise_need, dit_call, merge_key, control.cancel,
+                         control.dit_linear_inputs, r);
   };
 
   if (preload) {
@@ -2598,12 +2649,24 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     // the earlier passes' totals.
     DitStreamStats& ds = r.dit_stream;
     const DitStreamStats before = ds;
-    ds.streamed = ds.streamed || residency.streamed();
-    if (residency.streamed()) {
-      ds.resident_blocks = residency.resident_blocks;
-      ds.buffers = residency.buffers;
-      ds.source = moss_dit::stream_source_name(residency.source);
-      ds.io = residency.source == moss_dit::StreamSource::kHostPinned ? "" : (residency.direct_io ? "direct" : "buffered");
+    const moss_dit::Residency& actual = m.dit->residency();
+    ds.streamed = ds.streamed || actual.streamed();
+    if (actual.streamed()) {
+      const int streamed_blocks = moss_dit::kNumBlocks - actual.resident_blocks;
+      const int host_blocks =
+          actual.source == moss_dit::StreamSource::kHostPinned
+              ? streamed_blocks
+          : actual.source == moss_dit::StreamSource::kMixed
+              ? static_cast<int>((actual.host_blocks & ~moss_dit::resident_mask(actual.resident_blocks)).count())
+              : 0;
+      const bool has_file_blocks = actual.source == moss_dit::StreamSource::kFile ||
+                                   (actual.source == moss_dit::StreamSource::kMixed && host_blocks < streamed_blocks);
+      ds.resident_blocks = actual.resident_blocks;
+      ds.host_blocks = host_blocks;
+      ds.buffers = actual.buffers;
+      ds.source = moss_dit::stream_source_name(actual.source);
+      ds.host_pinned_bytes = m.dit->host_pinned_bytes();
+      ds.io = has_file_blocks ? (actual.direct_io ? "direct" : "buffered") : std::string();
       m.dit->reset_stream_stats();
     }
     moss_dit::StreamStats seen;

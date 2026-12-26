@@ -64,6 +64,7 @@ struct Scenario {
   bool parking = true;
   bool te_cached = false;
   bool host_pinned = false;     // the DiT streamer can hold a pinned host copy
+  bool host_cache = true;       // the DiT streamer can pin a planned subset of its streamed blocks
   bool dit_weights_cached = true;  // the page cache holds the DiT's weight files
   HardwareProfile hardware;
 
@@ -96,6 +97,18 @@ struct Scenario {
     in.caps.dit_streaming = streaming;
     in.caps.dit_ring_bytes = std::size_t{256} << 20;
     in.caps.dit_host_pinned = host_pinned;
+    in.caps.dit_host_cache = host_cache;
+    in.caps.dit_host_cache_optional = true;
+    if (host_cache) {
+      const std::size_t ring = in.caps.dit_ring_bytes;
+      const std::size_t block = s.dit_block_bytes;
+      const int blocks = s.dit_blocks;
+      in.caps.dit_required_host_blocks = [](int) { return 0; };
+      in.caps.dit_host_bytes = [ring, block, blocks](int resident_blocks, int host_blocks) {
+        return static_cast<std::size_t>(host_blocks) * block +
+               (host_blocks < blocks - resident_blocks ? ring : 0);
+      };
+    }
     in.budgets.vram_free = gib(vram_free_gib);
     in.budgets.host_available = gib(host_available_gib);
     in.budgets.host_private_now = gib(host_now_gib);
@@ -651,11 +664,13 @@ TEST(Planner, HostBudgets) {
 }
 
 // Sweeping the device budget: every feasible plan is consistent, once the DiT stays resident it stays resident,
-// and among non-parking plans more memory never makes the estimate slower.
+// and among non-parking plans of the same residency more memory never makes the estimate slower.
 TEST(Planner, BudgetSweepIsMonotone) {
   for (const Mode mode : {Mode::kBalanced, Mode::kMaxSpeed, Mode::kMinMemory}) {
     double last_time = 1e30;
     bool seen_unparked = false;
+    bool have_last = false;
+    DitResidency last_residency = DitResidency::kParked;
     int feasible = 0;
     for (double free = 6.0; free <= 26.0; free += 0.25) {
       Scenario s;
@@ -677,8 +692,14 @@ TEST(Planner, BudgetSweepIsMonotone) {
           EXPECT_FALSE(parked) << free;
         }
         if (!parked) {
-          EXPECT_LE(p.time.total_s(), last_time + 1e-9) << mode_name(mode) << " at " << free << " GiB";
+          // A host-cached streamed plan can beat a whole-resident plan; balanced/max_speed still switch to the whole
+          // DiT once it fits. Time therefore needs to be monotone only within one residency.
+          if (have_last && p.dit.residency == last_residency) {
+            EXPECT_LE(p.time.total_s(), last_time + 1e-9) << mode_name(mode) << " at " << free << " GiB";
+          }
           last_time = p.time.total_s();
+          last_residency = p.dit.residency;
+          have_last = true;
           seen_unparked = true;
         }
       }
@@ -843,8 +864,8 @@ TEST(Planner, StreamBufferCount) {
   EXPECT_GT(bal.dit.hidden, min.dit.hidden - 1e-12);
 }
 
-// A pinned host copy is the source only where the page cache is not expected to serve the weights (or in
-// max_speed); it costs host private memory, so min_memory's 4 GiB target keeps the file source.
+// A pinned host cache is planned only where the page cache is not expected to serve the weights (or in max_speed); it
+// costs host private memory, so min_memory's 4 GiB target keeps the file source.
 TEST(Planner, HostPinnedSourceForColdWeights) {
   Scenario s;
   s.size = 1024;
@@ -858,14 +879,157 @@ TEST(Planner, HostPinnedSourceForColdWeights) {
   s.dit_weights_cached = false;
   const ExecutionPlan cold = plan(s.inputs());
   expect_consistent(cold);
+  // All the remaining streamed blocks fit the host target here, so the all-host source is the faster spelling.
   EXPECT_EQ(cold.dit.source, DitSource::kHostPinned) << cold.explanation;
-  EXPECT_GE(cold.host_private_bytes, cold.dit.stream_bytes);
+  EXPECT_EQ(cold.dit.host_blocks, moss_shapes().dit_blocks - cold.dit.resident_blocks) << cold.explanation;
+  EXPECT_GE(cold.host_private_bytes, cold.dit.host_stream_bytes);
   EXPECT_LE(cold.host_private_bytes, cold.host_target_bytes);
   EXPECT_LT(cold.time.denoise_s, warm.time.denoise_s * 2.0);
   s.mode = Mode::kMinMemory;
   const ExecutionPlan min = plan(s.inputs());
   EXPECT_EQ(min.dit.source, DitSource::kFile);
   EXPECT_LE(min.host_private_bytes, gib(4.0));
+}
+
+// A partial host cache uses the room under the host target and never in min_memory; max_speed may use it even on a
+// warm page cache. The plan JSON exposes the host/file split and the first-load fill estimate.
+TEST(Planner, HostCacheSelectionAndJson) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 15};
+  s.vram_free_gib = 7.3;
+  s.streaming = true;
+  s.hardware = dev_box();
+  s.dit_weights_cached = false;
+  s.host_available_gib = 4.0;
+  s.host_now_gib = 1.0;
+  const ExecutionPlan p = plan(s.inputs());
+  expect_consistent(p);
+  ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_GT(p.dit.host_blocks, 0) << p.explanation;
+  EXPECT_LT(p.dit.host_blocks, moss_shapes().dit_blocks - p.dit.resident_blocks) << p.explanation;
+  EXPECT_LE(p.host_private_bytes, p.host_target_bytes) << p.explanation;
+  const mi::json::Value v = mi::json::parse(p.to_json());
+  const mi::json::Value& d = v.at("dit");
+  EXPECT_EQ(d.at("host_blocks").as_int(), p.dit.host_blocks);
+  EXPECT_EQ(static_cast<std::size_t>(d.at("host_stream_bytes_per_step").as_int()), p.dit.host_stream_bytes);
+  EXPECT_EQ(static_cast<std::size_t>(d.at("host_stream_bytes_per_step").as_int()) +
+                static_cast<std::size_t>(d.at("file_stream_bytes_per_step").as_int()),
+            static_cast<std::size_t>(d.at("stream_bytes_per_step").as_int()));
+  EXPECT_GT(v.at("time_s").at("dit_host_cache_fill").as_double(), 0.0);
+  DitPlan changed = p.dit;
+  EXPECT_TRUE(same_dit_residency(p.dit, changed));
+  --changed.host_blocks;
+  EXPECT_FALSE(same_dit_residency(p.dit, changed));
+
+  s.mode = Mode::kMinMemory;
+  const ExecutionPlan min = plan(s.inputs());
+  EXPECT_EQ(min.dit.source, DitSource::kFile) << min.explanation;
+  EXPECT_EQ(min.dit.host_blocks, 0);
+
+  s.mode = Mode::kMaxSpeed;
+  s.dit_weights_cached = true;
+  const ExecutionPlan max = plan(s.inputs());
+  EXPECT_EQ(max.dit.source, DitSource::kMixed) << max.explanation;
+  EXPECT_GT(max.dit.host_blocks, 0) << max.explanation;
+}
+
+// Even min_memory must host the mandatory merged LoRA blocks; optional host blocks stay off.
+TEST(Planner, MandatoryHostBlocksSurviveMinMemory) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 2.4;
+  s.streaming = true;
+  s.te_cached = true;
+  s.mode = Mode::kMinMemory;
+  s.dit_weights_cached = false;
+  PlanInputs in = s.inputs();
+  in.caps.dit_file_source = false;
+  in.caps.dit_required_host_blocks = [](int resident) { return resident < 20 ? 2 : 0; };
+  const ExecutionPlan p = plan(in);
+  expect_consistent(p);
+  ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  ASSERT_LT(p.dit.resident_blocks, 20) << p.explanation;
+  EXPECT_EQ(p.dit.host_blocks, 2) << p.explanation;
+  EXPECT_GT(p.dit.host_stream_bytes, 0u) << p.explanation;
+}
+
+// A held host cache below the current mandatory LoRA count is not a valid keep plan; prefer_held reloads it.
+TEST(Planner, HeldHostCacheBelowRequiredReturnsFresh) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 2.4;
+  s.streaming = true;
+  s.te_cached = true;
+  s.mode = Mode::kMinMemory;
+  s.dit_weights_cached = false;
+  PlanInputs in = s.inputs();
+  in.caps.dit_file_source = false;
+  in.caps.dit_required_host_blocks = [](int resident) { return resident < 20 ? 2 : 0; };
+  const ExecutionPlan fresh = plan(in);
+  ASSERT_EQ(fresh.dit.source, DitSource::kMixed) << fresh.explanation;
+  ASSERT_GE(fresh.dit.host_blocks, 2) << fresh.explanation;
+  HeldDit held;
+  held.arena_bytes = fresh.arena_bytes;
+  held.dit = fresh.dit;
+  held.dit.host_blocks = 1;  // no longer covers the mandatory blocks
+  bool kept = false;
+  const ExecutionPlan p = prefer_held(in, fresh, held, &kept);
+  EXPECT_FALSE(kept);
+  EXPECT_TRUE(same_dit_residency(p.dit, fresh.dit));
+}
+
+// A pure file source is charged only its reader rings, even when the pipeline's mixed-host callbacks are installed
+// (the premerge candidate's runtime-LoRA blocks are in the premerged file).
+TEST(Planner, FileSourceIgnoresHostCacheCallback) {
+  Scenario s;
+  s.size = 1024;
+  s.lengths = {282, 12};
+  s.vram_free_gib = 2.4;
+  s.streaming = true;
+  s.te_cached = true;
+  s.host_available_gib = 8.0;
+  s.host_now_gib = 1.0;
+  s.host_pinned = false;
+  PlanInputs in = s.inputs();
+  in.caps.dit_host_cache = false;
+  in.caps.dit_file_source = true;
+  in.caps.dit_required_host_blocks = [](int) { return 2; };
+  PlanInputs no_callbacks = in;
+  no_callbacks.caps.dit_required_host_blocks = {};
+  no_callbacks.caps.dit_host_bytes = {};
+  const ExecutionPlan a = plan(in);
+  const ExecutionPlan b = plan(no_callbacks);
+  expect_consistent(a);
+  ASSERT_EQ(a.dit.source, DitSource::kFile) << a.explanation;
+  EXPECT_EQ(a.dit.host_blocks, 0);
+  EXPECT_EQ(a.host_private_bytes, b.host_private_bytes) << a.explanation;
+  EXPECT_DOUBLE_EQ(a.time.total_s(), b.time.total_s());
+}
+
+// A pinned text encoder may hold the mode target above the system limit; the optional DiT host cache must still fit
+// under that limit with the embedding cache included, never above it.
+TEST(Planner, HostCacheWithPinnedTextEncoderStaysWithinSystemLimit) {
+  PlanInputs in = pin_inputs(Mode::kBalanced, 64.0, 14.0, TeHostPin::kOn);
+  in.budgets.vram_free = gib(4.0);
+  in.shapes.te_stream_bytes = std::size_t{6500} << 20;
+  in.shapes.te_layer_bytes = std::size_t{200} << 20;
+  in.caps.te_host_pageable = false;
+  in.caps.te_quantized = true;
+  in.caps.dit_streaming = true;
+  in.caps.dit_file_source = false;
+  in.caps.dit_host_pinned = false;
+  in.request.dit_weights_cached = false;
+  in.hardware.disk_gbps = 1000.0;  // make the host cache a host-budget choice, not a transfer win: the pinned encoder wins
+  const ExecutionPlan p = plan(in);
+  expect_consistent(p);
+  ASSERT_EQ(p.te.residency, TeResidency::kHostResident) << p.explanation;
+  ASSERT_TRUE(p.te.pinned);
+  ASSERT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_GT(p.dit.host_blocks, 0) << p.explanation;
+  EXPECT_LE(p.host_private_bytes, p.host_limit_bytes) << p.explanation;
 }
 
 // A merged runtime-LoRA block streams from a pinned host copy while the unmerged blocks keep reading the files. The
@@ -880,10 +1044,14 @@ TEST(Planner, MixedSourceChargesOnlyHostedBlocks) {
   s.mode = Mode::kMinMemory;
   PlanInputs in = s.inputs();
   in.caps.dit_file_source = false;
-  in.caps.dit_mixed_source = true;
+  in.caps.dit_host_cache = true;
+  in.caps.dit_required_host_blocks = [](int) { return 1; };
   const std::size_t ring = std::size_t{64} << 20;
   const std::size_t merged = in.shapes.dit_block_bytes;
-  in.caps.dit_mixed_host_bytes = [=](int) { return ring + merged; };
+  const int blocks = in.shapes.dit_blocks;
+  in.caps.dit_host_bytes = [ring, merged, blocks](int resident_blocks, int host_blocks) {
+    return static_cast<std::size_t>(host_blocks) * merged + (host_blocks < blocks - resident_blocks ? ring : 0);
+  };
   const ExecutionPlan p = plan(in);
   expect_consistent(p);
   EXPECT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
@@ -905,10 +1073,7 @@ TEST(Planner, HeldDitAvoidsReloadChurn) {
       ExecutionPlan p = plan(in);
       bool kept = false;
       if (use_held && held) p = prefer_held(in, std::move(p), *held, &kept);
-      const bool same = held && (p.dit.residency == DitResidency::kStreamed) == (held->dit.residency == DitResidency::kStreamed) &&
-                        (p.dit.residency != DitResidency::kStreamed ||
-                         (p.dit.resident_blocks == held->dit.resident_blocks && p.dit.buffers == held->dit.buffers &&
-                          p.dit.source == held->dit.source));
+      const bool same = held && same_dit_residency(p.dit, held->dit);
       const bool grow = held && p.arena_bytes > held->arena_bytes;
       EXPECT_FALSE(kept && (!same || grow)) << p.explanation;
       if (!held || !same || grow) {
@@ -1167,13 +1332,21 @@ TEST(Planner, LowVramLowRamV100Scenario) {
   const ExecutionPlan p = plan(in);
   expect_consistent(p);
   EXPECT_EQ(p.dit.residency, DitResidency::kStreamed) << p.explanation;
-  EXPECT_EQ(p.dit.source, DitSource::kFile) << p.explanation;
+  EXPECT_EQ(p.dit.source, DitSource::kMixed) << p.explanation;
+  EXPECT_GT(p.dit.host_blocks, 0) << p.explanation;
+  EXPECT_LT(p.dit.host_blocks, moss_shapes().dit_blocks - p.dit.resident_blocks) << p.explanation;
   EXPECT_GE(p.dit.buffers, 2) << p.explanation;
   EXPECT_EQ(p.vae.kind, VaeDecodeKind::kTiled) << p.explanation;
   EXPECT_GT(p.vae.tile, 0) << p.explanation;
   EXPECT_NE(p.explanation.find("exact tiled decode"), std::string::npos) << p.explanation;
+  EXPECT_NE(p.explanation.find("pinned in private host RAM"), std::string::npos) << p.explanation;
   EXPECT_LE(p.arena_bytes, p.arena_cap_bytes);
   EXPECT_LE(p.host_private_bytes, p.host_limit_bytes);
+  PlanInputs no_cache = in;
+  no_cache.caps.dit_host_cache = false;
+  const ExecutionPlan files = plan(no_cache);
+  EXPECT_EQ(files.dit.source, DitSource::kFile) << files.explanation;
+  EXPECT_LT(p.dit.transfer_s, files.dit.transfer_s) << p.explanation;
 }
 
 // An intermediate resident-block count can beat both endpoints: at 0 resident blocks the decode gets a large band but

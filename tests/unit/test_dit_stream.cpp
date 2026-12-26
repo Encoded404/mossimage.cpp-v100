@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "core/cuda_check.h"
+#include "weights/test_seams.h"
 #include "models/moss_dit/dit_weights.h"
 #include "models/moss_dit/moss_dit.h"
 #include "runtime/device_arena.h"
@@ -212,6 +213,40 @@ TEST(DitResidency, ResidentMaskSpreadsBlocks) {
   }
 }
 
+TEST(DitResidency, HostBlockMaskSelectsMandatoryAndEarliest) {
+  using namespace mi::moss_dit;
+  for (int resident = 0; resident <= kNumBlocks; ++resident) {
+    const int streamed = kNumBlocks - resident;
+    for (int host = 0; host <= streamed; ++host) {
+      std::bitset<kNumBlocks> required;
+      for (int b = 0; b < kNumBlocks; b += 7) required.set(static_cast<std::size_t>(b));
+      const auto mask = host_block_mask(resident, host, required);
+      const auto resident_bits = resident_mask(resident);
+      const auto mandatory = required & ~resident_bits;
+      EXPECT_EQ(static_cast<int>(mask.count()), std::max(host, static_cast<int>(mandatory.count()))) << resident << " " << host;
+      EXPECT_FALSE((mask & resident_bits).any()) << resident << " " << host;
+      EXPECT_EQ(mask & mandatory, mandatory) << resident << " " << host;
+    }
+  }
+  // The remaining hosted blocks are the lowest streamed ids.
+  std::bitset<kNumBlocks> required;
+  required.set(20);
+  required.set(41);
+  const auto mask = host_block_mask(0, 3, required);
+  EXPECT_TRUE(mask.test(0));
+  EXPECT_TRUE(mask.test(20));
+  EXPECT_TRUE(mask.test(41));
+  EXPECT_EQ(static_cast<int>(mask.count()), 3);
+  const auto clamped = host_block_mask(10, 5, required);
+  const auto mandatory = required & ~resident_mask(10);
+  EXPECT_GE(clamped.count(), 5u);  // mandatory bits are added and never dropped
+  EXPECT_EQ(clamped & mandatory, mandatory);
+  EXPECT_THROW(host_block_mask(-1, 0), std::invalid_argument);
+  EXPECT_THROW(host_block_mask(kNumBlocks + 1, 0), std::invalid_argument);
+  EXPECT_THROW(host_block_mask(0, kNumBlocks + 1), std::invalid_argument);
+  EXPECT_THROW(host_block_mask(10, kNumBlocks - 9), std::invalid_argument);
+}
+
 TEST_F(DitStreamTest, InvalidResidencyIsRejected) {
   Residency bad;
   bad.resident_blocks = 43;
@@ -222,11 +257,75 @@ TEST_F(DitStreamTest, InvalidResidencyIsRejected) {
   bad.buffers = 2;
   bad.reader_threads = 0;
   EXPECT_THROW(mi::moss_dit::BlockWeights::host_bytes(*index_, bad), std::invalid_argument);
+  Residency file_with_host;
+  file_with_host.resident_blocks = 0;
+  file_with_host.source = StreamSource::kFile;
+  file_with_host.host_blocks.set(0);
+  EXPECT_THROW(mi::moss_dit::BlockWeights::host_bytes(*index_, file_with_host), std::invalid_argument);
+  Residency mixed_resident_block;
+  mixed_resident_block.resident_blocks = 10;
+  mixed_resident_block.source = StreamSource::kMixed;
+  mixed_resident_block.host_blocks.set(0);
+  EXPECT_THROW(mi::moss_dit::BlockWeights::host_bytes(*index_, mixed_resident_block), std::invalid_argument);
   // Fully resident: no streaming buffers, whatever the (unused) streaming options say.
   Residency all;
   all.buffers = 1;
   EXPECT_EQ(MossDit::stream_workspace_bytes(*index_, all), 0u);
   EXPECT_EQ(MossDit::persistent_bytes(*index_, all), MossDit::persistent_bytes(*index_));
+}
+
+// Optional pinned host blocks whose allocation fails fall back to the files: with every pinned allocation failing, the
+// provider reports the actual mixed residency with no host blocks and no host-copy bytes read.
+TEST_F(DitStreamTest, OptionalHostPinFailureDegrades) {
+  Residency r;
+  r.resident_blocks = 0;
+  r.buffers = 2;
+  r.source = StreamSource::kHostPinned;
+  Model m;
+  mi::weights::testing::fail_pinned_alloc_after(0);
+  try {
+    m = make_model(r, 0);
+  } catch (...) {
+    mi::weights::testing::clear_fail_pinned_alloc();
+    throw;
+  }
+  mi::weights::testing::clear_fail_pinned_alloc();
+  EXPECT_TRUE(m.dit->host_pin_degraded());
+  const Residency& actual = m.dit->residency();
+  EXPECT_EQ(actual.source, StreamSource::kMixed);
+  EXPECT_EQ(actual.host_blocks.count(), 0u);
+  EXPECT_EQ(m.dit->host_copy_read_bytes(), 0u);
+  EXPECT_EQ(m.dit->host_bytes(), mi::moss_dit::BlockWeights::host_bytes(*index_, actual));
+}
+
+// The degraded set stays the host-first prefix the planner can reconstruct from the stored count.
+TEST_F(DitStreamTest, OptionalHostPinFailureKeepsCountReconstructable) {
+  Residency one;
+  one.resident_blocks = 0;
+  one.buffers = 2;
+  one.source = StreamSource::kMixed;
+  one.host_blocks.set(0);
+  const std::size_t first_block_bytes = mi::moss_dit::BlockWeights::host_copy_bytes(*index_, one);
+  Residency r;
+  r.resident_blocks = 0;
+  r.buffers = 2;
+  r.source = StreamSource::kHostPinned;
+  Model m;
+  mi::weights::testing::fail_pinned_alloc_after(first_block_bytes);
+  try {
+    m = make_model(r, 0);
+  } catch (...) {
+    mi::weights::testing::clear_fail_pinned_alloc();
+    throw;
+  }
+  mi::weights::testing::clear_fail_pinned_alloc();
+  EXPECT_TRUE(m.dit->host_pin_degraded());
+  const Residency& actual = m.dit->residency();
+  EXPECT_EQ(actual.source, StreamSource::kMixed);
+  EXPECT_EQ(actual.host_blocks.count(), 1u);
+  EXPECT_TRUE(actual.host_blocks.test(0));
+  EXPECT_EQ(actual.host_blocks,
+            mi::moss_dit::host_block_mask(actual.resident_blocks, static_cast<int>(actual.host_blocks.count())));
 }
 
 // The tentpole claim: every residency gives the resident model's bits, on 1024^2 and 1456^2 golden cases (short,
@@ -273,6 +372,25 @@ TEST_F(DitStreamTest, StreamedBitIdenticalToResident) {
     mixed.host_blocks.set(41);
     variants.push_back({"0 resident, 3 buffers, mixed", mixed});
   }
+  {
+    Residency mixed_all;
+    mixed_all.resident_blocks = 0;
+    mixed_all.buffers = 3;
+    mixed_all.source = StreamSource::kMixed;
+    for (int b = 0; b < mi::moss_dit::kNumBlocks; ++b) mixed_all.host_blocks.set(static_cast<std::size_t>(b));
+    variants.push_back({"0 resident, 3 buffers, mixed all hosted", mixed_all});
+  }
+  {
+    Residency mixed_partial;
+    mixed_partial.resident_blocks = 21;
+    mixed_partial.buffers = 3;
+    mixed_partial.source = StreamSource::kMixed;
+    const auto resident = mi::moss_dit::resident_mask(mixed_partial.resident_blocks);
+    for (int b = 0; b < mi::moss_dit::kNumBlocks; b += 3) {
+      if (!resident.test(static_cast<std::size_t>(b))) mixed_partial.host_blocks.set(static_cast<std::size_t>(b));
+    }
+    variants.push_back({"21 resident, 3 buffers, mixed partial", mixed_partial});
+  }
 
   const std::size_t block = mi::moss_dit::BlockWeights::block_device_bytes(*index_);
   for (const Variant& v : variants) {
@@ -280,6 +398,11 @@ TEST_F(DitStreamTest, StreamedBitIdenticalToResident) {
     const int streamed = mi::moss_dit::kNumBlocks - v.r.resident_blocks;
     EXPECT_EQ(m.persistent, MossDit::persistent_bytes(*index_) - static_cast<std::size_t>(streamed) * block) << v.name;
     EXPECT_EQ(m.dit->host_bytes(), mi::moss_dit::BlockWeights::host_bytes(*index_, v.r)) << v.name;
+    if (v.r.source == StreamSource::kHostPinned) {
+      EXPECT_TRUE(m.dit->residency().host_blocks.none()) << v.name;  // matches the planner's kHostPinned mapping
+    } else if (v.r.source == StreamSource::kMixed) {
+      EXPECT_EQ(m.dit->residency().host_blocks, v.r.host_blocks) << v.name;
+    }
     for (int pass = 0; pass < 2; ++pass) {
       for (std::size_t i = 0; i < cases.size(); ++i) {
         const HostCase& c = cases[i];

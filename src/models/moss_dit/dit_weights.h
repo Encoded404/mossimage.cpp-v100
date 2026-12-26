@@ -5,8 +5,9 @@
 //   - source kFile: reader threads pread the safetensors files (buffered, so a warm page cache serves them from RAM;
 //     O_DIRECT with direct_io) into their own pinned rings and copy on their own streams;
 //   - source kHostPinned: a pinned host copy of the streamed blocks (made at load) is DMA'd by one copy stream;
-//   - source kMixed: the host_blocks bits stream from such a pinned copy, the others from the files. This lets a
-//     block with merged runtime LoRAs use the copy without making every unmerged block pay for one.
+//   - source kMixed: the host_blocks bits stream from such a pinned copy, the others from the files. A planned partial
+//     host cache uses this source for any subset of the streamed blocks; blocks with merged runtime LoRAs must be
+//     hosted, the others can stay file-backed.
 // Streamed block j of a forward goes to buffer j % buffers, so buffers - 1 blocks are copied ahead of the one the
 // compute stream runs. The compute stream waits on the copy-done events of a block before running it; a reader
 // waits on the compute-done event of the block that last used a buffer before overwriting it. Every row of the step
@@ -76,6 +77,14 @@ struct Residency {
 // floor((i + 1) * S / 42) > floor(i * S / 42) with S = 42 - resident_blocks (so with any resident block, block 0 is
 // resident and copies start during its compute).
 std::bitset<kNumBlocks> resident_mask(int resident_blocks);
+
+// Which streamed blocks are served from pinned host memory for `host_blocks` hosted streamed blocks of
+// `resident_blocks` device-resident blocks. Required (runtime-LoRA-merged) streamed blocks are always hosted and count
+// toward `host_blocks`; if the requested count is below that mandatory set it is clamped up. The remaining hosted
+// blocks are the earliest streamed block ids (lowest block ids among the non-resident blocks). The result never
+// contains resident bits. Throws std::invalid_argument for an out-of-range resident/host count.
+std::bitset<kNumBlocks> host_block_mask(int resident_blocks, int host_blocks,
+                                        const std::bitset<kNumBlocks>& required = {});
 
 // An INT8 ConvRot (G = 256) linear as its GEMM consumes it (kernels/quant): weight I8 [N, K] row-major, the rotated
 // and quantized W·H, and its per-row scale F32 [N]. Empty (null data) when the linear is bf16.
@@ -242,18 +251,25 @@ class BlockWeights {
   // Arena stack bytes a streaming forward() adds (min(buffers, streamed blocks) device block buffers); 0 when every
   // block is resident.
   static std::size_t buffer_bytes(const weights::ModelIndex& index, const Residency& residency);
-  // Host memory the provider holds while it lives: pinned rings (kFile) or the pinned copy (kHostPinned).
+  // Host memory the provider holds while it lives: the reader rings (when any streamed block is file-backed) plus the
+  // pinned host copies of the hosted streamed blocks.
   static std::size_t host_bytes(const weights::ModelIndex& index, const Residency& residency);
+  // The two parts of host_bytes: the reader rings and the pinned host copies alone.
+  static std::size_t ring_bytes(const weights::ModelIndex& index, const Residency& residency);
+  static std::size_t host_copy_bytes(const weights::ModelIndex& index, const Residency& residency);
 
   // Resident blocks go through `upload` in block order; `before_group` runs before every streamed block is
   // validated or copied to pinned host memory (cancel checks). Throws std::invalid_argument on bad options.
   // quant: the specs of a quantized index (`index` must be quant->index), or nullptr for the bundle's bf16 layout.
   // host_transform (optional): applied to each streamed block's pinned host copy (kHostPinned) once it is read: the
   // model's LoRA merges, so the blocks stream merged bytes.
+  // required_host: streamed blocks that must stay pinned (runtime-LoRA merged blocks). A pinned allocation failure for
+  // one of them is fatal; an optional hosted block falls back to the file, and residency() reports the actual set.
   BlockWeights(const weights::ModelIndex& index, runtime::DeviceArena& arena, const Residency& residency,
                const Upload& upload, const std::function<void(const weights::WeightGroup&)>& before_group,
                const quant::QuantIndex* quant = nullptr,
-               const std::function<void(const weights::TensorMap&)>& host_transform = {});
+               const std::function<void(const weights::TensorMap&)>& host_transform = {},
+               const std::bitset<kNumBlocks>& required_host = {}, bool load_direct_io = false);
   ~BlockWeights();
   BlockWeights(const BlockWeights&) = delete;
   BlockWeights& operator=(const BlockWeights&) = delete;
@@ -266,8 +282,15 @@ class BlockWeights {
   std::size_t buffer_bytes() const { return buffer_bytes(index_, residency_); }
   bool resident(int block) const { return mask_.test(static_cast<std::size_t>(block)); }
   int streamed_blocks() const { return static_cast<int>(streamed_.size()); }
-  std::size_t host_resident_bytes() const;  // pinned host copy held (kHostPinned)
-
+  std::size_t host_resident_bytes() const;  // pinned host copies held by this provider
+  // Weight bytes read from the files into the pinned host copies at construction (successful copies only).
+  std::size_t host_copy_read_bytes() const { return host_copy_read_bytes_; }
+  // An optional pinned host block failed to allocate and now reads from the file.
+  bool host_pin_degraded() const { return host_pin_degraded_; }
+  // Whether the block readers used by the load's eager host-copy reads opened direct (true when there were none).
+  bool readers_direct() const;
+  // An eager host-copy reader asked for direct I/O but its file opened buffered (an O_DIRECT refusal).
+  bool direct_refused() const;
   // sm_75 (kernels::sm75::fp16_weights()): converts the resident blocks' bf16 linear weights to fp16 in place, so the
   // fp16 GEMM path can consume them (the views are marked kF16). Streamed blocks are converted by Pass::acquire(),
   // after each block's copy. No-op on sm_80+ devices and when the build has no sm_75 kernels.
@@ -351,6 +374,10 @@ class BlockWeights {
   std::vector<int> streamed_;                  // streamed block indices, ascending (the sequence)
   std::vector<int> seq_of_;                    // block -> sequence index, -1 when resident
   std::vector<weights::HostGroup> host_;       // per sequence index; empty for a file-sourced block
+  std::size_t host_copy_read_bytes_ = 0;       // successful pinned-host read bytes at construction
+  bool host_copy_readers_direct_ = true;       // the load's host-copy readers opened direct (or none)
+  bool host_copy_direct_refused_ = false;      // a host-copy reader asked for direct but opened buffered
+  bool host_pin_degraded_ = false;             // an optional pinned host block fell back to the file
   std::unique_ptr<weights::ReaderCache> readers_;
   std::vector<std::unique_ptr<Reader>> rd_;
   std::vector<cudaEvent_t> compute_done_;      // per buffer

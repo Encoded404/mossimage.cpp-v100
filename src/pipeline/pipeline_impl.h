@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -168,6 +169,8 @@ struct DitSource {
   // An O_DIRECT open of the files was refused (the load read buffered): direct I/O is not explored on them again in
   // this process (choose_dit_load_io).
   mutable bool direct_refused = false;
+  // An optional pinned host block failed to allocate: no optional host cache for this source until a full unload/restart.
+  mutable bool host_cache_failed = false;
   // The model it was trained as (dit_lineage): "base", "sft" or "" (unknown).
   std::string lineage;
   // A GGUF file: the lock of its converted file, held shared while this source lives (every load, reload and re-open of
@@ -985,10 +988,14 @@ struct Pipeline::Impl {
     r.source = d.source == planner::DitSource::kHostPinned ? moss_dit::StreamSource::kHostPinned
                : d.source == planner::DitSource::kMixed    ? moss_dit::StreamSource::kMixed
                                                            : moss_dit::StreamSource::kFile;
-    if (r.source == moss_dit::StreamSource::kMixed && lora_stack) {
-      for (int b = 0; b < moss_dit::kLayers; ++b) {
-        if (moss_dit::MossDit::block_has_merges(*lora_stack, b)) r.host_blocks.set(static_cast<std::size_t>(b));
+    if (r.source == moss_dit::StreamSource::kMixed) {
+      std::bitset<moss_dit::kNumBlocks> required;
+      if (lora_stack) {
+        for (int b = 0; b < moss_dit::kLayers; ++b) {
+          if (moss_dit::MossDit::block_has_merges(*lora_stack, b)) required.set(static_cast<std::size_t>(b));
+        }
       }
+      r.host_blocks = moss_dit::host_block_mask(d.resident_blocks, d.host_blocks, required);
     }
     // Streamed blocks choose their I/O mode like a DiT load (dit_direct_io): a cold/partially cached file on a small
     // host is read direct, a warm one buffered. The host-pinned source reads the files once to build its copy and
@@ -1003,6 +1010,22 @@ struct Pipeline::Impl {
 
   bool weights_cached() const { return !learner || learner->te_weights_cached(); }
   bool dit_weights_cached() const { return !learner || learner->dit_weights_cached(); }
+  // Fraction of the DiT's weight files currently in the page cache, -1 when unknown. Shared by the I/O decision and the
+  // planner's truthful warm/cold input.
+  double dit_cached_fraction(const DitSource& src, std::uint64_t* total_bytes = nullptr) const {
+    double cached = 0, total = 0;
+    bool known = !src.files.empty();
+    for (const std::filesystem::path& f : src.files) {
+      const util::FileInfo info = util::file_info(f);
+      const double bytes = static_cast<double>(info.size);
+      const double fraction = weights::page_cache_fraction(f);
+      if (!info.regular() || fraction < 0) known = false;
+      cached += bytes * std::max(0.0, fraction);
+      total += bytes;
+    }
+    if (total_bytes != nullptr) *total_bytes = static_cast<std::uint64_t>(total);
+    return known && total > 0 ? cached / total : -1.0;
+  }
 
   planner::HardwareProfile hardware(const weights::ModelIndex& dit_index) {
     if (options.hardware) return *options.hardware;
@@ -1177,18 +1200,7 @@ struct Pipeline::Impl {
         }
       }
       in.support = *src.direct;
-      double cached = 0, total = 0;
-      bool known = !src.files.empty();
-      for (const std::filesystem::path& f : src.files) {
-        const util::FileInfo info = util::file_info(f);
-        const double bytes = static_cast<double>(info.size);
-        const double fraction = weights::page_cache_fraction(f);
-        if (!info.regular() || fraction < 0) known = false;
-        cached += bytes * std::max(0.0, fraction);
-        total += bytes;
-      }
-      in.cached_fraction = known && total > 0 ? cached / total : -1.0;
-      in.bytes = static_cast<std::uint64_t>(total);
+      in.cached_fraction = dit_cached_fraction(src, &in.bytes);
       if (learner) {
         in.buffered_gbps = learner->dit_load_gbps(false);
         in.direct_gbps = learner->current().direct_gbps;
@@ -1254,17 +1266,25 @@ struct Pipeline::Impl {
     const double seconds = since(t0);
     tm.dit_load_s += seconds;
     load.source = host != nullptr ? "host_copy" : "files";
-    // What the readers did (an open that refused O_DIRECT reads buffered).
+    // What the readers did (an open that refused O_DIRECT reads buffered). The loader separates a requested direct
+    // open that fell back from a host-copy reader deliberately planned buffered for the streamed source.
     load.io = host != nullptr ? std::string() : dit->load_stats().direct ? "direct" : "buffered";
-    if (direct && !dit->load_stats().direct) {
+    if (dit->load_stats().direct_refused) {
       src.direct_refused = true;
       note += (note.empty() ? "" : "; ") + std::string("direct I/O was refused: the files were read buffered");
     }
     if (host != nullptr && residency.streamed()) {
       note = "the streamed blocks read the weight files (the host copy serves the resident part)";
     }
+    if (dit->host_pin_degraded()) {
+      src.host_cache_failed = true;
+      note += (note.empty() ? "" : "; ") +
+              std::string("an optional DiT host-cache pin failed: that block reads the weight file instead; optional "
+                          "host-cache pinning is disabled until release_device_memory(false) or a restart");
+    }
     load.note = std::move(note);
     load.bytes = dit->load_stats().bytes;
+    load.host_copy_bytes = dit->host_copy_read_bytes();
     load.seconds = seconds;
     if (host != nullptr) {
       dit_host.reset();  // the copy served its purpose: its RAM is not planned

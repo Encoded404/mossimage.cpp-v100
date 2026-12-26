@@ -837,7 +837,8 @@ typedef struct mi_memory_stats {
 
 /* DiT block streaming over the whole denoise (all zero when every block was resident). The DiT streams when it does
  * not fit the device budget, or in MI_MODE_MIN_MEMORY: the streamed blocks are copied to the device every step, ahead
- * of their compute. */
+ * of their compute. A host-cache subset may be pinned in RAM; the C struct is unchanged, and the report/plan JSON
+ * carries dit_stream.host_blocks, host_pinned_bytes and the plan's host/file split. */
 typedef struct mi_dit_stream_stats {
   size_t struct_size;
   int32_t streamed;         /* some blocks were streamed */
@@ -849,7 +850,7 @@ typedef struct mi_dit_stream_stats {
   double stall_seconds;     /* compute waiting for streamed weights */
   double h2d_gbps;          /* bytes / copy_seconds, in GB/s (1e9) */
   double hidden_fraction;   /* share of the copy time hidden behind compute, 0..1 */
-  char source[16];          /* "file" (page cache or disk), "host_pinned", or "" when nothing streamed */
+  char source[16];          /* "file" (page cache or disk), "host_pinned", "mixed", or "" when nothing streamed */
 } mi_dit_stream_stats;
 
 MOSSINFER_API int32_t mi_result_width(const mi_result* result);

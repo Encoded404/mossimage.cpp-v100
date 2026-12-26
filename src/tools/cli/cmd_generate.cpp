@@ -258,9 +258,11 @@ void print_summary(const pipeline::Result& r) {
   }
   const auto& ds = r.dit_stream;
   if (ds.streamed) {
-    std::fprintf(stderr, "DiT streamed: %d of 42 blocks resident, %d buffers from %s; %.1f GB/s, %.1f%% of the copy hidden, "
-                 "%d stalls (%.2f s)\n",
-                 ds.resident_blocks, ds.buffers, ds.source.c_str(), ds.gbps(), 100.0 * ds.hidden(), ds.stalls, ds.stall_s);
+    const int file_blocks = std::max(0, 42 - ds.resident_blocks - ds.host_blocks);
+    std::fprintf(stderr, "DiT streamed: %d of 42 blocks resident, %d host-pinned, %d file-backed, %d buffers from %s; "
+                 "%.1f GB/s, %.1f%% of the copy hidden, %d stalls (%.2f s)\n",
+                 ds.resident_blocks, ds.host_blocks, file_blocks, ds.buffers, ds.source.c_str(), ds.gbps(),
+                 100.0 * ds.hidden(), ds.stalls, ds.stall_s);
   }
 }
 

@@ -110,9 +110,10 @@ class Planner {
     }
   }
 
-  // Seconds to load the DiT of `d` from the weight files: its persistent bytes, plus a pinned host copy.
+  // Seconds to load the DiT of `d` from the weight files: its persistent bytes plus the files read into its pinned
+  // host block cache (eager at load).
   double load_seconds(const DitPlan& d) const {
-    const std::size_t bytes = dit_persistent(d) + (d.source == DitSource::kHostPinned ? dit_streamed_bytes(d) : 0);
+    const std::size_t bytes = dit_persistent(d) + d.host_stream_bytes;
     return static_cast<double>(bytes) / (load_rate_gbps() * 1e9);
   }
   // A DiT load's rate (the first load; prefer_held's reload), at the I/O mode the pipeline picks (choose_dit_load_io):
@@ -200,6 +201,62 @@ class Planner {
     if (d.residency != DitResidency::kStreamed) return 0;
     return static_cast<std::size_t>(s_.dit_blocks - d.resident_blocks) * s_.dit_block_bytes;
   }
+  int host_blocks_of(const DitPlan& d) const {
+    if (d.residency != DitResidency::kStreamed) return 0;
+    const int streamed = s_.dit_blocks - d.resident_blocks;
+    if (d.source == DitSource::kHostPinned) return streamed;
+    if (d.source == DitSource::kMixed) return std::clamp(d.host_blocks, 0, streamed);
+    return 0;
+  }
+  std::size_t dit_host_stream_bytes(const DitPlan& d) const {
+    return static_cast<std::size_t>(host_blocks_of(d)) * s_.dit_block_bytes;
+  }
+  // Private host bytes of a streamed selection: the exact pipeline callback for mixed/host-pinned sources, the pure
+  // file source's readers' rings only, or the shape stand-in for fixtures.
+  std::size_t dit_host_private_bytes(DitSource source, int resident_blocks, int host_blocks) const {
+    const int streamed = s_.dit_blocks - resident_blocks;
+    const int host = std::clamp(host_blocks, 0, streamed);
+    if (source == DitSource::kFile) return streamed > 0 ? in_.caps.dit_ring_bytes : 0;
+    if (in_.caps.dit_host_bytes) return in_.caps.dit_host_bytes(resident_blocks, host);
+    return static_cast<std::size_t>(host) * s_.dit_block_bytes +
+           (streamed > host ? in_.caps.dit_ring_bytes : 0);
+  }
+  int required_host_blocks(int resident_blocks) const {
+    if (!in_.caps.dit_required_host_blocks) return 0;
+    return std::clamp(in_.caps.dit_required_host_blocks(resident_blocks), 0, s_.dit_blocks - resident_blocks);
+  }
+  bool optional_host_cache() const {
+    return in_.caps.dit_host_cache_optional && in_.mode != Mode::kMinMemory &&
+           (!r_.dit_weights_cached || in_.mode == Mode::kMaxSpeed);
+  }
+  bool host_pinned_offered() const {
+    return in_.caps.dit_host_pinned &&
+           ((!in_.caps.dit_file_source && !in_.caps.dit_host_cache) || !r_.dit_weights_cached ||
+            in_.mode == Mode::kMaxSpeed);
+  }
+  // Choose the mixed source's hosted streamed-block count for `resident_blocks` next to `other_host` (everything in
+  // host_private_bytes except the DiT's host-cache bytes). Mandatory blocks always count; optional pins stop at the
+  // mode target and the system's available-memory headroom, and never turn an under-target plan into an over-target
+  // one.
+  int choose_mixed_host_blocks(const Candidate& base, std::size_t other_host, int resident_blocks) const {
+    const int streamed = s_.dit_blocks - resident_blocks;
+    const int required = required_host_blocks(resident_blocks);
+    if (!optional_host_cache() || required >= streamed) return required;
+    // Keep kHostPinned as the all-streamed spelling when it is available.
+    const int max_host = host_pinned_offered() && required < streamed ? streamed - 1 : streamed;
+    const std::size_t target = std::min(target_for(base), system_limit_);
+    // Reserve what the embedding cache will add after this selection, not just its floor: a pinned text encoder may
+    // hold the target above the system limit, and the final host_private_bytes must still not exceed that limit.
+    const auto final_host = [&](int h) {
+      const std::size_t host = other_host + dit_host_private_bytes(DitSource::kMixed, resident_blocks, h);
+      return host + std::max(kCacheFloor, std::min(cache_preset(), sat_sub(target_for(base), host)));
+    };
+    if (final_host(required) > target) return required;
+    for (int h = max_host; h >= required; --h) {
+      if (final_host(h) <= target) return h;
+    }
+    return required;
+  }
 
   // `cached`: the files are expected in the page cache.
   double weight_rate_gbps(bool from_host, bool cached) const {
@@ -240,6 +297,7 @@ class Planner {
     const double compute = flops / (tflops() * 1e12);
     d.compute_s = compute;
     d.stream_bytes = dit_streamed_bytes(d);
+    d.host_stream_bytes = dit_host_stream_bytes(d);
     if (d.stream_bytes == 0) {
       d.transfer_s = 0;
       d.hidden = 1.0;
@@ -281,8 +339,12 @@ class Planner {
 
   // The part of one pass over the streamed blocks' copies (`transfer` seconds, set) that `compute` seconds do not hide.
   double exposed_transfer(const DitPlan& d, double compute, double& transfer) const {
-    const double rate = d.source == DitSource::kHostPinned ? std::max(1e-3, hw_.h2d_gbps) : weight_rate_gbps(false, r_.dit_weights_cached);
-    transfer = static_cast<double>(dit_streamed_bytes(d)) / (rate * 1e9);
+    const std::size_t host_bytes = std::min(d.stream_bytes, d.host_stream_bytes);
+    const std::size_t file_bytes = d.stream_bytes - host_bytes;
+    const double host_rate = std::max(1e-3, hw_.h2d_gbps);
+    const double file_rate = weight_rate_gbps(false, r_.dit_weights_cached);  // clamped to h2d by weight_rate_gbps
+    transfer = static_cast<double>(host_bytes) / (host_rate * 1e9) +
+               static_cast<double>(file_bytes) / (file_rate * 1e9);
     const double overlap = dit_buffers(d) >= 3 ? kStreamOverlap : kStreamOverlapTwoBuffers;
     return std::max(0.0, transfer - compute) + (1.0 - overlap) * std::min(transfer, compute);
   }
@@ -350,21 +412,19 @@ class Planner {
     if (c.te.run && c.te.residency != TeResidency::kVramResident) host += in_.caps.te_ring_bytes;
     if (c.te.residency == TeResidency::kHostResident) host += s_.te_stream_bytes;
     // Streamed DiT blocks are read from the weight files (page cache: file-backed, not private) into the readers'
-    // rings, or held as a pinned host copy.
+    // rings, held as a pinned host copy, or split between the two by the planned host cache.
     if (c.dit.residency == DitResidency::kStreamed) {
-      if (c.dit.source == DitSource::kFile) {
-        host += in_.caps.dit_ring_bytes;
-      } else if (c.dit.source == DitSource::kMixed && in_.caps.dit_mixed_host_bytes) {
-        host += in_.caps.dit_mixed_host_bytes(c.dit.resident_blocks);
-      } else {
-        host += dit_streamed_bytes(c.dit);
-      }
+      host += dit_host_private_bytes(c.dit.source, c.dit.resident_blocks, host_blocks_of(c.dit));
     }
     c.host_without_cache = host;
 
     c.time.text_encoder_s = te_seconds(c.te);
     c.time.dit_load_s = c.parks() ? static_cast<double>(s_.dit_bytes) / (reload_rate_gbps() * 1e9) : 0;
     c.time.denoise_s = step_seconds(c.dit) * r_.steps;
+    c.time.dit_host_cache_fill_s =
+        c.dit.residency == DitResidency::kStreamed
+            ? static_cast<double>(c.dit.host_stream_bytes) / (load_rate_gbps() * 1e9)
+            : 0.0;
     if (r_.reference_prefills > 0) {
       c.time.reference_prefill_s = prefill_seconds(c.dit) * r_.reference_prefills;
       c.time.denoise_s += c.time.reference_prefill_s;
@@ -421,45 +481,75 @@ class Planner {
           out.push_back(c);
         }
         if (in_.keep_dit && in_.keep_dit->residency == DitResidency::kStreamed) {
+          const int streamed = s_.dit_blocks - in_.keep_dit->resident_blocks;
+          const int required = required_host_blocks(in_.keep_dit->resident_blocks);
+          if (in_.keep_dit->host_blocks < 0 || in_.keep_dit->host_blocks > streamed ||
+              (in_.keep_dit->source == DitSource::kFile &&
+               (in_.keep_dit->host_blocks != 0 || required > 0)) ||
+              (in_.keep_dit->source == DitSource::kHostPinned && in_.keep_dit->host_blocks != streamed) ||
+              (in_.keep_dit->source == DitSource::kMixed && in_.keep_dit->host_blocks < required)) {
+            throw std::invalid_argument("planner: keep_dit names a host-cache residency this build cannot plan");
+          }
           Candidate c{{}, te, vae, {}, 0, 0, {}};
           c.dit.residency = DitResidency::kStreamed;
           c.dit.resident_blocks = in_.keep_dit->resident_blocks;
           c.dit.buffers = in_.keep_dit->buffers;
           c.dit.prefetch_blocks = c.dit.buffers - 1;
           c.dit.source = in_.keep_dit->source;
+          c.dit.host_blocks = in_.keep_dit->host_blocks;
           evaluate(c);
           out.push_back(c);
         }
         if (!in_.caps.dit_streaming) continue;
-        // P4: no resident blocks (least memory), and as many as fit the arena cap; every buffer count; the pinned
-        // host source only where it can pay for its host memory (cold page cache, or max_speed's host budget).
-        // Without the file source (runtime LoRA merges on the blocks): the pinned host copy only.
+        // P4: no resident blocks (least memory), and as many as fit the arena cap; every buffer count. Streamed blocks
+        // can come from the files, from a planned pinned host cache (as many blocks as the host budget allows), or
+        // (cold page cache / max_speed / no file source) all from a pinned host copy.
+        const bool optional_cache = optional_host_cache();
+        const bool mixed_available =
+            in_.caps.dit_host_cache && (optional_cache || required_host_blocks(0) > 0);
         std::vector<DitSource> sources;
         if (in_.caps.dit_file_source) sources.push_back(DitSource::kFile);
-        if (in_.caps.dit_mixed_source) sources.push_back(DitSource::kMixed);
-        if (in_.caps.dit_host_pinned &&
-            ((!in_.caps.dit_file_source && !in_.caps.dit_mixed_source) || !r_.dit_weights_cached ||
-             in_.mode == Mode::kMaxSpeed)) {
-          sources.push_back(DitSource::kHostPinned);
-        }
+        if (mixed_available) sources.push_back(DitSource::kMixed);
+        if (host_pinned_offered()) sources.push_back(DitSource::kHostPinned);
         for (const DitSource src : sources) {
           for (int buffers = 2; buffers <= std::max(2, in_.caps.dit_max_buffers); ++buffers) {
-            Candidate c{{}, te, vae, {}, 0, 0, {}};
-            c.dit.residency = DitResidency::kStreamed;
-            c.dit.buffers = buffers;
-            c.dit.prefetch_blocks = buffers - 1;
-            c.dit.source = src;
-            // Every feasible resident-block count is a candidate: an intermediate count can trade one
-            // resident block for a much larger VAE decode band (evaluate re-plans the tiled decode against
-            // the room left). blocks_that_fit gives the maximum; smaller counts cannot exceed the cap.
-            evaluate(c);
-            out.push_back(c);
-            const int extra = blocks_that_fit(c);
+            Candidate base{{}, te, vae, {}, 0, 0, {}};
+            base.dit.residency = DitResidency::kStreamed;
+            base.dit.buffers = buffers;
+            base.dit.prefetch_blocks = buffers - 1;
+            base.dit.source = src;
+            if (src == DitSource::kHostPinned) base.dit.host_blocks = s_.dit_blocks;
+            else if (src == DitSource::kMixed) base.dit.host_blocks = required_host_blocks(0);
+            evaluate(base);
+            std::size_t other_host = 0;
+            if (src == DitSource::kMixed) {
+              other_host = base.host_without_cache - dit_host_private_bytes(src, 0, base.dit.host_blocks);
+              const int chosen = choose_mixed_host_blocks(base, other_host, 0);
+              if (chosen != base.dit.host_blocks) {
+                base.dit.host_blocks = chosen;
+                evaluate(base);
+              }
+            }
+            const auto push_if_valid = [&](const Candidate& cand) {
+              if (cand.dit.source == DitSource::kMixed && cand.dit.host_blocks == 0 && in_.caps.dit_file_source) return;
+              if (cand.dit.source == DitSource::kMixed &&
+                  cand.dit.host_blocks == s_.dit_blocks - cand.dit.resident_blocks && host_pinned_offered()) {
+                return;  // kHostPinned is the all-streamed spelling of the same residency
+              }
+              out.push_back(cand);
+            };
+            push_if_valid(base);
+            // Every feasible resident-block count is a candidate: an intermediate count can trade one resident block
+            // for a much larger VAE decode band. blocks_that_fit gives the maximum; the host count is re-chosen for
+            // each residency because the mandatory LoRA set and the streamed block set change with it.
+            const int extra = blocks_that_fit(base);
             for (int n = 1; n <= extra; ++n) {
-              Candidate t = c;
+              Candidate t = base;
               t.dit.resident_blocks = n;
+              if (src == DitSource::kHostPinned) t.dit.host_blocks = s_.dit_blocks - n;
+              else if (src == DitSource::kMixed) t.dit.host_blocks = choose_mixed_host_blocks(base, other_host, n);
               evaluate(t);
-              out.push_back(t);
+              push_if_valid(t);
             }
           }
         }
@@ -473,7 +563,8 @@ class Planner {
           return c.dit.park_for_text_encoder != k.park_for_text_encoder || c.dit.park_for_decode != k.park_for_decode;
         }
         return k.residency == DitResidency::kStreamed &&
-               (c.dit.resident_blocks != k.resident_blocks || c.dit.buffers != k.buffers || c.dit.source != k.source);
+               (c.dit.resident_blocks != k.resident_blocks || c.dit.buffers != k.buffers ||
+                c.dit.source != k.source || c.dit.host_blocks != k.host_blocks);
       });
       if (out.empty()) throw std::invalid_argument("planner: keep_dit names a residency this build cannot plan");
     }
@@ -509,11 +600,13 @@ class Planner {
     return n;
   }
 
+  std::size_t cache_preset() const {
+    return in_.mode == Mode::kMinMemory ? kCacheMinMemory
+           : in_.mode == Mode::kBalanced ? kCacheBalanced
+                                         : kCacheMaxSpeed;
+  }
   std::size_t cache_bytes(const Candidate& c) const {
-    const std::size_t preset = in_.mode == Mode::kMinMemory ? kCacheMinMemory
-                               : in_.mode == Mode::kBalanced ? kCacheBalanced
-                                                             : kCacheMaxSpeed;
-    return std::max(kCacheFloor, std::min(preset, sat_sub(target_for(c), c.host_without_cache)));
+    return std::max(kCacheFloor, std::min(cache_preset(), sat_sub(target_for(c), c.host_without_cache)));
   }
 
   // balanced / max_speed: a DiT that fits whole stays whole (streaming only when it does not, even where streaming a
@@ -554,6 +647,19 @@ class Planner {
         char rate[160];
         std::snprintf(rate, sizeof(rate), "%.2f GB per step in ~%.2f s against ~%.2f s of compute: ~%.0f%% of the copy hidden",
                       static_cast<double>(d.stream_bytes) / 1e9, d.transfer_s, d.compute_s, 100.0 * d.hidden);
+        const std::string file_from = r_.dit_weights_cached ? "the weight files (page cache)" : "the weight files (cold: disk)";
+        const int streamed = s_.dit_blocks - d.resident_blocks;
+        if (d.source == DitSource::kMixed) {
+          const int file_blocks = streamed - std::min(streamed, d.host_blocks);
+          return "streamed " + precision_text() + ": " + std::to_string(d.resident_blocks) + " of " +
+                 std::to_string(s_.dit_blocks) + " blocks resident, " + std::to_string(streamed) +
+                 " streamed from a mix of the files and a pinned host copy: " + std::to_string(d.host_blocks) +
+                 " pinned on the host (" + gib(d.host_stream_bytes) + ")" +
+                 (file_blocks > 0 ? ", the other " + std::to_string(file_blocks) + " copied every step from " + file_from
+                                  : std::string(", no file blocks remain")) +
+                 " through " + std::to_string(d.buffers) + " device block buffers (" + std::to_string(d.prefetch_blocks) +
+                 "-block lookahead), " + gib(d.device_bytes) + " on the device; " + rate;
+        }
         const std::string from = d.source == DitSource::kHostPinned ? "a pinned host copy (" + gib(d.stream_bytes) + ")"
                                  : d.source == DitSource::kMixed    ? std::string("a mix of the files and a pinned host copy")
                                  : r_.dit_weights_cached            ? std::string("the weight files (page cache)")
@@ -631,7 +737,8 @@ class Planner {
       for (const Candidate& c : all) {
         if (c.vae.run && c.vae.kind == VaeDecodeKind::kUntiled && c.dit.residency == best.dit.residency &&
             c.dit.resident_blocks == best.dit.resident_blocks && c.dit.buffers == best.dit.buffers &&
-            c.dit.source == best.dit.source && c.te.residency == best.te.residency &&
+            c.dit.source == best.dit.source && c.dit.host_blocks == best.dit.host_blocks &&
+            c.te.residency == best.te.residency &&
             c.te.buffers == best.te.buffers && c.parks() == best.parks()) {
           s += "\nUntiled decode would need a " + gib(c.arena) + " arena (decode peak " + gib(c.peaks.decode) + ")" +
                (c.device() > cap_ ? ", over the " + gib(cap_) + " cap; tiling keeps the DiT resident."
@@ -666,6 +773,17 @@ class Planner {
       if (!why.empty() && in_.mode != Mode::kMinMemory) s += "\nThe text encoder is not kept in RAM: " + why + ".";
     }
     if (best.dit.residency == DitResidency::kStreamed) {
+      if (best.dit.source == DitSource::kMixed && best.dit.host_blocks > 0) {
+        const int streamed = s_.dit_blocks - best.dit.resident_blocks;
+        if (best.dit.host_blocks >= streamed) {
+          s += "\nAll " + std::to_string(streamed) + " streamed blocks are pinned in private host RAM (" +
+               gib(best.dit.host_stream_bytes) + ").";
+        } else {
+          s += "\n" + std::to_string(best.dit.host_blocks) + " of the " + std::to_string(streamed) +
+               " streamed blocks are pinned in private host RAM (" + gib(best.dit.host_stream_bytes) +
+               "); the rest read the weight files.";
+        }
+      }
       if (in_.mode == Mode::kMinMemory) {
         s += "\nmin_memory streams the DiT blocks to keep the device peak low.";
       } else {
@@ -1095,20 +1213,21 @@ std::size_t arena_cap(const Budgets& b) {
 
 ExecutionPlan plan(const PlanInputs& inputs) { return Planner(inputs).run(); }
 
-namespace {
-
-// Same device residency of the DiT: every block resident (resident or parked), or streamed alike.
-bool same_residency(const DitPlan& a, const DitPlan& b) {
-  const bool sa = a.residency == DitResidency::kStreamed, sb = b.residency == DitResidency::kStreamed;
-  if (!sa || !sb) return sa == sb;
-  return a.resident_blocks == b.resident_blocks && a.buffers == b.buffers && a.source == b.source;
+// Same streamed residency, including the host-cache block count: a changed source, resident-block/buffer count or
+// pinned host set reloads. Parked residencies compare their parking flags; every resident plan is alike.
+bool same_dit_residency(const DitPlan& a, const DitPlan& b) {
+  if (a.residency != b.residency) return false;
+  if (a.residency == DitResidency::kParked) {
+    return a.park_for_text_encoder == b.park_for_text_encoder && a.park_for_decode == b.park_for_decode;
+  }
+  if (a.residency != DitResidency::kStreamed) return true;
+  return a.resident_blocks == b.resident_blocks && a.buffers == b.buffers && a.source == b.source &&
+         a.host_blocks == b.host_blocks;
 }
-
-}  // namespace
 
 ExecutionPlan prefer_held(const PlanInputs& inputs, ExecutionPlan fresh, const HeldDit& held, bool* kept) {
   if (kept != nullptr) *kept = false;
-  if (same_residency(fresh.dit, held.dit) && fresh.arena_bytes <= held.arena_bytes) return fresh;  // no reload
+  if (same_dit_residency(fresh.dit, held.dit) && fresh.arena_bytes <= held.arena_bytes) return fresh;  // no reload
   PlanInputs in = inputs;
   // The held arena and graphs are already in vram_free. A kept plan also has to fit them under an explicit process cap.
   in.budgets.vram_budget = held.arena_bytes + held.graph_bytes + in.budgets.driver_bytes +
@@ -1120,6 +1239,7 @@ ExecutionPlan prefer_held(const PlanInputs& inputs, ExecutionPlan fresh, const H
     keep.resident_blocks = held.dit.resident_blocks;
     keep.buffers = held.dit.buffers;
     keep.source = held.dit.source;
+    keep.host_blocks = held.dit.host_blocks;
   }
   in.keep_dit = keep;
   ExecutionPlan k;
@@ -1127,8 +1247,10 @@ ExecutionPlan prefer_held(const PlanInputs& inputs, ExecutionPlan fresh, const H
     k = plan(in);
   } catch (const BudgetError&) {
     return fresh;  // the request does not fit the held arena with the loaded DiT
+  } catch (const std::invalid_argument&) {
+    return fresh;  // the held host-cache set is no longer valid for this merge set; reload
   }
-  if (!same_residency(k.dit, held.dit) || k.arena_bytes > held.arena_bytes) return fresh;
+  if (!same_dit_residency(k.dit, held.dit) || k.arena_bytes > held.arena_bytes) return fresh;
   const double reload_s = Planner(inputs).load_seconds(fresh.dit);
   const double saved_s = k.time.total_s() - fresh.time.total_s();
   if (saved_s > reload_s) {
@@ -1155,7 +1277,10 @@ std::string ExecutionPlan::to_json() const {
        "\", \"attention\": \"" + attention_name(dit.attention) + "\"" +
        ", \"resident_blocks\": " + std::to_string(dit.resident_blocks) + ", \"buffers\": " + std::to_string(dit.buffers) +
        ", \"prefetch_blocks\": " + std::to_string(dit.prefetch_blocks) + ", \"source\": \"" + source_name(dit.source) +
-       "\", \"stream_bytes_per_step\": " + std::to_string(dit.stream_bytes) + ", \"transfer_s_per_step\": " +
+       "\", \"host_blocks\": " + std::to_string(dit.host_blocks) +
+       ", \"host_stream_bytes_per_step\": " + std::to_string(dit.host_stream_bytes) +
+       ", \"file_stream_bytes_per_step\": " + std::to_string(dit.stream_bytes - std::min(dit.stream_bytes, dit.host_stream_bytes)) +
+       ", \"stream_bytes_per_step\": " + std::to_string(dit.stream_bytes) + ", \"transfer_s_per_step\": " +
        json_num(dit.transfer_s) + ", \"compute_s_per_step\": " + json_num(dit.compute_s) + ", \"expected_hidden\": " +
        json_num(dit.hidden) + ", \"park_for_text_encoder\": " + b2s(dit.park_for_text_encoder) +
        ", \"park_for_decode\": " + b2s(dit.park_for_decode) + ", \"device_bytes\": " + std::to_string(dit.device_bytes) +
@@ -1191,7 +1316,8 @@ std::string ExecutionPlan::to_json() const {
        ", \"host_held_target_bytes\": " + std::to_string(host_held_target_bytes) +
        ", \"host_limit_bytes\": " + std::to_string(host_limit_bytes);
   o += ", \"time_s\": {\"text_encoder\": " + json_num(time.text_encoder_s) + ", \"dit_load\": " + json_num(time.dit_load_s) +
-       ", \"denoise\": " + json_num(time.denoise_s) + ", \"decode\": " + json_num(time.decode_s) + ", \"total\": " +
+       ", \"dit_host_cache_fill\": " + json_num(time.dit_host_cache_fill_s) + ", \"denoise\": " + json_num(time.denoise_s) +
+       ", \"decode\": " + json_num(time.decode_s) + ", \"total\": " +
        json_num(time.total_s()) + "}";
   o += ", \"explanation\": " + json_string(explanation) + "}";
   return o;

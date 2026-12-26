@@ -184,6 +184,8 @@ RTX 50xx (Blackwell) cards need driver series 570 or newer, whatever the flavour
 
 On top of that, the weights are read through the operating system's page cache. Free RAM beyond the target keeps the model files cached, which makes streaming and reloads faster.
 
+For a streamed DiT, `balanced` and `max_speed` can also pin a **partial host cache** of the streamed blocks: the planner fills the mode target (within the system's available-memory headroom) with as many blocks as fit, and the remaining blocks read the files. Pinned blocks are filled at DiT load, so their cost is part of `dit_load` rather than each step; `min_memory` adds no optional host cache, and blocks with merged runtime LoRAs always use their pinned copy. The plan/report JSON shows `dit.host_blocks`, the host/file bytes per step and `time_s.dit_host_cache_fill`; `dit_stream.host_blocks` and `dit_stream.host_pinned_bytes` are the actual result.
+
 **Disk:**
 
 | What | Size |
@@ -340,7 +342,7 @@ in [sm75.md](sm75.md#performance).
 
 **Memory modes** trade host RAM for speed. `balanced` (the default) keeps the process near 8 GiB of private RAM, `min_memory` near 4 GiB (more streaming and parking, the lowest peaks), and `max_speed` uses what the machine has free (the text encoder held in RAM, pinned where there is room, and a larger embedding cache, so a new prompt starts sooner). With runtime LoRAs, `min_memory` starts without the preserved pristine base, while `balanced` and `max_speed` keep it when the host target allows and drop it automatically under pressure (a strength change then reloads the DiT; `--lora-pristine` overrides). Under pressure the planner also uses an existing premerged single-file DiT cache in any mode and may build one when the runtime-merge path still does not fit; `--lora-premerge` forces that path and `--no-lora-premerge` disables the automatic fallback (`CONFIGURATION.md`).
 
-**VRAM budgets.** A DiT that does not fit stays exact: its blocks stream to the GPU every step, from the page cache or a pinned copy in RAM, and each step pays the part of the copy not hidden behind compute. Streaming from disk instead of RAM costs several seconds per step, so leave RAM free for the page cache. On a host too small to hold the weight files, the streamed file blocks read with direct I/O automatically only when nearly none of the file is cached; a warm or partially cached file (`dit_direct_io` `auto`) stays buffered. An INT8 DiT moves half the bytes of the bf16 one: on 8 to 12 GiB cards it is also the fast choice. Leave `vram_budget_bytes` at 0 unless the GPU is shared; the engine plans against the memory that is actually free. The opaque driver/library allowance is separate: it is measured from this process where NVML can report it (otherwise 512 MiB), and `vram_driver_bytes` overrides it when set. `vram_reserve_bytes` remains extra unallocated headroom; do not lower it to fit more weights.
+**VRAM budgets.** A DiT that does not fit stays exact: its blocks stream to the GPU every step, from the page cache or a pinned host cache in RAM, and each step pays the part of the copy not hidden behind compute. A `balanced` or `max_speed` plan may pin a partial host cache of the streamed blocks when the files are cold (or in `max_speed` always); the plan's host target and the system's available-memory headroom cap it, and `min_memory` keeps only the merged-LoRA blocks. Streaming from disk instead of RAM costs several seconds per step, so leave RAM free for the page cache and the host cache. On a host too small to hold the weight files, the streamed file blocks read with direct I/O automatically only when nearly none of the file is cached; a warm or partially cached file (`dit_direct_io` `auto`) stays buffered. An INT8 DiT moves half the bytes of the bf16 one: on 8 to 12 GiB cards it is also the fast choice. Leave `vram_budget_bytes` at 0 unless the GPU is shared; the engine plans against the memory that is actually free. The opaque driver/library allowance is separate: it is measured from this process where NVML can report it (otherwise 512 MiB), and `vram_driver_bytes` overrides it when set. `vram_reserve_bytes` remains extra unallocated headroom; do not lower it to fit more weights.
 
 **How to go faster:**
 - Keep one engine alive: the DiT stays resident between generations, and repeated prompts reuse their embeddings (a `cache_dir` keeps them, and the measured transfer rates, across runs).
@@ -543,7 +545,7 @@ Every result carries a JSON report: `mi_result_report_json()`, or `done.report` 
 - the prompt token counts, and the LoRA reports, warnings and notes;
 - the execution plan: what was resident, and the memory per phase;
 - timings per phase, and VRAM and RAM peaks;
-- model streaming statistics and the hardware profile;
+- model streaming statistics (including the actual host-pinned block count and bytes, the host/file split per step and the first-load fill estimate) and the hardware profile;
 - the control adapter and the accelerators (`control`, `accelerators`);
 - how the DiT's weights were read (`dit_load`: from the files, direct or buffered, or from a soft unload's host copy), and a preload's `preload_note`.
 

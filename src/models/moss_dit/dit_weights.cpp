@@ -80,6 +80,15 @@ void check_residency(const Residency& r) {
   if (r.streamed() && (r.buffers < 2 || r.reader_threads < 1 || r.ring_slots < 1 || r.chunk_bytes == 0)) {
     throw std::invalid_argument("mi::moss_dit: streaming needs >= 2 buffers and positive reader_threads, ring_slots, chunk_bytes");
   }
+  if (r.source == StreamSource::kFile && r.host_blocks.any()) {
+    throw std::invalid_argument("mi::moss_dit: a file source cannot have host blocks");
+  }
+  if (r.source == StreamSource::kMixed) {
+    const std::bitset<kNumBlocks> resident = resident_mask(r.resident_blocks);
+    if ((r.host_blocks & resident).any()) {
+      throw std::invalid_argument("mi::moss_dit: a mixed source's host blocks must be streamed, not resident");
+    }
+  }
 }
 
 std::size_t ring_slot_bytes(const Residency& r) {
@@ -196,6 +205,28 @@ std::bitset<kNumBlocks> resident_mask(int resident_blocks) {
     if ((i + 1) * s / kNumBlocks == i * s / kNumBlocks) m.set(static_cast<std::size_t>(i));
   }
   return m;
+}
+
+std::bitset<kNumBlocks> host_block_mask(int resident_blocks, int host_blocks, const std::bitset<kNumBlocks>& required) {
+  if (resident_blocks < 0 || resident_blocks > kNumBlocks) {
+    throw std::invalid_argument("mi::moss_dit: resident_blocks must be in [0, 42]");
+  }
+  const int streamed = kNumBlocks - resident_blocks;
+  if (host_blocks < 0 || host_blocks > streamed) {
+    throw std::invalid_argument("mi::moss_dit: host_blocks must be in [0, streamed]");
+  }
+  const std::bitset<kNumBlocks> resident = resident_mask(resident_blocks);
+  std::bitset<kNumBlocks> host = required & ~resident;
+  const int mandatory = static_cast<int>(host.count());
+  const int total = std::max(host_blocks, mandatory);  // never drop a required block
+  int remaining = total - mandatory;
+  for (int i = 0; i < kNumBlocks && remaining > 0; ++i) {
+    const auto b = static_cast<std::size_t>(i);
+    if (resident.test(b) || host.test(b)) continue;
+    host.set(b);
+    --remaining;
+  }
+  return host;
 }
 
 void StreamStats::add(const StreamStats& o) {
@@ -613,16 +644,19 @@ std::size_t BlockWeights::buffer_bytes(const weights::ModelIndex& index, const R
   return static_cast<std::size_t>(buffer_count(residency)) * runtime::align_up(block_device_bytes(index));
 }
 
-std::size_t BlockWeights::host_bytes(const weights::ModelIndex& index, const Residency& residency) {
+std::size_t BlockWeights::ring_bytes(const weights::ModelIndex& index, const Residency& residency) {
+  (void)index;
   check_residency(residency);
-  if (!residency.streamed()) return 0;
+  if (!residency.streamed() || !has_file_blocks(residency)) return 0;
+  return static_cast<std::size_t>(residency.reader_threads) * static_cast<std::size_t>(residency.ring_slots) *
+         ring_slot_bytes(residency);
+}
+
+std::size_t BlockWeights::host_copy_bytes(const weights::ModelIndex& index, const Residency& residency) {
+  check_residency(residency);
+  if (!residency.streamed() || residency.source == StreamSource::kFile) return 0;
   const auto resident = resident_mask(residency.resident_blocks);
   std::size_t total = 0;
-  if (has_file_blocks(residency)) {
-    total += static_cast<std::size_t>(residency.reader_threads) * static_cast<std::size_t>(residency.ring_slots) *
-             ring_slot_bytes(residency);
-  }
-  if (residency.source == StreamSource::kFile) return total;
   for (int i = 0; i < kNumBlocks; ++i) {
     if (!resident.test(static_cast<std::size_t>(i)) && host_block(residency, i)) {
       total += weights::host_group_bytes(block_group(index, i));
@@ -631,22 +665,29 @@ std::size_t BlockWeights::host_bytes(const weights::ModelIndex& index, const Res
   return total;
 }
 
+std::size_t BlockWeights::host_bytes(const weights::ModelIndex& index, const Residency& residency) {
+  return ring_bytes(index, residency) + host_copy_bytes(index, residency);
+}
+
 BlockWeights::BlockWeights(const weights::ModelIndex& index, runtime::DeviceArena& arena, const Residency& residency,
                            const Upload& upload, const std::function<void(const WeightGroup&)>& before_group,
-                           const quant::QuantIndex* quant, const std::function<void(const TensorMap&)>& host_transform)
+                           const quant::QuantIndex* quant, const std::function<void(const TensorMap&)>& host_transform,
+                           const std::bitset<kNumBlocks>& required_host, bool load_direct_io)
     : index_(index), quant_(quant), arena_(arena), residency_(residency) {
   check_residency(residency);
   if (quant != nullptr && &quant->index != &index) {
     throw std::invalid_argument("mi::moss_dit: a quantized DiT's block weights must come from its own index");
   }
-  mask_ = resident_mask(residency.resident_blocks);
+  mask_ = resident_mask(residency_.resident_blocks);
   nbuf_ = buffer_count(residency);
   block_bytes_ = runtime::align_up(block_device_bytes(index));
   seq_of_.assign(kNumBlocks, -1);
   resident_.resize(kNumBlocks);
   try {
     if (quant != nullptr) build_row_scale_f32(*quant, arena_, row_scale_f32_);
-    if (residency.streamed()) readers_ = std::make_unique<weights::ReaderCache>(index, residency.direct_io);
+    // The eager host-copy reads follow the load's direct_io choice; after them the same cache serves the streamed file
+    // blocks, whose readers follow the per-step residency.direct_io decision.
+    if (residency.streamed()) readers_ = std::make_unique<weights::ReaderCache>(index, load_direct_io);
     for (int i = 0; i < kNumBlocks; ++i) {
       ordered_.push_back(detail::with_front(block_group(index, i), detail::block_front(i, quant)));
       if (resident(i)) {
@@ -664,14 +705,41 @@ BlockWeights::BlockWeights(const weights::ModelIndex& index, runtime::DeviceAren
       }
       seq_of_[static_cast<std::size_t>(i)] = static_cast<int>(streamed_.size());
       streamed_.push_back(i);
-      if (host_block(residency, i)) {
-        host_.push_back(weights::load_group_to_host(*readers_, ordered_.back(), weights::HostMemory::kPinned));
-        if (host_transform) host_transform(host_.back().tensors);
+      if (host_block(residency_, i)) {
+        try {
+          host_.push_back(weights::load_group_to_host(*readers_, ordered_.back(), weights::HostMemory::kPinned));
+          host_copy_read_bytes_ += ordered_.back().total_bytes;
+          if (host_transform) host_transform(host_.back().tensors);
+        } catch (const CudaError& e) {
+          const auto b = static_cast<std::size_t>(i);
+          // Only a pinned allocation failure can degrade to the file; an I/O/checksum error or a mandatory LoRA block
+          // stays fatal.
+          if (std::string(e.what()).find("cudaHostAlloc") == std::string::npos || required_host.test(b)) throw;
+          if (residency_.source == StreamSource::kHostPinned) {
+            // Keep the all-host source's bits only after it degrades to mixed; a healthy kHostPinned residency leaves
+            // host_blocks empty, matching the planner's mapping.
+            residency_.host_blocks = host_block_mask(residency_.resident_blocks, kNumBlocks - residency_.resident_blocks);
+            residency_.source = StreamSource::kMixed;
+          }
+          // Drop optional host blocks from the failed block onward. The actual set stays the required blocks plus the
+          // earliest optional blocks, so host_block_mask(resident, count, required) reconstructs it from the plan.
+          for (int j = i; j < kNumBlocks; ++j) {
+            const auto bj = static_cast<std::size_t>(j);
+            if (!required_host.test(bj)) residency_.host_blocks.reset(bj);
+          }
+          host_pin_degraded_ = true;
+          host_.emplace_back();
+        }
       } else {
         host_.emplace_back();
       }
     }
-    if (residency.streamed()) create_streaming_resources();
+    if (residency.streamed()) {
+      host_copy_readers_direct_ = host_copy_read_bytes_ == 0 || !readers_ || readers_->all_direct();
+      host_copy_direct_refused_ = load_direct_io && host_copy_read_bytes_ > 0 && readers_ && !readers_->all_direct();
+      if (residency_.direct_io != load_direct_io) readers_->set_direct(residency_.direct_io);
+      create_streaming_resources();
+    }
   } catch (...) {
     release();
     throw;
@@ -763,6 +831,10 @@ std::size_t BlockWeights::host_resident_bytes() const {
   for (const auto& g : host_) total += g.storage_bytes;
   return total;
 }
+
+bool BlockWeights::readers_direct() const { return host_copy_readers_direct_; }
+
+bool BlockWeights::direct_refused() const { return host_copy_direct_refused_; }
 
 BlockTensors BlockWeights::make_views(int block, const TensorMap& m) const {
   return detail::block_views(block, m, quant_, &row_scale_f32_);

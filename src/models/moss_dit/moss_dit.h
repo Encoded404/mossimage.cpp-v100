@@ -136,9 +136,10 @@ class StepCacheHook {
 };
 
 struct LoadStats {
-  double seconds = 0;       // wall time, disk to resident (includes the final copy-stream sync)
-  std::uint64_t bytes = 0;  // payload bytes read
-  bool direct = false;      // every weight file was read with direct I/O (an open that refused it reads buffered)
+  double seconds = 0;        // wall time, disk to resident (includes the final copy-stream sync)
+  std::uint64_t bytes = 0;   // payload bytes read
+  bool direct = false;       // every weight file was read with direct I/O (an open that refused it reads buffered)
+  bool direct_refused = false;  // a reader asked for direct I/O but its file was opened buffered
 };
 
 // The cancel flag was seen while loading or between blocks (MossDit's `cancel`). A cancelled forward() leaves
@@ -266,8 +267,9 @@ class MossDit {
   Int4Route int4_route() const { return int4_route_; }
 
   // Uploads the transformer groups (globals, text_embedder and the resident blocks) of `index` into the
-  // arena's persistent region and waits until they are resident; streamed blocks are validated (and copied
-  // to pinned host memory for StreamSource::kHostPinned, or for the host_blocks bits of kMixed). direct_io: O_DIRECT reads (bypass the page cache)
+  // arena's persistent region and waits until they are resident; streamed blocks are validated (and copied to pinned
+  // host memory for StreamSource::kHostPinned, or for the host_blocks bits of kMixed). An optional pinned block whose
+  // allocation fails falls back to the file and residency() reports the actual set. direct_io: O_DIRECT reads (bypass the page cache)
   // instead of buffered reads for the load. host_files (optional, must outlive the constructor only): weight files
   // held in host memory, read from there instead of the files (the same bytes: a soft-unloaded model's re-upload). The arena and index must outlive the model. `cancel` (optional,
   // must outlive the model) is checked before every weight group is read and between the blocks of every
@@ -418,8 +420,14 @@ class MossDit {
 
   const LoadStats& load_stats() const { return load_stats_; }
   const Residency& residency() const { return blocks_->residency(); }
-  // Host memory the block provider holds (pinned rings or the pinned copy of the streamed blocks).
+  // Host memory the block provider holds (pinned rings, a pinned host copy, or both for a mixed stream source).
   std::size_t host_bytes() const { return host_bytes_; }
+  // Weight bytes read into the block provider's pinned host copies during this load.
+  std::size_t host_copy_read_bytes() const { return blocks_ ? blocks_->host_copy_read_bytes() : 0; }
+  // Pinned host memory currently held by the block provider's host copies (not the file reader rings).
+  std::size_t host_pinned_bytes() const { return blocks_ ? blocks_->host_resident_bytes() : 0; }
+  // An optional host-cache pin failed at load and that block now reads from the file.
+  bool host_pin_degraded() const { return blocks_ && blocks_->host_pin_degraded(); }
   // Streaming diagnostics of the last forward() / summed since reset_stream_stats() (all zero when every block is
   // resident). Reading them waits for the forward's GPU work.
   const StreamStats& last_stream_stats() { return blocks_->last_stats(); }

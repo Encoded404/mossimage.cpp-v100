@@ -162,7 +162,7 @@ Creates the engine. A loaded engine is released first, because two engines would
 | `cache_dir` | string | none | embedding-cache disk spill; a GGUF `dit_file`'s converted file (required for one) |
 | `embedding_cache` | bool | true | |
 | `direct_io` | bool | false | direct I/O (`O_DIRECT`) for every weight read, whatever `dit_direct_io` says |
-| `dit_direct_io` | string | `"auto"` | how the DiT's load reads its files when `direct_io` is false: `"auto"` (adaptive: direct I/O unless the file system gains nothing from it or the files are already in the page cache), `"buffered"`, `"direct"`. Streamed DiT blocks read buffered unless `direct_io`. The report's `dit_load` says what a load used and why. |
+| `dit_direct_io` | string | `"auto"` | how the DiT's load and streamed file blocks read their files when `direct_io` is false: `"auto"` (adaptive: direct I/O unless the file system gains nothing from it or the files are already in the page cache; streamed blocks use the page-cache rule below), `"buffered"`, `"direct"`. The report's `dit_load` says what a load used and why, and `dit_stream.io` says what streamed file blocks used. |
 | `te_host_pin` | string | `"auto"` | whether a host-resident text encoder may hold a pinned copy: `"auto"` (where the machine clearly has the room), `"on"` (whenever it fits the host limit), `"off"`. A pinned copy that cannot be allocated streams instead, with a `done.warnings` line. |
 | `certificate_dirs` | any | none | reserved since 2.0: accepted and ignored |
 | `block_path` | string | `"default"` (fused) | DiT block implementation: `"default"`, `"op_by_op"`, `"fused"`, `"fused_graphs"`. All give the same image; the path that ran is the report's `dit_blocks.path`. |
@@ -273,7 +273,7 @@ With a preview (`"preview_output": "/tmp/preview.png"`), each denoise step that 
 
 | Event | Fields |
 |---|---|
-| `plan` | `explanation` (several lines of text), `plan` (object: residencies, arena, per-phase peaks, time estimate; with `capabilities.check`, its `estimate`: the job's time from now, below). Sent once, before the first phase. A GGUF `dit_file`'s first load converts it before planning: `progress` events with `phase` `"dit_load"`, `fraction` 0 and `eta_seconds` null come during the conversion, before `plan`. |
+| `plan` | `explanation` (several lines of text), `plan` (object: residencies, arena, per-phase peaks, time estimate; streamed plans also carry `dit.host_blocks`, the host/file bytes per step and `time_s.dit_host_cache_fill`; with `capabilities.check`, its `estimate`: the job's time from now, below). Sent once, before the first phase. A GGUF `dit_file`'s first load converts it before planning: `progress` events with `phase` `"dit_load"`, `fraction` 0 and `eta_seconds` null come during the conversion, before `plan`. |
 | `progress` | `phase` (`text_encoder`, `dit_load`, `denoise`, `decode`, in that order), `step`, `total_steps`, `step_seconds`, `elapsed_seconds`, `fraction`, `eta_seconds` |
 | `preview` | `step`, `total_steps`, `image` (the `preview_output` path), `width`, `height`. Only with `preview_output`. |
 | `done` | `status`, `warnings`, plus fields that depend on `status` (below) |
@@ -317,13 +317,13 @@ The fields of `done` depend on `status`:
 - `img2img`: the image mode and note, the VAE encoder, and both passes (`first_pass`, `hires`)
 - `dit_blocks` (`path` that ran, `note` saying why it differs from the requested one, or `""`)
 - `timings_s`, `memory_gib`, `host_memory_gib`, `hardware`
-- `dit_stream`: DiT block streaming (`streamed`, `resident_blocks`, `buffers`, `source`, `bytes`, `copy_s`, `stall_s`, `stalls`, `h2d_gbps`, `hidden`, and per-step `steps`, each with `cached`)
+- `dit_stream`: DiT block streaming (`streamed`, `resident_blocks`, `host_blocks`, `buffers`, `source` `"file"`/`"host_pinned"`/`"mixed"`, `io`, `bytes`, `host_pinned_bytes`, `copy_s`, `stall_s`, `stalls`, `h2d_gbps`, `hidden`, and per-step `steps`, each with `cached`)
 - `tokens`: per prompt, `total`, `kept`, `template`, `prompt`, `dropped`, `max_length`, `truncated`
-- `quality` (tier, configuration, engine numerics, cuBLASLt copy, GPU class, model paths) and `models` (DiT, text encoder and VAE sources, DiT linears, tier, text-encoder precision)
+- `quality` (tier, configuration, engine numerics, cuBLASLt copy, GPU class, model paths) and `models` (DiT, text encoder and VAE sources, DiT linears, tier, text-encoder precision, DiT notes)
 - `loras` (per file: adapters, side branch, merged, unknown keys, strength), `lora_warnings`, `lora_notes`
 - `control` (`null` without `control`: the adapter, kinds, base model, inputs, its LoRA part, encodes, encode schedule) and `accelerators` (`lossy`, `active`, `step_cache_threshold`, `step_cache_threshold_source`, `cfg_truncated_steps`, `step_cache_calls`, `step_cache_reused`, `cached_steps`, `step_cache_diffs`, `warnings`)
 - `references`, only when reference images ran: `count`, `max_edge`, `sizes`, `tokens`, `cache_bytes`, `prefills`, `encode_schedule`, `warnings`; then `timings_s` also has `reference_encode` and `reference_prefill`
-- `dit_load` (how the call's last DiT load read the weights: `source` `"files"`, `"host_copy"` or `null`, `io`, `note`, `bytes`, `seconds`, `gbps`) and, after a `preload`, `preload_note`
+- `dit_load` (how the call's last DiT load read the weights: `source` `"files"`, `"host_copy"` or `null`, `io`, `note`, `bytes`, `host_copy_bytes`, `seconds`, `gbps`) and, after a `preload`, `preload_note`
 
 The server is idle again by the time `done` is written, so the next `generate` can follow it immediately.
 
